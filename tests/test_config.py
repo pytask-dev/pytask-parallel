@@ -76,3 +76,13 @@ def test_header_contribution(workers, label, capsys):
     session = Session(config={"n_workers": workers})
     assert pytask_log_session_header(session) == label
     assert not capsys.readouterr().out
+
+
+def test_worker_count_in_session_header(tmp_path, capsys):
+    session = build(
+        paths=tmp_path, n_workers=2, parallel_backend=ParallelBackend.THREADS
+    )
+    assert session.exit_code == ExitCode.OK
+    output = capsys.readouterr().out
+    assert output.count("2 workers") == 1
+    assert "Starting 2 workers" not in output

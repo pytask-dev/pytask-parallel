@@ -8,6 +8,7 @@ from time import time
 import pytest
 from pytask import DirectoryNode
 from pytask import ExitCode
+from pytask import TaskOutcome
 from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
@@ -469,3 +470,36 @@ def test_parallel_execution_with_closed_file_handle(runner, tmp_path, parallel_b
         cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
     )
     assert result.exit_code == ExitCode.OK
+
+
+@pytest.mark.parametrize(
+    ("decorator", "expected"),
+    [
+        ("@pytask.mark.skip", TaskOutcome.SKIP),
+        ("", TaskOutcome.SKIP_PREVIOUS_FAILED),
+    ],
+)
+@pytest.mark.parametrize("backend", _IMPLEMENTED_BACKENDS)
+def test_parallel_cascade(tmp_path, decorator, backend, expected):
+    source = f"""
+    import pytask
+    from pathlib import Path
+
+    {decorator}
+    def task_first(produces=Path("a")):
+        raise ValueError
+
+    def task_middle(path=Path("a"), produces=Path("b")):
+        raise AssertionError
+
+    def task_last(path=Path("b")):
+        raise AssertionError
+    """
+    tmp_path.joinpath("task_chain.py").write_text(textwrap.dedent(source))
+    session = build(
+        paths=tmp_path,
+        n_workers=2,
+        parallel_backend=backend,
+    )
+    assert len(session.task_reports) == 3
+    assert [r.outcome for r in session.execution_reports[1:]] == [expected, expected]

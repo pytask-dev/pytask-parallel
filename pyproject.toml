@@ -147,3 +147,8 @@ exclude_also = [
     "\\.\\.\\.",
     "def __repr__",
 ]
+
+
+# Replace with the released pytask minimum before publishing.
+[tool.uv.sources]
+pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "f76ce46fecb5a64fdd09b1b314fc8a5c61c2e810" }

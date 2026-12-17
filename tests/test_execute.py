@@ -503,3 +503,23 @@ def test_parallel_cascade(tmp_path, decorator, backend, expected):
     )
     assert len(session.task_reports) == 3
     assert [r.outcome for r in session.execution_reports[1:]] == [expected, expected]
+
+
+def test_explain_does_not_dispatch_workers(runner, tmp_path):
+    source = """
+    from pathlib import Path
+
+    def task_first(produces=Path("a")):
+        produces.touch()
+
+    def task_second(path=Path("a")):
+        raise AssertionError
+    """
+    tmp_path.joinpath("task_flow.py").write_text(textwrap.dedent(source))
+    result = runner.invoke(
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", "threads", "--explain"],
+    )
+    assert result.exit_code == ExitCode.OK
+    assert "Preceding task" in result.output
+    assert not tmp_path.joinpath("a").exists()

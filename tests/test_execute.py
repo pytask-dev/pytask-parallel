@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-import sys
 import textwrap
 from time import time
 
@@ -277,28 +275,18 @@ def test_task_without_path_that_return(runner, tmp_path, parallel_backend):
     )
 
 
-@pytest.mark.parametrize(
-    "flag",
-    [
-        "--pdb",
-        pytest.param(
-            "--trace",
-            marks=pytest.mark.xfail(
-                sys.version_info[:2] == (3, 14) and os.environ.get("CI") == "true",
-                reason="Python 3.14 exits the CI debugger session with a failure.",
-            ),
-        ),
-        "--dry-run",
-    ],
-)
+@pytest.mark.parametrize("flag", ["--pdb", "--trace", "--dry-run"])
 @pytest.mark.parametrize("parallel_backend", _IMPLEMENTED_BACKENDS)
-def test_parallel_execution_is_deactivated(runner, tmp_path, flag, parallel_backend):
+def test_parallel_execution_is_deactivated(
+    runner, tmp_path, flag, parallel_backend, monkeypatch
+):
     tmp_path.joinpath("task_example.py").write_text("def task_example(): pass")
-    input_ = "c\n" if flag == "--trace" else None
+    # Pdb can read from the terminal instead of the CLI runner's stdin.
+    if flag == "--trace":
+        monkeypatch.setattr("pdb.Pdb.cmdloop", lambda self: self.onecmd("continue"))
     result = runner.invoke(
         cli,
         [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend, flag],
-        input=input_,
     )
     assert result.exit_code == ExitCode.OK
     assert "Started 2 workers" not in result.output

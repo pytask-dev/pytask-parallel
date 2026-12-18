@@ -25,7 +25,8 @@ name = "Tobias Raabe"
 email = "raabe@posteo.de"
 
 [dependency-groups]
-coiled = ["coiled>=0.9.4"]
+# Coiled's gilknocker dependency cannot build on Python 3.15.
+coiled = ["coiled>=0.9.4; python_version < '3.15'"]
 dask = ["dask[complete]", "distributed"]
 docs = [
     "furo",

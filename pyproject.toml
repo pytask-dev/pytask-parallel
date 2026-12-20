@@ -15,7 +15,7 @@ dependencies = [
     "cloudpickle",
     "loky",
     "pluggy>=1.0.0",
-    "pytask>=0.5.2",
+    "pytask>=0.8",
     "rich",
 ]
 dynamic = ["version"]
@@ -147,4 +147,10 @@ exclude_also = [
     "if TYPE_CHECKING.*:",
     "\\.\\.\\.",
     "def __repr__",
+]
+
+# Draft only. Remove this override when pytask 0.8 is released.
+[tool.uv]
+override-dependencies = [
+    "pytask @ git+https://github.com/pytask-dev/pytask.git@5faac46b6b5dbad05c9e76df0cfc77e80d91c11e",
 ]

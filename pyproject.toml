@@ -151,4 +151,4 @@ exclude_also = [
 
 # Replace with the released pytask minimum before publishing.
 [tool.uv.sources]
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "0811316ccc9eba2b53842698c2f03ba67e746fa1" }
+pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "1cbc81016c80d67fb8137470e1fa45822914140c" }

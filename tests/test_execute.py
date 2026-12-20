@@ -501,7 +501,7 @@ def test_parallel_cascade(tmp_path, decorator, backend, expected):
         n_workers=2,
         parallel_backend=backend,
     )
-    assert len(session.task_reports) == 3
+    assert len(session.execution_reports) == 3
     assert [r.outcome for r in session.execution_reports[1:]] == [expected, expected]
 
 

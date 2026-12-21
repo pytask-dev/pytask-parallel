@@ -178,7 +178,7 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                     session.hook.pytask_execute_task_log_end(
                         session=session, task=report.task, report=report
                     )
-                    session.record_task_report(report)
+                    session.execution_reports.append(report)
                     # Teardown can replace the scheduler when the DAG changes.
                     session.scheduler.done(report.task.signature)
 

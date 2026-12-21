@@ -15,7 +15,7 @@ dependencies = [
     "cloudpickle",
     "loky",
     "pluggy>=1.0.0",
-    "pytask>=0.5.2",
+    "pytask>=0.6",
     "rich",
 ]
 dynamic = ["version"]
@@ -147,8 +147,3 @@ exclude_also = [
     "\\.\\.\\.",
     "def __repr__",
 ]
-
-
-# Replace with the released pytask minimum before publishing.
-[tool.uv.sources]
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "e824e9f53923eb2b43e4f86adbbd4c05b3f4e33b" }

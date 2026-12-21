@@ -6,6 +6,7 @@ from time import time
 import pytest
 from pytask import DirectoryNode
 from pytask import ExitCode
+from pytask import TaskOutcome
 from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
@@ -457,3 +458,56 @@ def test_parallel_execution_with_closed_file_handle(runner, tmp_path, parallel_b
         cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
     )
     assert result.exit_code == ExitCode.OK
+
+
+@pytest.mark.parametrize(
+    ("decorator", "expected"),
+    [
+        ("@pytask.mark.skip", TaskOutcome.SKIP),
+        ("", TaskOutcome.SKIP_PREVIOUS_FAILED),
+    ],
+)
+@pytest.mark.parametrize("backend", _IMPLEMENTED_BACKENDS)
+def test_parallel_cascade(tmp_path, decorator, backend, expected):
+    source = f"""
+    import pytask
+    from pathlib import Path
+
+    {decorator}
+    def task_first(produces=Path("a")):
+        raise ValueError
+
+    def task_middle(path=Path("a"), produces=Path("b")):
+        raise AssertionError
+
+    def task_last(path=Path("b")):
+        raise AssertionError
+    """
+    tmp_path.joinpath("task_chain.py").write_text(textwrap.dedent(source))
+    session = build(
+        paths=tmp_path,
+        n_workers=2,
+        parallel_backend=backend,
+    )
+    assert len(session.execution_reports) == 3
+    assert [r.outcome for r in session.execution_reports[1:]] == [expected, expected]
+
+
+def test_explain_does_not_dispatch_workers(runner, tmp_path):
+    source = """
+    from pathlib import Path
+
+    def task_first(produces=Path("a")):
+        produces.touch()
+
+    def task_second(path=Path("a")):
+        raise AssertionError
+    """
+    tmp_path.joinpath("task_flow.py").write_text(textwrap.dedent(source))
+    result = runner.invoke(
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", "threads", "--explain"],
+    )
+    assert result.exit_code == ExitCode.OK
+    assert "Preceding task" in result.output
+    assert not tmp_path.joinpath("a").exists()

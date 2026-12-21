@@ -42,10 +42,8 @@ if TYPE_CHECKING:
 
 
 def _get_task_from_dag(session: Session, task_name: str) -> PTask:
-    """Get a task from the pre- and post-pytask 0.6 DAG representations for compat."""
-    node = session.dag.nodes[task_name]
-    task = cast("Any", node)["task"] if isinstance(node, dict) else node
-
+    """Resolve a task in the current DAG."""
+    task = session.dag.nodes[task_name]
     if not isinstance(task, PTask):
         msg = f"Expected {task_name!r} to resolve to a task."
         raise TypeError(msg)
@@ -66,7 +64,6 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
 
     """
     __tracebackhide__ = True
-    reports = session.execution_reports
     running_tasks: dict[str, Future[Any]] = {}
     any_coiled_task = any(is_coiled_function(task) for task in session.tasks)
 
@@ -80,13 +77,11 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
     with session.config["_parallel_executor"]:
         sleeper = _Sleeper()
 
-        scheduler = session.scheduler
-        if scheduler is None:
+        if session.scheduler is None:
             msg = "Expected the scheduler to be initialized before executing tasks."
             raise RuntimeError(msg)
 
-        i = 0
-        while scheduler.is_active():
+        while session.scheduler.is_active():
             try:
                 newly_collected_reports = []
 
@@ -105,7 +100,9 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                     n_new_tasks = session.config["n_workers"] - len(running_tasks)
 
                 ready_tasks = (
-                    list(scheduler.get_ready(n_new_tasks)) if n_new_tasks >= 1 else []
+                    list(session.scheduler.get_ready(n_new_tasks))
+                    if n_new_tasks >= 1
+                    else []
                 )
 
                 for task_name in ready_tasks:
@@ -126,7 +123,6 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                             task, sys.exc_info()
                         )
                         newly_collected_reports.append(report)
-                        scheduler.done(task_name)
 
                 if not ready_tasks:
                     sleeper.increment()
@@ -135,6 +131,7 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                     future = running_tasks[task_name]
 
                     if future.done():
+                        task = _get_task_from_dag(session, task_name)
                         wrapper_result = parse_future_result(future)
                         session.warnings.extend(wrapper_result.warning_reports)
 
@@ -148,7 +145,6 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                             )
 
                         if wrapper_result.exc_info is not None:
-                            task = _get_task_from_dag(session, task_name)
                             newly_collected_reports.append(
                                 ExecutionReport.from_task_and_exception(
                                     task,
@@ -156,9 +152,7 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                                 )
                             )
                             running_tasks.pop(task_name)
-                            scheduler.done(task_name)
                         else:
-                            task = _get_task_from_dag(session, task_name)
                             _update_carry_over_products(
                                 task, wrapper_result.carry_over_products
                             )
@@ -176,16 +170,17 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
 
                             running_tasks.pop(task_name)
                             newly_collected_reports.append(report)
-                            scheduler.done(task_name)
 
                 for report in newly_collected_reports:
                     session.hook.pytask_execute_task_process_report(
                         session=session, report=report
                     )
                     session.hook.pytask_execute_task_log_end(
-                        session=session, task=task, report=report
+                        session=session, task=report.task, report=report
                     )
-                    reports.append(report)
+                    session.execution_reports.append(report)
+                    # Teardown can replace the scheduler when the DAG changes.
+                    session.scheduler.done(report.task.signature)
 
                 if session.should_stop:
                     break
@@ -193,8 +188,6 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
 
             except KeyboardInterrupt:
                 break
-
-            i += 1
 
     return True
 

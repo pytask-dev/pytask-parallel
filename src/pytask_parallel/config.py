@@ -40,8 +40,8 @@ def pytask_parse_config(config: dict[str, Any]) -> None:
 @hookimpl(trylast=True)
 def pytask_post_parse(config: dict[str, Any]) -> None:
     """Register the parallel backend if debugging is not enabled."""
-    # Deactivate parallel execution if debugger, trace or dry-run is used.
-    if config["pdb"] or config["trace"] or config["dry_run"]:
+    # Keep simulations on the coordinator so no user task is submitted.
+    if config["pdb"] or config["trace"] or config["dry_run"] or config["explain"]:
         return
 
     if config["parallel_backend"] == ParallelBackend.NONE:

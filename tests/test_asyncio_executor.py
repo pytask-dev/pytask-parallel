@@ -241,7 +241,7 @@ def test_cancel_during_product_write_preserves_outcome(monkeypatch, fail):
             msg = "write failed"
             raise OSError(msg)
 
-    monkeypatch.setattr("pytask_parallel.asyncio_executor.collect_task_products", save)
+    monkeypatch.setattr("_pytask.task_worker.collect_task_products", save)
     executor = AsyncioExecutor(Mock(), n_workers=1)
     task = Mock(function=compute, execute=compute, depends_on={}, produces={})
     future = executor.submit(task)
@@ -305,3 +305,37 @@ def _check_product_error(error):
         executor.shutdown()
     assert executor.thread is not None
     assert not executor.thread.is_alive()
+def test_output_isolated_across_routes(tmp_path):
+    (tmp_path / "task_mix.py").write_text("""
+import asyncio
+import sys
+from threading import Barrier
+
+barrier = Barrier(3, timeout=10)
+
+async def task_a():
+    print("first")
+    await asyncio.to_thread(barrier.wait)
+    print("error", file=sys.stderr)
+    raise ValueError
+
+async def task_b():
+    print("second")
+    await asyncio.to_thread(barrier.wait)
+
+def task_c():
+    print("thread")
+    barrier.wait()
+""")
+    session = build(
+        paths=tmp_path, experimental=OPT, parallel_backend="asyncio", n_workers=2
+    )
+    assert session.exit_code == ExitCode.FAILED
+    sections = {
+        task.name.split("::")[-1]: task.report_sections for task in session.tasks
+    }
+    assert sections == {
+        "task_a": [("call", "stdout", "first\n"), ("call", "stderr", "error\n")],
+        "task_b": [("call", "stdout", "second\n")],
+        "task_c": [("call", "stdout", "thread\n")],
+    }

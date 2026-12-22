@@ -10,11 +10,12 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
+    "attrs>=21.3.0",
     "click>=8.1.8,!=8.2.0",
     "cloudpickle",
     "loky",
     "pluggy>=1.0.0",
-    "pytask>=0.7.1",
+    "pytask>=0.6",
     "rich",
 ]
 dynamic = ["version"]
@@ -90,6 +91,9 @@ only-packages = true
 [tool.hatch.version]
 source = "vcs"
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.ruff]
 fix = true
 unsafe-fixes = true
@@ -147,4 +151,4 @@ exclude_also = [
 
 # Development only. Set the released pytask minimum and remove this pin before publishing.
 [tool.uv.sources]
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "4aac22e5352a7e00b9f96b66af8e0578ac26daad" }
+pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "0670108695328e125f18aaf4c37560cc57464c07" }

@@ -147,4 +147,4 @@ exclude_also = [
 
 # Development only. Set the released pytask minimum and remove this pin before publishing.
 [tool.uv.sources]
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "d82f0acc2ecd619af7d607e38d289ba1720791b8" }
+pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "6b74f0294f97cb4f921c77c50b166503f9c1e31c" }

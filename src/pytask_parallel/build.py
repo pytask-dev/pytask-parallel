@@ -30,8 +30,8 @@ def pytask_extend_command_line_interface(cli: click.Group) -> None:
         click.Option(
             ["-n", "--n-workers"],
             help=(
-                "Max. number of pytask_parallel tasks. Integer >= 1 or 'auto' which is "
-                "os.cpu_count() - 1."
+                "Worker count or auto. Experimental asyncio sets coroutine concurrency "
+                "in addition to one synchronous worker."
             ),
             metavar="[INTEGER|auto]",
             type=click.STRING,
@@ -40,7 +40,7 @@ def pytask_extend_command_line_interface(cli: click.Group) -> None:
         click.Option(
             ["--parallel-backend"],
             type=_BackendChoice(ParallelBackend),
-            help="Backend for the parallelization.",
+            help="Parallel backend. Enable experimental execution for asyncio.",
             default=None,
         ),
     ]

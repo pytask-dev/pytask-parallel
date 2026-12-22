@@ -95,7 +95,13 @@ def _normalize_instances(named: dict[str, Any]) -> dict[str, Any]:
     """Normalize our own types without editing user or third-party settings."""
     result = named.copy()
     for name, spec in named.items():
-        if isinstance(spec, dict) and spec.get("type") in tuple(
+        if isinstance(spec, dict) and spec.get("type") == "asyncio":
+            value = spec.get("n_workers", "auto")
+            result[name] = {
+                **spec,
+                "n_workers": 100 if value == "auto" else worker_count(value),
+            }
+        elif isinstance(spec, dict) and spec.get("type") in tuple(
             k.value for k in ParallelBackend
         ):
             count = worker_count(spec.get("n_workers", "auto"))
@@ -109,6 +115,19 @@ def _configure_experimental(config: dict[str, Any]) -> None:
     named = config["_named_executors"]
     if isinstance(backend, ParallelBackend):
         backend = backend.value
+    if backend == "asyncio":
+        count = 100 if workers in (None, "auto") else worker_count(workers)
+        config.update(
+            parallel_backend="asyncio",
+            n_workers=count,
+            default_executor="default",
+            default_async_executor="asyncio",
+            _named_executors={
+                "default": {"type": "threads", "n_workers": 1},
+                "asyncio": {"type": "asyncio", "n_workers": count},
+            },
+        )
+        return
     if workers is None:
         workers = 1 if backend == "none" else "auto"
     if backend == "none" and workers not in (1, "1"):

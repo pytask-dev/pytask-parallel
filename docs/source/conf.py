@@ -22,7 +22,7 @@ import pytask_parallel
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    import sphinx  # ty: ignore[unresolved-import]
+    import sphinx  # ty: ignore[import-not-found]
 
 
 # -- Project information ---------------------------------------------------------------

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import textwrap
+from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from time import time
+from unittest.mock import Mock
 
 import pytest
 from pytask import DirectoryNode
@@ -94,13 +97,19 @@ def test_parallel_execution_w_cli(runner, tmp_path, parallel_backend):
 def test_stop_execution_when_max_failures_is_reached(tmp_path, parallel_backend):
     source = """
     import time
-    import pytask
+    from pathlib import Path
 
-    def task_1(): time.sleep(1)
-    def task_2(): time.sleep(2); raise NotImplementedError
+    def task_fail():
+        started = Path(__file__).with_name("started")
+        for _ in range(500):
+            if started.exists():
+                raise RuntimeError("other worker started")
+            time.sleep(0.01)
+        raise TimeoutError
 
-    @pytask.mark.try_last
-    def task_3(): time.sleep(3)
+    def task_running():
+        Path(__file__).with_name("started").touch()
+        time.sleep(1)
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
 
@@ -113,8 +122,32 @@ def test_stop_execution_when_max_failures_is_reached(tmp_path, parallel_backend)
         )
 
     assert session.exit_code == ExitCode.FAILED
-    assert len(session.tasks) == 3
     assert len(session.execution_reports) == 2
+    failed, completed = session.execution_reports
+    assert failed.task.name.endswith("task_fail")
+    assert failed.outcome == TaskOutcome.FAIL
+    assert completed.task.name.endswith("task_running")
+    assert completed.outcome == TaskOutcome.SUCCESS
+
+
+def test_failure_limit_cancels_pending_work_and_stops_submission(tmp_path, monkeypatch):
+    (tmp_path / "task_example.py").write_text(
+        "def task_1(): pass\ndef task_2(): pass\ndef task_3(): pass\n"
+    )
+    failed = Future()
+    failed.set_exception(RuntimeError("worker failed"))
+    pending = Future()
+    submit = Mock(side_effect=[failed, pending])
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", submit)
+    session = build(
+        paths=tmp_path, n_workers=2, parallel_backend="threads", max_failures=1
+    )
+
+    assert session.exit_code == ExitCode.FAILED
+    assert submit.call_count == 2
+    assert pending.cancelled()
+    assert len(session.execution_reports) == 1
+    assert session.execution_reports[0].outcome == TaskOutcome.FAIL
 
 
 @pytest.mark.parametrize("parallel_backend", _IMPLEMENTED_BACKENDS)

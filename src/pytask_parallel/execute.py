@@ -81,7 +81,8 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
             msg = "Expected the scheduler to be initialized before executing tasks."
             raise RuntimeError(msg)
 
-        while session.scheduler.is_active():
+        draining = False
+        while running_tasks or (not draining and session.scheduler.is_active()):
             try:
                 newly_collected_reports = []
 
@@ -94,7 +95,9 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                 # available workers since we cannot reliably detect a pending status.
                 #
                 # See #98 for more information.
-                if any_coiled_task:
+                if draining:
+                    n_new_tasks = 0
+                elif any_coiled_task:
                     n_new_tasks = 10_000
                 else:
                     n_new_tasks = session.config["n_workers"] - len(running_tasks)
@@ -182,7 +185,16 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                     # Teardown can replace the scheduler when the DAG changes.
                     session.scheduler.done(report.task.signature)
 
-                if session.should_stop:
+                if session.should_stop and not draining:
+                    # Stop submitting, but process late results through the same
+                    # teardown and reporting hooks as any other completion.
+                    draining = True
+                    for task_name, future in list(running_tasks.items()):
+                        if not future.done():
+                            future.cancel()
+                        if future.cancelled():
+                            running_tasks.pop(task_name)
+                if draining and not running_tasks:
                     break
                 sleeper.sleep()
 

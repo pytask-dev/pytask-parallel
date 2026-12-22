@@ -15,7 +15,7 @@ dependencies = [
     "cloudpickle",
     "loky",
     "pluggy>=1.0.0",
-    "pytask @ git+https://github.com/pytask-dev/pytask.git@3f1cfb78a1284c904df2961df0d98bc6056974a7",
+    "pytask @ git+https://github.com/pytask-dev/pytask.git@dfbf62b42720ad9329a20256cee9820479c0bf22",
     "rich",
 ]
 dynamic = ["version"]

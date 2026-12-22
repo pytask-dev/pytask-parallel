@@ -22,6 +22,7 @@ from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.execute import submit_task
 from pytask_parallel.typing import is_coiled_function
+from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
     from pytask import PTask
@@ -135,9 +136,21 @@ class ParallelExecutor:
                 self.pool = registry.get_parallel_backend(
                     self.kind, n_workers=self.workers
                 )
-        if self.kind == ParallelBackend.THREADS and not is_coiled_function(task):
+        local = {
+            ParallelBackend.THREADS,
+            ParallelBackend.LOKY,
+            ParallelBackend.PROCESSES,
+        }
+        if (
+            self.kind in local
+            and not registry.registry[self.kind].remote
+            and not is_coiled_function(task)
+        ):
+            if not self.worker.shared_memory:
+                prepare_task_for_serialization(task)
             job = self.pool.submit(self.worker.run, task)
         else:
+            # Distributed and custom pools retain their existing staging contract.
             job = submit_task(self.session, task, self.kind, self.pool)
         future = _as_future(job)
         self.pending.add(future)

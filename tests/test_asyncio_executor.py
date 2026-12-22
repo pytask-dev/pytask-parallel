@@ -255,3 +255,38 @@ def task_c():
         "task_b": [("call", "stdout", "second\n")],
         "task_c": [("call", "stdout", "thread\n")],
     }
+
+
+def test_cancel_waits_for_loading():
+    started = Event()
+    release = Event()
+    processed = Event()
+
+    def load(*, is_product):
+        assert not is_product
+        started.set()
+        assert release.wait(timeout=10)
+
+    async def hold(value):
+        raise AssertionError(value)
+
+    executor = AsyncioExecutor(Mock(), n_workers=1)
+    task = Mock(
+        markers=[],
+        function=hold,
+        execute=hold,
+        depends_on={"value": Mock(load=load)},
+        produces={},
+    )
+    future = executor.submit(task)
+    try:
+        assert started.wait(timeout=5)
+        future.cancel()
+        assert executor.loop is not None
+        executor.loop.call_soon_threadsafe(processed.set)
+        assert processed.wait(timeout=5)
+        assert not future.done()
+    finally:
+        release.set()
+        executor.shutdown()
+    assert future.cancelled()

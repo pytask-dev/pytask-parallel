@@ -16,6 +16,7 @@ from typing import ClassVar
 
 import cloudpickle
 from attrs import define
+from loky import ProcessPoolExecutor as LokyExecutor
 from loky import get_reusable_executor
 
 if TYPE_CHECKING:
@@ -112,6 +113,13 @@ def _get_dask_executor(n_workers: int) -> Executor:
                 stacklevel=1,
             )
     return client.get_executor()
+
+
+def independent_loky_executor(n_workers: int) -> Executor:
+    """Named pools cannot share loky's process-wide reusable executor."""
+    return LokyExecutor(
+        max_workers=n_workers, initializer=_configure_worker, initargs=(_WORKER_ROOT,)
+    )
 
 
 def _get_loky_executor(n_workers: int) -> Executor:

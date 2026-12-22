@@ -34,13 +34,14 @@ def pytask_extend_command_line_interface(cli: click.Group) -> None:
                 "os.cpu_count() - 1."
             ),
             metavar="[INTEGER|auto]",
-            default=1,
+            type=click.STRING,
+            default=None,
         ),
         click.Option(
             ["--parallel-backend"],
             type=_BackendChoice(ParallelBackend),
             help="Backend for the parallelization.",
-            default=ParallelBackend.NONE,
+            default=None,
         ),
     ]
     cli.commands["build"].params.extend(additional_parameters)

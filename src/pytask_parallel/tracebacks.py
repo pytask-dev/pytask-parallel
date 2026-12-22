@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import linecache
-import pickle
 from dataclasses import dataclass
 from dataclasses import field
 from importlib.metadata import version
@@ -33,63 +32,37 @@ if TYPE_CHECKING:
 _CONTEXT_LINES = 3
 _MAX_EXCERPT_BYTES = 8 * 1024
 _MAX_SOURCE_BYTES = 64 * 1024
-_RICH_VERSION = version("rich")
+RICH_VERSION = version("rich")
 
 SourceExcerpts: TypeAlias = dict[tuple[str, int], tuple[int, str]]
 
 
-@dataclass(frozen=True)
-class RemoteTraceback:
-    """Worker traceback data that can be decoded independently of the result."""
-
-    # Serialize the trace separately so decoding it can fail without losing the
-    # worker result and its text fallback.
-    trace: bytes
-    excerpts: SourceExcerpts
-    rich_version: str = _RICH_VERSION
-
-    @classmethod
-    def capture(cls, trace: Trace) -> RemoteTraceback | None:
-        """Package the trace and bounded excerpts for transfer from a worker."""
+def capture_source_excerpts(trace: Trace) -> SourceExcerpts:
+    """Collect bounded source excerpts while worker files are still available."""
+    excerpts: SourceExcerpts = {}
+    remaining = _MAX_SOURCE_BYTES
+    for frame in _iter_frames(trace):
+        key = frame.filename, frame.lineno
+        if key in excerpts or frame.filename.startswith("<"):
+            continue
         try:
-            serialized = pickle.dumps(trace)
-        except (AttributeError, pickle.PickleError, TypeError):
-            return None
-
-        excerpts: SourceExcerpts = {}
-        remaining = _MAX_SOURCE_BYTES
-        for frame in _iter_frames(trace):
-            key = frame.filename, frame.lineno
-            if key in excerpts or frame.filename.startswith("<"):
+            if not Path(frame.filename).is_file():
                 continue
-            try:
-                if not Path(frame.filename).is_file():
-                    continue
-                linecache.checkcache(frame.filename)
-                lines = linecache.getlines(frame.filename)
-            except (OSError, UnicodeError, ValueError):
-                continue
-            if not 1 <= frame.lineno <= len(lines):
-                continue
-            start = max(1, frame.lineno - _CONTEXT_LINES)
-            excerpt = "".join(lines[start - 1 : frame.lineno + _CONTEXT_LINES])
-            size = len(excerpt.encode("utf-8", errors="replace"))
-            if 0 < size <= min(remaining, _MAX_EXCERPT_BYTES):
-                excerpts[key] = start, excerpt
-                remaining -= size
-                if not remaining:
-                    break
-        return cls(serialized, excerpts)
-
-    def decode(self) -> Trace | None:
-        """Read the trace, falling back to text if the Rich types are incompatible."""
-        if self.rich_version != _RICH_VERSION:
-            return None
-        try:
-            trace = pickle.loads(self.trace)  # noqa: S301
-        except (AttributeError, EOFError, ImportError, pickle.PickleError, TypeError):
-            return None
-        return trace if isinstance(trace, Trace) else None
+            linecache.checkcache(frame.filename)
+            lines = linecache.getlines(frame.filename)
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not 1 <= frame.lineno <= len(lines):
+            continue
+        start = max(1, frame.lineno - _CONTEXT_LINES)
+        excerpt = "".join(lines[start - 1 : frame.lineno + _CONTEXT_LINES])
+        size = len(excerpt.encode("utf-8", errors="replace"))
+        if 0 < size <= min(remaining, _MAX_EXCERPT_BYTES):
+            excerpts[key] = start, excerpt
+            remaining -= size
+            if not remaining:
+                break
+    return excerpts
 
 
 def _iter_frames(trace: Trace) -> Iterator[Frame]:

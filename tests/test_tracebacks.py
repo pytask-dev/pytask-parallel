@@ -10,20 +10,24 @@ from distributed import LocalCluster
 from pytask import ExecutionReport
 from pytask import TaskWithoutPath
 from rich.console import Console
+from rich.traceback import Stack
+from rich.traceback import Trace
 
 from pytask_parallel.execute import _create_failure_report
+from pytask_parallel.tracebacks import RICH_VERSION
 from pytask_parallel.tracebacks import RemoteExecutionReport
-from pytask_parallel.tracebacks import RemoteTraceback
-from pytask_parallel.wrappers import WrapperResult
 from pytask_parallel.wrappers import wrap_task_in_process
 
 
-def _run_task_on_worker(filename, *, delete_source=False):
+def _run_task_on_worker(
+    filename, *, delete_source=False, controller_rich_version=RICH_VERSION
+):
     task = TaskWithoutPath(name="fail", function=runpy.run_path(filename)["fail"])
     if delete_source:
         Path(filename).unlink()
     return wrap_task_in_process(
         task,
+        controller_rich_version=controller_rich_version,
         console_options=Console(width=100).options,
         kwargs={},
         remote=True,
@@ -74,6 +78,7 @@ def test_remote_traceback_preserves_path_and_uses_worker_source(
     report = _create_failure_report(task, result)
     rendered = _render(report)
 
+    assert isinstance(result.exc_info[2], Trace)
     assert isinstance(report, RemoteExecutionReport)
     assert f"{worker_path}:124 in fail" in rendered
     assert "ValueError: remote failure" in rendered
@@ -82,25 +87,71 @@ def test_remote_traceback_preserves_path_and_uses_worker_source(
     assert "wrong-checkout-marker" not in rendered
 
 
-@pytest.mark.parametrize(
-    "remote_traceback",
-    [
-        RemoteTraceback(b"invalid trace data", {}),
-        RemoteTraceback(b"invalid trace data", {}, rich_version="different"),
-    ],
-)
-def test_remote_traceback_falls_back_when_trace_cannot_be_decoded(remote_traceback):
-    task = TaskWithoutPath(name="fail", function=object)
-    result = WrapperResult(
-        carry_over_products=None,
-        warning_reports=[],
-        exc_info=(ValueError, ValueError("remote failure"), "worker fallback"),
-        stdout="",
-        stderr="",
-        remote_traceback=remote_traceback,
+def test_remote_traceback_renders_text_on_version_mismatch(dask_client, tmp_path):
+    worker_path = tmp_path / "worker_task.py"
+    worker_path.write_text(
+        "def fail():\n    # worker-source-marker\n"
+        "    raise ValueError('remote failure')\n",
+        encoding="utf-8",
     )
+    result = dask_client.submit(
+        _run_task_on_worker, str(worker_path), controller_rich_version="different"
+    ).result(timeout=45)
+    worker_path.unlink()
 
-    report = _create_failure_report(task, result)
-
+    assert isinstance(result.exc_info[2], str)
+    assert result.excerpts is None
+    report = _create_failure_report(
+        TaskWithoutPath(name="fail", function=object), result
+    )
     assert type(report) is ExecutionReport
-    assert "worker fallback" in _render(report)
+    rendered = _render(report)
+    assert "worker-source-marker" in rendered
+    assert "ValueError: remote failure" in rendered
+
+
+@pytest.mark.parametrize(
+    ("body", "messages"),
+    [
+        (
+            (
+                "    try:\n        inner()\n    except ValueError as exc:\n"
+                "        raise RuntimeError('outer') from exc\n"
+            ),
+            ("ValueError: inner", "RuntimeError: outer"),
+        ),
+        pytest.param(
+            "    try:\n        inner()\n    except ValueError as exc:\n"
+            "        raise ExceptionGroup('group', [exc, TypeError('second')])\n",
+            ("ExceptionGroup: group", "ValueError: inner", "TypeError: second"),
+            marks=pytest.mark.skipif(
+                "exceptions" not in Stack.__annotations__,
+                reason="This Rich version does not render nested exception groups.",
+            ),
+        ),
+    ],
+    ids=["chain", "group"],
+)
+def test_remote_nested_tracebacks(dask_client, tmp_path, body, messages):
+    worker_path = tmp_path / "worker_task.py"
+    worker_path.write_text(
+        "def inner():\n    # inner-source-marker\n    raise ValueError('inner')\n"
+        + "\n" * 10
+        + "def fail():\n"
+        + body,
+        encoding="utf-8",
+    )
+    result = dask_client.submit(_run_task_on_worker, str(worker_path)).result(
+        timeout=45
+    )
+    worker_path.unlink()
+
+    report = _create_failure_report(
+        TaskWithoutPath(name="fail", function=object), result
+    )
+    assert isinstance(report, RemoteExecutionReport)
+    rendered = _render(report)
+    for message in messages:
+        assert message in rendered
+    assert f"{worker_path}:3 in inner" in rendered
+    assert "inner-source-marker" in rendered

@@ -86,7 +86,7 @@ def test_experimental_plugin_name_on_cli(tmp_path, runner):
                     exc_info=None, stdout="", stderr=""))
                 return f
 
-            def shutdown(self, *, cancel): pass
+            def shutdown(self): pass
     """)
     )
     (tmp_path / "task_example.py").write_text("def task_example(): pass")
@@ -102,6 +102,7 @@ def test_distributed_future_bridge():
     native = Future()
     assert _as_future(native) is native
     distributed = Mock()
+    distributed.cancelled.return_value = False
     future = _as_future(distributed)
     assert not future.done()
     distributed.add_done_callback.call_args.args[0](distributed)
@@ -110,6 +111,7 @@ def test_distributed_future_bridge():
 
 def test_distributed_failure():
     distributed = Mock()
+    distributed.cancelled.return_value = False
     distributed.result.side_effect = ValueError("lost worker")
     future = _as_future(distributed)
     distributed.add_done_callback.call_args.args[0](distributed)
@@ -123,3 +125,45 @@ def test_distributed_bridge_with_local_client():
     ) as client:
         future = _as_future(client.submit(sum, [1, 2]))
         assert future.result(timeout=15) == 3
+
+
+@pytest.mark.parametrize("request_raises", [False, True])
+def test_failed_cancellation_keeps_remote_result(request_raises):
+    source = Mock()
+    source.done.return_value = False
+    source.cancelled.return_value = False
+    future = _as_future(source)
+    if request_raises:
+        source.cancel.side_effect = RuntimeError("unreachable")
+        with pytest.raises(RuntimeError, match="unreachable"):
+            future.cancel()
+    else:
+        source.cancel.return_value = False
+        assert not future.cancel()
+    source.cancel.assert_called_once_with()
+    assert not future.done()
+    source.add_done_callback.call_args.args[0](source)
+    assert future.result(timeout=5) is source.result.return_value
+
+
+def test_remote_completion_before_callback_wins():
+    source = Mock()
+    source.done.return_value = True
+    source.cancelled.return_value = False
+    future = _as_future(source)
+    assert not future.cancel()
+    source.cancel.assert_not_called()
+    source.add_done_callback.call_args.args[0](source)
+    assert future.result(timeout=5) is source.result.return_value
+
+
+def test_cancel_distributed_job():
+    with Client(
+        processes=False, n_workers=1, threads_per_worker=1, dashboard_address=None
+    ) as client:
+        # No worker has this resource, so the task cannot race to completion.
+        source = client.submit(sum, [1, 2], resources={"unavailable": 1})
+        future = _as_future(source)
+        assert future.cancel()
+        assert source.cancelled()
+        assert future.cancelled()

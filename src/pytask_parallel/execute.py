@@ -32,6 +32,7 @@ from pytask_parallel.utils import should_pickle_module_by_value
 from pytask_parallel.utils import strip_annotation_locals
 
 if TYPE_CHECKING:
+    from concurrent.futures import Executor
     from concurrent.futures import Future
 
     from pytask import TaskResult
@@ -209,8 +210,19 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[TaskResult]:
     executor.
 
     """
-    backend_name = session.config["parallel_backend"]
-    parallel_backend = registry.registry[backend_name]
+    return submit_task(
+        session,
+        task,
+        session.config["parallel_backend"],
+        session.config["_parallel_executor"],
+    )
+
+
+def submit_task(
+    session: Session, task: PTask, kind: ParallelBackend, pool: Executor
+) -> Future[TaskResult]:
+    """Stage arguments and submit through the selected pool or Coiled."""
+    parallel_backend = registry.registry[kind]
     worker_type = parallel_backend.worker_type
     remote = parallel_backend.remote
 
@@ -240,7 +252,7 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[TaskResult]:
             remote=True,
             session_filterwarnings=session.config["filterwarnings"],
             show_locals=session.config["show_locals"],
-            task_filterwarnings=get_marks(task, "filterwarnings"),
+            task_filterwarnings=tuple(get_marks(task, "filterwarnings")),
         )
 
     if worker_type == WorkerType.PROCESSES:
@@ -259,9 +271,9 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[TaskResult]:
 
         # An existing Dask client may run on machines without shared source files.
         console_options = (
-            console.options if remote or backend_name == ParallelBackend.DASK else None
+            console.options if remote or kind == ParallelBackend.DASK else None
         )
-        return session.config["_parallel_executor"].submit(
+        return pool.submit(
             wrap_task_in_process,
             task=task,
             controller_rich_version=RICH_VERSION,
@@ -270,16 +282,14 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[TaskResult]:
             remote=remote,
             session_filterwarnings=session.config["filterwarnings"],
             show_locals=session.config["show_locals"],
-            task_filterwarnings=get_marks(task, "filterwarnings"),
+            task_filterwarnings=tuple(get_marks(task, "filterwarnings")),
         )
 
     if worker_type == WorkerType.THREADS:
         # Prevent circular import for loky backend.
         from pytask_parallel.wrappers import wrap_task_in_thread  # noqa: PLC0415
 
-        return session.config["_parallel_executor"].submit(
-            wrap_task_in_thread, task=task, remote=False, **kwargs
-        )
+        return pool.submit(wrap_task_in_thread, task=task, remote=False, **kwargs)
 
     msg = f"Unknown worker type {worker_type}"
     raise ValueError(msg)

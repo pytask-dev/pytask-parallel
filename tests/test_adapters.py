@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+from concurrent.futures import Future
+from textwrap import dedent
+from unittest.mock import Mock
+
+import pytest
+from distributed import Client
+from pytask import ExitCode
+from pytask import TaskOutcome
+from pytask import build
+from pytask import cli
+
+from pytask_parallel import ParallelBackend
+from pytask_parallel.adapters import _as_future
+from pytask_parallel.backends import registry
+
+OPT_IN = {"execution-engine": True}
+
+
+@pytest.mark.parametrize("backend", ["threads", ParallelBackend.PROCESSES])
+def test_experimental_parallel_build(tmp_path, backend):
+    (tmp_path / "task_example.py").write_text(
+        dedent("""
+        from pathlib import Path
+
+        def task_first(produces=Path("data")):
+            produces.write_text("first")
+
+        def task_second(data=Path("data"), produces=Path("result")):
+            produces.write_text(data.read_text() + " second")
+    """)
+    )
+    session = build(
+        paths=tmp_path, experimental=OPT_IN, n_workers=2, parallel_backend=backend
+    )
+    assert session.exit_code == ExitCode.OK
+    assert (tmp_path / "result").read_text() == "first second"
+    assert [r.outcome for r in session.execution_reports] == [TaskOutcome.SUCCESS] * 2
+    assert "_parallel_executor" not in session.config
+    assert isinstance(session.config["parallel_backend"], str)
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "explain"])
+def test_simulation_does_not_open_pool(tmp_path, mode, monkeypatch):
+    (tmp_path / "task_example.py").write_text("def task_example(): pass")
+    factory = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(type(registry), "get_parallel_backend", factory)
+    session = build(
+        paths=tmp_path,
+        experimental=OPT_IN,
+        parallel_backend="threads",
+        dry_run=mode == "dry_run",
+        explain=mode == "explain",
+    )
+    assert session.exit_code == ExitCode.OK
+    assert session.execution_reports[0].outcome == TaskOutcome.WOULD_BE_EXECUTED
+    factory.assert_not_called()
+
+
+def test_experimental_plugin_name_on_cli(tmp_path, runner):
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.pytask.ini_options.experimental]\nexecution-engine = true"
+    )
+    hooks = tmp_path / "plugin.py"
+    hooks.write_text(
+        dedent("""
+        from concurrent.futures import Future
+        from pytask import Capacity, Resources, TaskResult, hookimpl
+
+        @hookimpl
+        def pytask_post_parse(config):
+            config["executors"].register("lab", Lab)
+
+        class Lab:
+            def __init__(self, session):
+                print("lab selected")
+
+            def capacity(self):
+                return Capacity(Resources(1), Resources(1))
+
+            def submit(self, task):
+                task.execute()
+                f = Future()
+                f.set_result(TaskResult(carry_over_products=None, warning_reports=[],
+                    exc_info=None, stdout="", stderr=""))
+                return f
+
+            def shutdown(self, *, cancel): pass
+    """)
+    )
+    (tmp_path / "task_example.py").write_text("def task_example(): pass")
+    result = runner.invoke(
+        cli,
+        [str(tmp_path), "--hook-module", str(hooks), "--parallel-backend", "lab", "-s"],
+    )
+    assert result.exit_code == ExitCode.OK, result.output
+    assert result.output.count("lab selected") == 1
+
+
+def test_distributed_future_bridge():
+    native = Future()
+    assert _as_future(native) is native
+    distributed = Mock()
+    future = _as_future(distributed)
+    assert not future.done()
+    distributed.add_done_callback.call_args.args[0](distributed)
+    assert future.result() is distributed.result.return_value
+
+
+def test_distributed_failure():
+    distributed = Mock()
+    distributed.result.side_effect = ValueError("lost worker")
+    future = _as_future(distributed)
+    distributed.add_done_callback.call_args.args[0](distributed)
+    with pytest.raises(ValueError, match="lost worker"):
+        future.result()
+
+
+def test_distributed_bridge_with_local_client():
+    with Client(
+        processes=False, n_workers=1, threads_per_worker=1, dashboard_address=None
+    ) as client:
+        future = _as_future(client.submit(sum, [1, 2]))
+        assert future.result(timeout=15) == 3

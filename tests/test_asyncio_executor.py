@@ -98,18 +98,20 @@ def test_cancellation_and_capacity():
         try:
             await asyncio.Event().wait()
         finally:
+            await asyncio.sleep(0)
             stopped.set()
 
     executor = AsyncioExecutor(Mock(), n_workers=1)
     assert executor.capacity().total.n_workers == 1
     assert executor.thread is None
     task = Mock(function=hold, execute=hold, depends_on={}, produces={})
+    future = executor.submit(task)
     try:
-        future = executor.submit(task)
         assert started.wait(timeout=10)
         assert executor.capacity().available.n_workers == 0
     finally:
-        executor.shutdown(cancel=True)
+        future.cancel()
+        executor.shutdown()
     assert stopped.is_set()
     with pytest.raises(CancelledError):
         future.result()
@@ -153,8 +155,67 @@ def test_task_cannot_stop_shared_loop(error):
     try:
         for _ in range(2):
             assert executor.capacity().available.n_workers == 1
-            result = executor.submit(task).result(timeout=5)
-            assert result.exc_info is not None
-            assert result.exc_info[0] is error
+            future = executor.submit(task)
+            if error is asyncio.CancelledError:
+                with pytest.raises(asyncio.CancelledError):
+                    future.result(timeout=5)
+                assert not future.cancelled()
+            else:
+                result = future.result(timeout=5)
+                assert result.exc_info is not None
+                assert result.exc_info[0] is error
     finally:
-        executor.shutdown(cancel=True)
+        executor.shutdown()
+
+
+def test_failure_on_another_route_cancels_coroutine(tmp_path):
+    (tmp_path / "task_mix.py").write_text("""
+import asyncio
+from pathlib import Path
+from threading import Event
+
+started = Event()
+
+async def task_download():
+    started.set()
+    try:
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=10)
+    finally:
+        Path(__file__).with_name("closed").touch()
+
+def task_fail():
+    assert started.wait(timeout=5)
+    raise RuntimeError("stop the build")
+""")
+    session = build(
+        paths=tmp_path, experimental=OPT, parallel_backend="asyncio", max_failures=1
+    )
+    assert session.exit_code == ExitCode.FAILED
+    assert len(session.execution_reports) == 1
+    error = session.execution_reports[0].exc_info
+    assert error is not None
+    assert str(error[1]) == "stop the build"
+    assert (tmp_path / "closed").exists()
+    assert not any(t.name == "pytask-asyncio" for t in threads())
+
+
+def test_coroutine_can_finish_after_cancel_request():
+    started = Event()
+
+    async def finish():
+        started.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+
+    executor = AsyncioExecutor(Mock(), n_workers=1)
+    task = Mock(function=finish, execute=finish, depends_on={}, produces={})
+    future = executor.submit(task)
+    try:
+        assert started.wait(timeout=5)
+        future.cancel()
+        assert future.result(timeout=5).exc_info is None
+        assert not future.cancelled()
+    finally:
+        executor.shutdown()

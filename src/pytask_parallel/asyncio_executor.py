@@ -17,8 +17,52 @@ from pytask import invoke_task_async
 from pytask import load_task_arguments
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+    from typing import Any
+
     from pytask import PTask
     from pytask import Session
+
+
+class _AsyncFuture(Future[TaskResult]):
+    """Request cancellation on the loop, preserving a coroutine's late result."""
+
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, TaskResult]
+    ) -> None:
+        super().__init__()
+        self._loop = loop
+        self._requested = False
+        self._task: asyncio.Task[TaskResult]
+        loop.call_soon_threadsafe(self._start, coro)
+
+    def _start(self, coro: Coroutine[Any, Any, TaskResult]) -> None:
+        self._task = self._loop.create_task(coro)
+        self._task.add_done_callback(self._complete)
+
+    def cancel(self) -> bool:
+        """Return true only once the coroutine has actually cancelled."""
+        if not self.done():
+            # The loop processes _start before this callback, even on an
+            # immediate stop. Only the loop thread accesses the asyncio task.
+            self._loop.call_soon_threadsafe(self._request_cancel)
+        return self.cancelled()
+
+    def _request_cancel(self) -> None:
+        if not self._requested:
+            self._requested = self._task.cancel()
+
+    def _complete(self, task: asyncio.Task[TaskResult]) -> None:
+        if task.cancelled() and self._requested:
+            super().cancel()
+            self.set_running_or_notify_cancel()
+            return
+        try:
+            result = task.result()
+        except BaseException as error:  # noqa: BLE001
+            self.set_exception(error)
+        else:
+            self.set_result(result)
 
 
 class AsyncioExecutor:
@@ -58,10 +102,8 @@ class AsyncioExecutor:
                 out = await invoke_task_async(task, kwargs)
                 # Saving may involve blocking I/O. Keep it off the event loop.
                 await asyncio.to_thread(collect_task_products, task, out)
-            except (asyncio.CancelledError, SystemExit, KeyboardInterrupt) as error:
-                # A task must not stop the shared loop or leave wait() blocked
-                # on a self-cancelled future. Coordinator cancellation still
-                # cancels the outer concurrent future during shutdown.
+            except (SystemExit, KeyboardInterrupt) as error:
+                # A task must not stop the shared event loop.
                 exc_info = (type(error), error, error.__traceback__)
             else:
                 exc_info = None
@@ -73,7 +115,7 @@ class AsyncioExecutor:
                 stderr="",
             )
 
-        future = asyncio.run_coroutine_threadsafe(run(), self.loop)
+        future = _AsyncFuture(self.loop, run())
         self.pending.add(future)
         return future
 
@@ -83,16 +125,12 @@ class AsyncioExecutor:
         with asyncio.Runner(loop_factory=lambda: loop):
             loop.run_forever()
 
-    def shutdown(self, *, cancel: bool) -> None:
-        """Drain or cancel outstanding submissions and close the loop."""
+    def shutdown(self) -> None:
+        """Drain remaining submissions and close the loop after cancellation."""
         if self.loop is None or self.thread is None:
             return
         try:
-            if cancel:
-                for future in self.pending:
-                    future.cancel()
-            elif self.pending:
-                wait(self.pending)
+            wait(future for future in self.pending if not future.done())
         finally:
             self.loop.call_soon_threadsafe(self.loop.stop)
             self.thread.join()

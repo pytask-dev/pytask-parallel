@@ -84,6 +84,9 @@ stalls its peers. Keep background work scoped to the task, for example with
 Threads and coroutines share process state, so their output and warning filters cannot
 be isolated reliably.
 
-After a failure limit, the scheduler stops admitting new work. Cancellation of a
-coroutine is cooperative. A thread or file write already in progress may finish during
-shutdown. Cancellation cannot roll back external side effects.
+When a build reaches its failure limit, pytask stops scheduling new tasks. It asks all
+unfinished futures to cancel before waiting for any executor to shut down. A running
+thread can still finish. A coroutine can clean up or return a result after receiving a
+cancellation request. Pytask processes late results and omits cancelled tasks from the
+reports. A remote cancellation cannot guarantee that work has stopped on the worker or
+roll back external side effects.

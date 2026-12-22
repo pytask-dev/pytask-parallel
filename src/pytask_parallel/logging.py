@@ -10,4 +10,9 @@ from pytask import hookimpl
 @hookimpl(trylast=True)
 def pytask_log_session_header(session: Session) -> None:
     """Add a note for how many workers are spawned."""
+    if session.config["parallel_backend"] == "asyncio":
+        console.print(
+            f"Using {session.config['n_workers']} async slots and one sync worker."
+        )
+        return
     console.print(f"Starting {session.config['n_workers']} workers.")

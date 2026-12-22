@@ -4,9 +4,11 @@ import sys
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
+import _pytask.config as pytask_config
 import pytest
 from click.testing import CliRunner
 from nbmake.pytest_items import NotebookItem
+from pytask import hookimpl
 from pytask import storage
 
 if TYPE_CHECKING:
@@ -89,3 +91,28 @@ skip_if_deadlock = pytest.mark.skipif(
     or (sys.version_info[:2] == (3, 13) and sys.platform == "linux"),
     reason="Deadlock in loky/backend/resource_tracker.py, line 181, maybe related to https://github.com/joblib/loky/pull/450",
 )
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--experimental-execution",
+        action="store_true",
+        help="Default in-process pytask builds to the experimental execution engine.",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _execution_engine(pytestconfig, monkeypatch):
+    if not pytestconfig.getoption("--experimental-execution"):
+        return
+
+    configure = pytask_config.pytask_configure
+
+    @hookimpl
+    def pytask_configure(pm, raw_config):
+        __tracebackhide__ = True
+        # Both the CLI and build() arrive here. Respect explicit engine choices.
+        raw_config.setdefault("experimental", {"execution-engine": True})
+        return configure(pm, raw_config)
+
+    monkeypatch.setattr(pytask_config, "pytask_configure", pytask_configure)

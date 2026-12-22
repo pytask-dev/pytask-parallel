@@ -144,10 +144,16 @@ def test_failure_limit_cancels_pending_work_and_stops_submission(tmp_path, monke
     (tmp_path / "task_example.py").write_text(
         "def task_1(): pass\ndef task_2(): pass\ndef task_3(): pass\n"
     )
-    failed = Future()
-    failed.set_exception(RuntimeError("worker failed"))
     pending = Future()
-    submit = Mock(side_effect=[failed, pending])
+
+    def submissions():
+        # Both slots must be occupied before the first failure is observable.
+        first = Future()
+        yield first
+        first.set_exception(RuntimeError("worker failed"))
+        yield pending
+
+    submit = Mock(side_effect=submissions())
     monkeypatch.setattr(ThreadPoolExecutor, "submit", submit)
     session = build(
         paths=tmp_path, n_workers=2, parallel_backend="threads", max_failures=1

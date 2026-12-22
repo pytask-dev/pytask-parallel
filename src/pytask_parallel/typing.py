@@ -3,12 +3,12 @@
 from pathlib import PosixPath
 from pathlib import WindowsPath
 from typing import Any
-from typing import NamedTuple
 
+from pytask import CarryOverPath
 from pytask import PTask
 from upath.implementations.local import FilePath
 
-__all__ = ["is_coiled_function", "is_local_path"]
+__all__ = ["CarryOverPath", "is_coiled_function", "is_local_path"]
 
 
 def is_coiled_function(task: PTask) -> bool:
@@ -19,7 +19,3 @@ def is_coiled_function(task: PTask) -> bool:
 def is_local_path(path: Any) -> bool:  # noqa: ANN401
     """Check if a path is local."""
     return isinstance(path, (FilePath, PosixPath, WindowsPath))
-
-
-class CarryOverPath(NamedTuple):
-    content: bytes

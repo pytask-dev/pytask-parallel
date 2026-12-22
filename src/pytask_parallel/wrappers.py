@@ -31,6 +31,9 @@ from pytask.tree_util import tree_map_with_path
 from pytask.tree_util import tree_structure
 
 from pytask_parallel.nodes import RemotePathNode
+from pytask_parallel.tracebacks import RICH_VERSION
+from pytask_parallel.tracebacks import SourceExcerpts
+from pytask_parallel.tracebacks import capture_source_excerpts
 from pytask_parallel.typing import CarryOverPath
 from pytask_parallel.typing import is_local_path
 from pytask_parallel.utils import CoiledFunction
@@ -57,6 +60,7 @@ class WrapperResult:
     )
     stdout: str
     stderr: str
+    excerpts: SourceExcerpts | None = None
 
 
 def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> WrapperResult:  # noqa: ANN401
@@ -88,6 +92,7 @@ def wrap_task_in_process(  # noqa: PLR0913
     task: PTask,
     *,
     console_options: ConsoleOptions | None,
+    controller_rich_version: str,
     kwargs: dict[str, Any],
     remote: bool,
     session_filterwarnings: tuple[str, ...],
@@ -96,8 +101,8 @@ def wrap_task_in_process(  # noqa: PLR0913
 ) -> WrapperResult:
     """Execute a task in a spawned process.
 
-    When console options are supplied, render tracebacks before returning them.
-    Otherwise, return a Rich trace for the caller to render.
+    Return a Rich trace for the caller to render. For remote workers, include
+    source excerpts if Rich versions match, otherwise render text on the worker.
 
     """
     # Hide this function from tracebacks.
@@ -108,6 +113,7 @@ def wrap_task_in_process(  # noqa: PLR0913
 
     captured_stdout_buffer = StringIO()
     captured_stderr_buffer = StringIO()
+    excerpts = None
 
     # Catch warnings and store them in a list.
     with (
@@ -132,11 +138,14 @@ def wrap_task_in_process(  # noqa: PLR0913
             traceback = Traceback(
                 (exc_type, exc, exc.__traceback__), show_locals=show_locals
             )
-            transported_traceback = (
-                traceback.extract()
-                if console_options is None
-                else _render_traceback_to_string(traceback, console_options)
-            )
+            if console_options is not None and controller_rich_version != RICH_VERSION:
+                transported_traceback = _render_traceback_to_string(
+                    traceback, console_options
+                )
+            else:
+                transported_traceback = traceback.extract()
+                if console_options is not None and transported_traceback is not None:
+                    excerpts = capture_source_excerpts(transported_traceback)
             processed_exc_info = (exc_type, exc, transported_traceback)
             products = None
         else:
@@ -170,6 +179,7 @@ def wrap_task_in_process(  # noqa: PLR0913
         exc_info=processed_exc_info,
         stdout=captured_stdout,
         stderr=captured_stderr,
+        excerpts=excerpts,
     )
 
 

@@ -17,6 +17,7 @@ from pytask import PNode
 from pytask import PTask
 from pytask import PythonNode
 from pytask import Session
+from pytask import TaskOutcome
 from pytask import console
 from pytask import get_marks
 from pytask import hookimpl
@@ -28,6 +29,8 @@ from pytask_parallel.backends import ParallelBackend
 from pytask_parallel.backends import WorkerType
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
+from pytask_parallel.tracebacks import RICH_VERSION
+from pytask_parallel.tracebacks import RemoteExecutionReport
 from pytask_parallel.typing import CarryOverPath
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import create_kwargs_for_task
@@ -150,10 +153,7 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
 
                         if wrapper_result.exc_info is not None:
                             newly_collected_reports.append(
-                                ExecutionReport.from_task_and_exception(
-                                    task,
-                                    wrapper_result.exc_info,
-                                )
+                                _create_failure_report(task, wrapper_result)
                             )
                             running_tasks.pop(task_name)
                         else:
@@ -205,6 +205,19 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
     return True
 
 
+def _create_failure_report(task: PTask, result: WrapperResult) -> ExecutionReport:
+    assert result.exc_info is not None  # noqa: S101
+    if result.excerpts is not None:
+        return RemoteExecutionReport(
+            task=task,
+            outcome=TaskOutcome.FAIL,
+            exc_info=result.exc_info,
+            sections=task.report_sections,
+            excerpts=result.excerpts,
+        )
+    return ExecutionReport.from_task_and_exception(task, result.exc_info)
+
+
 @hookimpl
 def pytask_execute_task(session: Session, task: PTask) -> Future[WrapperResult]:
     """Execute a task.
@@ -238,6 +251,7 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[WrapperResult]:
 
         return cast("Any", wrapper_func).submit(
             task=task,
+            controller_rich_version=RICH_VERSION,
             console_options=console.options,
             kwargs=kwargs,
             remote=True,
@@ -267,6 +281,7 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[WrapperResult]:
         return session.config["_parallel_executor"].submit(
             wrap_task_in_process,
             task=task,
+            controller_rich_version=RICH_VERSION,
             console_options=console_options,
             kwargs=kwargs,
             remote=remote,

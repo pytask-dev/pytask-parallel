@@ -85,8 +85,8 @@ stalls its peers. Keep background work scoped to the task, for example with
 Threads and coroutines capture Python stdout and stderr per task. Native and subprocess
 writes pass through. Use a process executor for file descriptor capture.
 
-Task-specific warning filters and warning reports in shared workers require Python
-3.14 or later with context-aware warnings enabled. For example, run
+Task-specific warning filters and warning reports in shared workers require Python 3.14
+or later with context-aware warnings enabled. For example, run
 `python -X context_aware_warnings=1 -m pytask`. Otherwise, build-wide filters apply,
 warnings follow Python's normal output path, and a task with a `filterwarnings` mark
 fails before its body starts. Process workers support individual filters on all

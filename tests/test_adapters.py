@@ -303,3 +303,51 @@ def task_warn():
         "individual" in w.message and w.id_ == session.tasks[0].name
         for w in session.warnings
     )
+
+
+@pytest.mark.parametrize("backend", ["threads", "asyncio", "processes", "loky"])
+def test_worker_diagnostics(tmp_path, backend):
+    keyword = "async " if backend == "asyncio" else ""
+    (tmp_path / "task_logs.py").write_text(f"""
+import logging
+from threading import Lock
+
+{keyword}def task_success():
+    logging.warning("done %s", "once", extra={{"lock": Lock()}})
+
+{keyword}def task_failure():
+    logging.error("before failure")
+    raise ValueError("boom")
+""")
+    session = build(
+        paths=tmp_path,
+        experimental=OPT_IN,
+        parallel_backend=backend,
+        n_workers=2,
+        log_file=tmp_path / "tasks.log",
+        log_file_format="%(message)s",
+    )
+    assert session.exit_code == ExitCode.FAILED
+    assert len(session.execution_reports) == 2
+    for report in session.execution_reports:
+        task = report.task
+        start, end = task.attributes["duration"]
+        assert 0 <= end - start <= task.attributes["elapsed"] + 1e-6
+        logs = [
+            text
+            for when, kind, text in task.report_sections
+            if when == "call" and kind == "log"
+        ]
+        assert len(logs) == 1
+        if "task_success" in task.name:
+            assert report.outcome == TaskOutcome.SUCCESS
+            assert "done once" in logs[0]
+            assert "before failure" not in logs[0]
+        else:
+            assert report.outcome == TaskOutcome.FAIL
+            assert "before failure" in logs[0]
+            assert "done once" not in logs[0]
+    assert sorted((tmp_path / "tasks.log").read_text().splitlines()) == [
+        "before failure",
+        "done once",
+    ]

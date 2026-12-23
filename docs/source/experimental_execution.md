@@ -108,8 +108,8 @@ may still refer to the coordinator.
 
 ## Named transports
 
-Point multiple Coiled executors at the same transport by setting
-`transport = "cluster"` in each executor table.
+Point multiple Coiled executors at the same transport by setting `transport = "cluster"`
+in each executor table.
 
 ```toml
 [tool.pytask.ini_options.transports.files]
@@ -124,11 +124,11 @@ local = "data"
 remote = "/mnt/project/data"
 ```
 
-Mount the same storage on both machines before running the build. Resolve relative
-local paths against the project root and use absolute paths on workers. The most
-specific matching mount wins. Workers read and write shared paths directly, so
-writes can remain visible after failure. The fallback handles files outside all
-mounts. Omit it to reject unmapped paths before submission.
+Mount the same storage on both machines before running the build. Resolve relative local
+paths against the project root and use absolute paths on workers. The most specific
+matching mount wins. Workers read and write shared paths directly, so writes can remain
+visible after failure. The fallback handles files outside all mounts. Omit it to reject
+unmapped paths before submission.
 
 ## Limits
 

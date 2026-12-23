@@ -64,21 +64,13 @@ class InlineTransport:
 
 
 @dataclass(frozen=True)
-class Entry:
-    """The index in the manifest is the submission-local artifact ID."""
-
-    relative: PurePosixPath
-    transfer: Transfer
-    content: bytes | None
-    product: bool
-
-
-@dataclass(frozen=True)
 class Payload:
-    """Only these fields cross the worker boundary."""
+    """The index in paths identifies a file throughout the round trip."""
 
     task: bytes
-    entries: tuple[Entry, ...]
+    paths: tuple[PurePosixPath, ...]
+    inputs: dict[int, tuple[Transfer, bytes]]
+    products: dict[int, Transfer]
 
 
 @dataclass(frozen=True)
@@ -175,17 +167,19 @@ def stage_task(
                 ids.setdefault(path, len(ids))
                 paths.add(path)
 
-    entries = []
+    destinations = []
+    staged = {}
+    transfers = {}
     for path, index in ids.items():
         transfer = transport.resolve(path)
-        content = transfer.stage(path) if path in inputs else None
-        entries.append(
-            Entry(_relative(path, root, index), transfer, content, path in products)
-        )
+        destinations.append(_relative(path, root, index))
+        if path in inputs:
+            staged[index] = (transfer, transfer.stage(path))
+        if path in products:
+            transfers[index] = transfer
     prepare_task_for_serialization(task)
-    payload = Payload(_dump(task, root, ids), tuple(entries))
-    transfers = {i: entry.transfer for i, entry in enumerate(entries) if entry.product}
-    return payload, Restoration(tuple(ids), transfers)
+    payload = Payload(_dump(task, root, ids), tuple(destinations), staged, transfers)
+    return payload, Restoration(tuple(ids), transfers.copy())
 
 
 def _destination(root: Path, relative: PurePosixPath) -> Path:
@@ -204,24 +198,23 @@ def run_remote_task(payload: Payload, worker: TaskWorker) -> RemoteResult:
     """Run in a fresh workspace and collect files before releasing it."""
     with TemporaryDirectory(prefix="pytask-") as directory:
         root = Path(directory)
-        paths = tuple(_destination(root, e.relative) for e in payload.entries)
+        paths = tuple(_destination(root, path) for path in payload.paths)
         if len(set(paths)) != len(paths):
             msg = "Workspace paths collide on this worker."
             raise ValueError(msg)
-        for path, entry in zip(paths, payload.entries, strict=True):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if entry.content is not None:
-                entry.transfer.materialize(entry.content, path)
+        for i in payload.products:
+            paths[i].parent.mkdir(parents=True, exist_ok=True)
+        for i, (transfer, artifact) in payload.inputs.items():
+            transfer.materialize(artifact, paths[i])
 
         task = _load(payload.task, paths)
         result = worker.run(task)
         files = {}
         if result.exc_info is None:
             try:
-                for i, entry in enumerate(payload.entries):
-                    if entry.product:
-                        _destination(root, entry.relative)
-                        files[i] = entry.transfer.stage(paths[i])
+                for i, transfer in payload.products.items():
+                    _destination(root, payload.paths[i])
+                    files[i] = transfer.stage(paths[i])
             except Exception as error:  # noqa: BLE001
                 result.exc_info = (type(error), error, None)
                 files.clear()

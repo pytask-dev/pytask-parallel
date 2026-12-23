@@ -1,0 +1,110 @@
+"""Bridge a coordinator thread and a lazily started asyncio loop."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import Future
+from concurrent.futures import wait
+from threading import Lock
+from threading import Thread
+from typing import TYPE_CHECKING
+
+from pytask import TaskResult
+
+if TYPE_CHECKING:
+    from collections.abc import Coroutine
+    from typing import Any
+
+
+class _AsyncFuture(Future[TaskResult]):
+    """Request cancellation on the loop, preserving a coroutine's late result."""
+
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, TaskResult]
+    ) -> None:
+        super().__init__()
+        self._loop = loop
+        self._requested = False
+        self._task: asyncio.Task[TaskResult]
+        loop.call_soon_threadsafe(self._start, coro)
+
+    def _start(self, coro: Coroutine[Any, Any, TaskResult]) -> None:
+        self._task = self._loop.create_task(coro)
+        self._task.add_done_callback(self._complete)
+
+    def cancel(self) -> bool:
+        """Return true only once the coroutine has actually cancelled."""
+        if not self.done():
+            # The loop processes _start before this callback, even on an
+            # immediate stop. Only the loop thread accesses the asyncio task.
+            self._loop.call_soon_threadsafe(self._request_cancel)
+        return self.cancelled()
+
+    def _request_cancel(self) -> None:
+        if not self._requested:
+            self._requested = self._task.cancel()
+
+    def _complete(self, task: asyncio.Task[TaskResult]) -> None:
+        if task.cancelled() and self._requested:
+            super().cancel()
+            self.set_running_or_notify_cancel()
+            return
+        try:
+            result = task.result()
+        except BaseException as error:  # noqa: BLE001
+            self.set_exception(error)
+        else:
+            self.set_result(result)
+
+
+class EventLoopRunner:
+    """One owner submits and drains work from the coordinator thread."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.thread: Thread | None = None
+        self._closed = False
+        self._lock = Lock()
+        self._pending: set[Future[TaskResult]] = set()
+
+    def submit(self, coro: Coroutine[Any, Any, TaskResult]) -> Future[TaskResult]:
+        """Start lazily and retain the result until the owner can drain it."""
+        if self._closed:
+            coro.close()
+            msg = "Cannot submit to a closed event loop runner."
+            raise RuntimeError(msg)
+        if self.loop is None:
+            self.loop = asyncio.new_event_loop()
+            self.thread = Thread(target=self._run, args=(self.loop,), name=self.name)
+            self.thread.start()
+        future = _AsyncFuture(self.loop, coro)
+        with self._lock:
+            self._pending.add(future)
+        future.add_done_callback(self._discard)
+        return future
+
+    def _discard(self, future: Future[TaskResult]) -> None:
+        with self._lock:
+            self._pending.discard(future)
+
+    @staticmethod
+    def _run(loop: asyncio.AbstractEventLoop) -> None:
+        with asyncio.Runner(loop_factory=lambda: loop):
+            loop.run_forever()
+
+    def shutdown(self) -> None:
+        """Drain all submitted work before closing the loop and its I/O pool."""
+        if self._closed:
+            return
+        self._closed = True
+        if self.loop is None or self.thread is None:
+            return
+        try:
+            with self._lock:
+                pending = self._pending.copy()
+            wait(pending)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join()
+            self._pending.clear()

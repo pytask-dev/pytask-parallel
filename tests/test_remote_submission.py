@@ -44,8 +44,12 @@ def execute(payload, worker):
     return job
 
 
-def backend(runner, root, submit=execute):
-    return RemoteExecutor(runner, TaskWorker(), root, InlineTransport(), submit, 1)
+def backend(runner, root, submit=execute, limit=1):
+    class FakeExecutor(RemoteExecutor):
+        def submit_remote(self, task, payload):  # noqa: ARG002
+            return submit(payload, self.worker)
+
+    return FakeExecutor(runner, TaskWorker(), root, InlineTransport(), limit)
 
 
 def request_cancel(runner, future):
@@ -221,9 +225,7 @@ def test_staging_slot_released_before_job_completion(tmp_path, runner):
             submitted.set()
         return job
 
-    executor = RemoteExecutor(
-        runner, TaskWorker(), tmp_path, InlineTransport(), submit, 3
-    )
+    executor = backend(runner, tmp_path, submit, 3)
     executor._staging = StagingLimit(1)  # noqa: SLF001 - observe semaphore contention
     task = TaskWithoutPath(name="compute", function=lambda: None)
     first = executor.submit(task)

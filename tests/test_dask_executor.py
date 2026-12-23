@@ -15,8 +15,6 @@ from pytask import build
 from pytask_parallel.adapters import DaskBackend
 from pytask_parallel.adapters import create_dask_executor
 from pytask_parallel.adapters import pytask_unconfigure
-from pytask_parallel.remote import DirectExecutor
-from pytask_parallel.remote import StagingExecutor
 
 OPT = {"execution-engine": True}
 
@@ -48,9 +46,7 @@ def test_external(tmp_path, cluster, route):
             executor = create_dask_executor(
                 session, worker=TaskWorker(exclusive_process=False), **options
             )
-        assert isinstance(
-            executor, DirectExecutor if route == "direct" else StagingExecutor
-        )
+        assert (executor.transport is None) == (route == "direct")
         assert isinstance(executor.backend, DaskBackend)
         assert executor.capacity().available.n_workers is None
         try:
@@ -98,7 +94,7 @@ def test_no_implicit_discovery(tmp_path, cluster):
     session = Session(config={"root": tmp_path})
     with Client(cluster) as existing:
         executor = create_dask_executor(session, worker=TaskWorker(), n_workers=1)
-        assert isinstance(executor, DirectExecutor)
+        assert executor.transport is None
         assert isinstance(executor.backend, DaskBackend)
         assert executor.backend.client is None
         executor.shutdown()
@@ -148,8 +144,9 @@ def test_cancel_direct_without_workers(tmp_path):
         LocalCluster(n_workers=0, processes=False, dashboard_address=None) as empty,
         Client(empty, set_as_default=False) as client,
     ):
+        session = Session(config={"root": tmp_path})
         executor = create_dask_executor(
-            Session(config={"root": tmp_path}),
+            session,
             worker=TaskWorker(),
             client=client,
             transport="direct",
@@ -157,8 +154,10 @@ def test_cancel_direct_without_workers(tmp_path):
         )
         future = executor.submit(TaskWithoutPath(name="compute", function=noop))
         assert executor.capacity().available.n_workers == 0
-        assert future.cancel()
+        future.cancel()
         executor.shutdown()
+        pytask_unconfigure(session)
+        assert future.cancelled()
         assert executor.capacity().available.n_workers == 1
         assert client.status == "running"
 
@@ -167,12 +166,14 @@ def test_cleanup_after_client_failure(tmp_path, monkeypatch):
     cluster = Mock()
     monkeypatch.setattr("distributed.LocalCluster", Mock(return_value=cluster))
     monkeypatch.setattr("distributed.Client", Mock(side_effect=ConnectionError))
-    executor = create_dask_executor(
-        Session(config={"root": tmp_path}), worker=TaskWorker(), n_workers=1
-    )
-    with pytest.raises(ConnectionError):
-        executor.submit(TaskWithoutPath(name="compute", function=noop))
-    executor.shutdown()
+    session = Session(config={"root": tmp_path})
+    executor = create_dask_executor(session, worker=TaskWorker(), n_workers=1)
+    try:
+        with pytest.raises(ConnectionError):
+            executor.submit(TaskWithoutPath(name="compute", function=noop)).result(10)
+    finally:
+        executor.shutdown()
+        pytask_unconfigure(session)
     cluster.close.assert_called_once()
 
 
@@ -185,5 +186,6 @@ def test_direct_backend_receives_task_for_bound_callable(cluster):
     with Client(cluster, set_as_default=False) as client:
         backend = DaskBackend(compute, client=client, address=None, n_workers=None)
         task = TaskWithoutPath(name="compute", function=noop)
+        backend.initialize()
         assert backend.submit(task, task).result(10) == "compute result"
         backend.shutdown()

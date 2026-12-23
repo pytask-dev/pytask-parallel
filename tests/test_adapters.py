@@ -14,7 +14,7 @@ from pytask import cli
 from rich.traceback import Trace
 
 from pytask_parallel import ParallelBackend
-from pytask_parallel import adapters
+from pytask_parallel import execute
 from pytask_parallel.adapters import _as_future
 from pytask_parallel.backends import registry
 
@@ -265,7 +265,7 @@ class LockNode(PythonNode):
 @pytest.mark.parametrize("backend", ["processes", "threads", "loky"])
 def test_worker_bypasses_legacy_submission(tmp_path, monkeypatch, backend):
     legacy = Mock(side_effect=AssertionError("legacy submission"))
-    monkeypatch.setattr(adapters, "submit_task", legacy)
+    monkeypatch.setattr(execute, "submit_task", legacy)
     (tmp_path / "task_direct.py").write_text("""
 def task_direct():
     print("direct")

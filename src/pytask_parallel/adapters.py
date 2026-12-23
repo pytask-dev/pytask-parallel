@@ -7,7 +7,6 @@ import re
 from concurrent.futures import Executor
 from concurrent.futures import Future
 from concurrent.futures import wait
-from contextlib import ExitStack
 from functools import partial
 from importlib import import_module
 from threading import Lock
@@ -228,10 +227,8 @@ class CoiledExecutor(RemoteExecutor):
         if options.get("threads_per_worker", 1) != 1:
             msg = "Coiled task capture requires threads_per_worker=1."
             raise ValueError(msg)
-        options.setdefault("name", f"pytask-{uuid4().hex[:12]}")
         inspect.signature(self._factory).bind(n_workers=n_workers, **options)
         self._options = dict(options, n_workers=n_workers)
-        self._resources = ExitStack()
         self._function: Any = None
         self._lock = Lock()
         if "_remote_runner" not in session.config:
@@ -248,16 +245,6 @@ class CoiledExecutor(RemoteExecutor):
         """Coiled forwards the key to distributed.Client.submit."""
         with self._lock:
             if self._function is None:
-                func = self._factory(**self._options)(run_remote_task)
-                # Accessing these properties during shutdown can start a new
-                # cluster if Coiled has already discarded a failed one.
-                self._resources.callback(func.cluster.close)
-                self._resources.callback(func.client.close)
-                self._function = func
+                self._function = self._factory(**self._options)(run_remote_task)
         job = self._function.submit(payload, self.worker, key=_task_key(task))
         return job if isinstance(job, Future) else _DistributedFuture(job)
-
-    def shutdown(self) -> None:
-        """Drain publication before closing provisioned resources."""
-        with self._resources:
-            super().shutdown()

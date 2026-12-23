@@ -121,8 +121,9 @@ def task_two(data=Path("data"), produces=Path("result")):
     assert calls[0][0]["region"] == "eu-central-1"
     assert calls[0][0]["n_workers"] == [0, 100]
     assert calls[0][0] is calls[1][0]
-    client.close.assert_called_once()
-    cluster.close.assert_called_once()
+    assert "name" not in calls[0][0]
+    client.close.assert_not_called()
+    cluster.close.assert_not_called()
     assert "_remote_runner" not in session.config
 
 
@@ -159,35 +160,29 @@ def test_real_function_with_local_client(tmp_path, monkeypatch):
             pytask_unconfigure(session)
 
 
-def test_shutdown_never_reopens_a_failed_cluster(tmp_path, monkeypatch):
+def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
     session = Session(config={"root": tmp_path})
-    cluster = Mock()
-    client = Mock()
-
-    class Function:
-        failed = False
-
-        @property
-        def cluster(self):
-            assert not self.failed
-            return cluster
-
-        @property
-        def client(self):
-            return client
-
-        def submit(self, *_args, **_kwargs):
-            self.failed = True
-            raise ConnectionError
-
-    monkeypatch.setattr(coiled, "function", lambda **_kwargs: lambda _func: Function())
-    executor = CoiledExecutor(session, worker=TaskWorker())
+    function = Mock(spec=["submit"])
+    function.submit.side_effect = ConnectionError
+    factory = Mock(return_value=Mock(return_value=function))
+    monkeypatch.setattr(coiled, "function", factory)
+    executor = CoiledExecutor(
+        session,
+        worker=TaskWorker(),
+        name="compute",
+        keepalive="10 minutes",
+        shutdown_on_close=False,
+    )
     try:
         with pytest.raises(ConnectionError):
             executor.submit(TaskWithoutPath(name="compute", function=task_a)).result(5)
         executor.shutdown()
         executor.shutdown()
-        client.close.assert_called_once()
-        cluster.close.assert_called_once()
+        factory.assert_called_once_with(
+            name="compute",
+            keepalive="10 minutes",
+            shutdown_on_close=False,
+            n_workers=None,
+        )
     finally:
         pytask_unconfigure(session)

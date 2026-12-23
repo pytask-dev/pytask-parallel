@@ -108,7 +108,7 @@ def test_cancellation_and_capacity():
     executor = AsyncioExecutor(Mock(), n_workers=1)
     assert executor.capacity().total.n_workers == 1
     assert executor.thread is None
-    task = Mock(function=hold, execute=hold, depends_on={}, produces={})
+    task = Mock(markers=[], function=hold, execute=hold, depends_on={}, produces={})
     future = executor.submit(task)
     try:
         assert started.wait(timeout=10)
@@ -155,7 +155,7 @@ def test_task_cannot_stop_shared_loop(error):
         raise error
 
     executor = AsyncioExecutor(Mock(), n_workers=1)
-    task = Mock(function=fail, execute=fail, depends_on={}, produces={})
+    task = Mock(markers=[], function=fail, execute=fail, depends_on={}, produces={})
     try:
         for _ in range(2):
             assert executor.capacity().available.n_workers == 1
@@ -214,7 +214,7 @@ def test_coroutine_can_finish_after_cancel_request():
             await asyncio.sleep(0)
 
     executor = AsyncioExecutor(Mock(), n_workers=1)
-    task = Mock(function=finish, execute=finish, depends_on={}, produces={})
+    task = Mock(markers=[], function=finish, execute=finish, depends_on={}, produces={})
     future = executor.submit(task)
     try:
         assert started.wait(timeout=5)

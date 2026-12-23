@@ -151,6 +151,14 @@ and return declared files before downstream tasks start. Keep files small enough
 in memory. Use the paths passed to your function because paths constructed at runtime
 may still refer to the coordinator.
 
+## Cluster startup
+
+Each named Dask or Coiled executor starts its connection on the first submission. All
+submissions share that startup attempt. While it runs, up to eight tasks per executor
+can stage inputs. Direct execution skips staging and still lets the coordinator schedule
+other work during startup. Cancelling one task leaves startup running for the others.
+Shutdown waits for startup to finish.
+
 ## Named transports
 
 A private local Dask cluster runs directly on the same filesystem. External Dask clients

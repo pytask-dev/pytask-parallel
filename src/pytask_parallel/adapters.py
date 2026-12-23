@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from distributed import Client
     from pytask import PTask
     from pytask import Session
+    from pytask import TaskResult
     from pytask import TaskWorker
 
     from pytask_parallel.remote import OrchestratedBackend
@@ -137,7 +138,7 @@ def create_pool_executor(
     *,
     worker: TaskWorker,
     n_workers: int | None = None,
-) -> DirectExecutor | StagingExecutor:
+) -> DirectExecutor | OrchestratedExecutor:
     """Bind the common worker and let the coordinator measure capacity."""
     limit = n_workers if n_workers is not None else session.config["n_workers"]
     spec = registry.registry.get(kind)
@@ -171,20 +172,21 @@ class PoolBackend(Generic[_Arg, _T]):
 
     def initialize(self) -> None:
         """Create the pool once before concurrent submissions."""
+        self.pool = self._create_pool()
+
+    def _create_pool(self) -> Executor:
         set_worker_root(self.session.config["root"])
         if (
             self.kind == ParallelBackend.LOKY
             and self.session.config["_named_executors"]
         ):
-            self.pool = independent_loky_executor(self.workers)
-        else:
-            self.pool = registry.get_parallel_backend(self.kind, n_workers=self.workers)
+            return independent_loky_executor(self.workers)
+        return registry.get_parallel_backend(self.kind, n_workers=self.workers)
 
     def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
         """Direct pools start on the coordinator's first submission."""
         if self.pool is None:
-            self.initialize()
-        assert self.pool is not None
+            self.pool = self._create_pool()
         if (
             argument is task
             and registry.registry[self.kind].worker_type == WorkerType.PROCESSES

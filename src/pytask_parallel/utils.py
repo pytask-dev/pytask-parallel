@@ -8,14 +8,13 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import cast
 
 from pytask import NodeLoadError
 from pytask import PNode
 from pytask import PPathNode
 from pytask import PProvisionalNode
-from pytask.tree_util import PyTree
-from pytask.tree_util import tree_map_with_path
+from pytask import TaskResult
+from pytask import load_task_arguments
 
 from pytask_parallel.nodes import RemotePathNode
 from pytask_parallel.typing import is_local_path
@@ -27,8 +26,8 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from pytask import PTask
+    from pytask.tree_util import PyTree
 
-    from pytask_parallel.wrappers import WrapperResult
 
 try:
     from coiled.function import Function as CoiledFunction
@@ -47,17 +46,14 @@ __all__ = [
 
 
 def parse_future_result(
-    future: Future[WrapperResult],
-) -> WrapperResult:
+    future: Future[TaskResult],
+) -> TaskResult:
     """Parse the result of a future."""
     # An exception was raised before the task was executed.
     future_exception = future.exception()
     if future_exception is not None:
-        # Prevent circular import for loky backend.
-        from pytask_parallel.wrappers import WrapperResult  # noqa: PLC0415
-
         exc_info = _parse_future_exception(future_exception)
-        return WrapperResult(
+        return TaskResult(
             carry_over_products=None,
             warning_reports=[],
             exc_info=exc_info,
@@ -67,67 +63,22 @@ def parse_future_result(
     return future.result()
 
 
-def _safe_load(
-    path: tuple[Any, ...],
-    node: PNode | PProvisionalNode,
-    task: PTask,
-    *,
-    is_product: bool,
-    remote: bool,
-) -> Any:  # noqa: ANN401
-    """Load a node and catch exceptions."""
-    _rich_traceback_guard = True
-    # Get the argument name like "path" or "return" for function returns.
-    argument = path[0]
-
-    # Replace local path nodes with remote path nodes if necessary.
-    if (
-        remote
-        and argument != "return"
-        and isinstance(node, PPathNode)
-        and is_local_path(node.path)
-    ):
-        return RemotePathNode.from_path_node(node, is_product=is_product)
-
-    try:
-        return node.load(is_product=is_product)
-    except Exception as e:
-        msg = f"Exception while loading node {node.name!r} of task {task.name!r}"
-        raise NodeLoadError(msg) from e
-
-
 def create_kwargs_for_task(task: PTask, *, remote: bool) -> dict[str, PyTree[Any]]:
-    """Create kwargs for task function."""
-    parameters = inspect.signature(task.function).parameters
+    """Load arguments on the coordinator, staging local paths for remote workers."""
+    if not remote:
+        return load_task_arguments(task)
 
-    kwargs = {}
+    def load_remote(node: PNode | PProvisionalNode, is_product: bool) -> Any:  # noqa: ANN401, FBT001
+        _rich_traceback_guard = True
+        if isinstance(node, PPathNode) and is_local_path(node.path):
+            return RemotePathNode.from_path_node(node, is_product=is_product)
+        try:
+            return node.load(is_product=is_product)
+        except Exception as e:
+            msg = f"Exception while loading node {node.name!r} of task {task.name!r}"
+            raise NodeLoadError(msg) from e
 
-    for name, value in task.depends_on.items():
-        kwargs[name] = tree_map_with_path(
-            lambda p, x: _safe_load(
-                (name, *p),  # noqa: B023
-                x,
-                task,
-                is_product=False,
-                remote=remote,
-            ),
-            cast("Any", value),
-        )
-
-    for name, value in task.produces.items():
-        if name in parameters:
-            kwargs[name] = tree_map_with_path(
-                lambda p, x: _safe_load(
-                    (name, *p),  # noqa: B023
-                    x,
-                    task,
-                    is_product=True,
-                    remote=remote,
-                ),
-                cast("Any", value),
-            )
-
-    return kwargs
+    return load_task_arguments(task, loader=load_remote)
 
 
 def _parse_future_exception(

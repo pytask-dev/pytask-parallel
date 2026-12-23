@@ -8,62 +8,65 @@ import warnings
 from contextlib import redirect_stderr
 from contextlib import redirect_stdout
 from contextlib import suppress
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
-from attrs import define
-from pytask import PNode
-from pytask import PPathNode
-from pytask import PProvisionalNode
+from pytask import ExecutionReport
 from pytask import PTask
-from pytask import PythonNode
+from pytask import TaskOutcome
+from pytask import TaskResult
 from pytask import Traceback
 from pytask import WarningReport
+from pytask import collect_task_products
 from pytask import console
 from pytask import parse_warning_filter
 from pytask import warning_record_to_str
 from pytask.tree_util import PyTree
 from pytask.tree_util import tree_map
-from pytask.tree_util import tree_map_with_path
-from pytask.tree_util import tree_structure
 
 from pytask_parallel.nodes import RemotePathNode
 from pytask_parallel.tracebacks import RICH_VERSION
+from pytask_parallel.tracebacks import RemoteExecutionReport
 from pytask_parallel.tracebacks import SourceExcerpts
 from pytask_parallel.tracebacks import capture_source_excerpts
-from pytask_parallel.typing import CarryOverPath
-from pytask_parallel.typing import is_local_path
 from pytask_parallel.utils import CoiledFunction
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from types import TracebackType
 
     from pytask import Mark
     from rich.console import ConsoleOptions
-    from rich.traceback import Trace
 
 
 __all__ = ["wrap_task_in_process", "wrap_task_in_thread"]
 
 
-@define(kw_only=True)
-class WrapperResult:
-    carry_over_products: PyTree[CarryOverPath | PythonNode | None]
-    warning_reports: list[WarningReport]
-    exc_info: (
-        tuple[type[BaseException], BaseException, TracebackType | Trace | str | None]
-        | None
-    )
-    stdout: str
-    stderr: str
+@dataclass(kw_only=True)
+class WrapperResult(TaskResult):
+    """Preserve remote source excerpts for the coordinator."""
+
     excerpts: SourceExcerpts | None = None
 
+    def failure_report(self, task: PTask) -> ExecutionReport:
+        if self.excerpts is None:
+            return super().failure_report(task)
+        return RemoteExecutionReport(
+            task=task,
+            outcome=TaskOutcome.FAIL,
+            exc_info=self.exc_info,
+            sections=task.report_sections,
+            excerpts=self.excerpts,
+        )
 
-def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> WrapperResult:  # noqa: ANN401
+
+_handle_function_products = collect_task_products
+
+
+def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> TaskResult:  # noqa: ANN401
     """Mock execution function such that it returns the same as for processes.
 
     The function for processes returns ``warning_reports`` and an ``exception``. With
@@ -77,7 +80,7 @@ def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> WrapperR
     except Exception as exc:  # noqa: BLE001
         exc_info = (type(exc), exc, exc.__traceback__)
     else:
-        _handle_function_products(task, out, remote=remote)
+        collect_task_products(task, out, remote=remote)
         exc_info = None
     return WrapperResult(
         carry_over_products=None,
@@ -98,7 +101,7 @@ def wrap_task_in_process(  # noqa: PLR0913
     session_filterwarnings: tuple[str, ...],
     show_locals: bool,
     task_filterwarnings: tuple[Mark, ...],
-) -> WrapperResult:
+) -> TaskResult:
     """Execute a task in a spawned process.
 
     Return a Rich trace for the caller to render. For remote workers, include
@@ -149,7 +152,7 @@ def wrap_task_in_process(  # noqa: PLR0913
             processed_exc_info = (exc_type, exc, transported_traceback)
             products = None
         else:
-            products = _handle_function_products(task, out, remote=remote)
+            products = collect_task_products(task, out, remote=remote)
             processed_exc_info = None
 
         _delete_local_files_on_remote(kwargs)
@@ -223,89 +226,6 @@ def _render_traceback_to_string(
     """Render a traceback while the worker still has access to its source files."""
     segments = console.render(cast("Any", traceback), options=console_options)
     return "".join(segment.text for segment in segments)
-
-
-def _handle_function_products(
-    task: PTask,
-    out: Any,  # noqa: ANN401
-    *,
-    remote: bool = False,
-) -> PyTree[CarryOverPath | PythonNode | None]:
-    """Handle the products of the task.
-
-    The functions first responsibility is to push the returns of the function to the
-    defined nodes.
-
-    Its second responsibility is to carry over products from remote to local
-    environments if the product is a :class:`PPathNode` with a local path.
-
-    """
-    # Check that the return value has the correct structure.
-    if "return" in task.produces:
-        structure_out = tree_structure(out)
-        structure_return = tree_structure(cast("Any", task.produces["return"]))
-        # strict must be false when none is leaf.
-        if not structure_return.is_prefix(structure_out, strict=False):
-            msg = (
-                "The structure of the return annotation is not a subtree of "
-                "the structure of the function return.\n\nFunction return: "
-                f"{structure_out}\n\nReturn annotation: {structure_return}"
-            )
-            raise ValueError(msg)
-
-    def _save_and_carry_over_product(
-        path: tuple[Any, ...], node: PNode | PProvisionalNode
-    ) -> CarryOverPath | PythonNode | None:
-        argument = path[0]
-
-        # Handle the case when it is not a return annotation product.
-        if argument != "return":
-            if isinstance(node, PythonNode):
-                return node
-
-            # If the product was a local path and we are remote, we load the file
-            # content as bytes and carry it over.
-            if isinstance(node, PPathNode) and is_local_path(node.path) and remote:
-                return CarryOverPath(content=node.path.read_bytes())
-            return None
-
-        # If it is a return value annotation, index the return until we get the value.
-        value = out
-        for p in path[1:]:
-            value = value[p]
-
-        return _save_return_product(node, value, remote=remote)
-
-    return cast(
-        "PyTree[CarryOverPath | PythonNode | None]",
-        tree_map_with_path(
-            _save_and_carry_over_product,
-            cast("Any", task.produces),
-        ),
-    )
-
-
-def _save_return_product(
-    node: PNode | PProvisionalNode,
-    value: Any,  # noqa: ANN401
-    *,
-    remote: bool,
-) -> CarryOverPath | PythonNode | None:
-    """Save a concrete return product or defer a provisional one to collection."""
-    if isinstance(node, PProvisionalNode):
-        return None
-
-    # Python nodes must be carried back to the main process.
-    if isinstance(node, PythonNode):
-        node.save(value=value)
-        return node
-
-    # Local paths on remote workers are saved by the main process.
-    if isinstance(node, PPathNode) and is_local_path(node.path) and remote:
-        return PythonNode(value=value)
-
-    node.save(value)
-    return None
 
 
 def _write_local_files_to_remote(

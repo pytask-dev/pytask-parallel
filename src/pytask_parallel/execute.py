@@ -9,29 +9,21 @@ from typing import Any
 from typing import cast
 
 import cloudpickle
-from _pytask.node_protocols import PPathNode
 from attrs import define
 from attrs import field
 from pytask import ExecutionReport
-from pytask import PNode
 from pytask import PTask
-from pytask import PythonNode
 from pytask import Session
-from pytask import TaskOutcome
+from pytask import apply_task_products
 from pytask import console
 from pytask import get_marks
 from pytask import hookimpl
-from pytask.tree_util import PyTree
-from pytask.tree_util import tree_map
-from pytask.tree_util import tree_structure
 
 from pytask_parallel.backends import ParallelBackend
 from pytask_parallel.backends import WorkerType
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.tracebacks import RICH_VERSION
-from pytask_parallel.tracebacks import RemoteExecutionReport
-from pytask_parallel.typing import CarryOverPath
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import create_kwargs_for_task
 from pytask_parallel.utils import get_module
@@ -42,7 +34,7 @@ from pytask_parallel.utils import strip_annotation_locals
 if TYPE_CHECKING:
     from concurrent.futures import Future
 
-    from pytask_parallel.wrappers import WrapperResult
+    from pytask import TaskResult
 
 
 def _get_task_from_dag(session: Session, task_name: str) -> PTask:
@@ -157,7 +149,7 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                             )
                             running_tasks.pop(task_name)
                         else:
-                            _update_carry_over_products(
+                            apply_task_products(
                                 task, wrapper_result.carry_over_products
                             )
 
@@ -205,21 +197,12 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
     return True
 
 
-def _create_failure_report(task: PTask, result: WrapperResult) -> ExecutionReport:
-    assert result.exc_info is not None  # noqa: S101
-    if result.excerpts is not None:
-        return RemoteExecutionReport(
-            task=task,
-            outcome=TaskOutcome.FAIL,
-            exc_info=result.exc_info,
-            sections=task.report_sections,
-            excerpts=result.excerpts,
-        )
-    return ExecutionReport.from_task_and_exception(task, result.exc_info)
+def _create_failure_report(task: PTask, result: TaskResult) -> ExecutionReport:
+    return result.failure_report(task)
 
 
 @hookimpl
-def pytask_execute_task(session: Session, task: PTask) -> Future[WrapperResult]:
+def pytask_execute_task(session: Session, task: PTask) -> Future[TaskResult]:
     """Execute a task.
 
     The task function is wrapped according to the worker type and submitted to the
@@ -306,48 +289,6 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[WrapperResult]:
 def pytask_unconfigure() -> None:
     """Clean up the parallel executor."""
     registry.reset()
-
-
-def _update_carry_over_products(
-    task: PTask, carry_over_products: PyTree[CarryOverPath | PythonNode | None] | None
-) -> None:
-    """Update products carry over from a another process or remote worker.
-
-    The python node can be a regular one passing the value to another python node.
-
-    In other instances the python holds a string or bytes from a RemotePathNode.
-
-    """
-
-    def _update_carry_over_node(
-        x: PNode, y: CarryOverPath | PythonNode | None
-    ) -> PNode:
-        if y is None:
-            return x
-        if isinstance(x, PPathNode) and isinstance(y, CarryOverPath):
-            x.path.write_bytes(y.content)
-            return x
-        if isinstance(y, PythonNode):
-            x.save(y.load())
-            return x
-        raise NotImplementedError
-
-    # ``PTask`` exposes node trees via a recursive alias that ``ty`` cannot prove
-    # equivalent to ``PyTree``. The tree utilities accept the same runtime shapes.
-    products_tree = cast("Any", task.produces)
-    carry_over_tree = cast("Any", carry_over_products)
-    structure_carry_over_products = tree_structure(carry_over_tree)
-    structure_produces = tree_structure(products_tree)
-    # strict must be false when none is leaf.
-    if structure_produces.is_prefix(structure_carry_over_products, strict=False):
-        task.produces = cast(
-            "dict[str, Any]",
-            tree_map(
-                _update_carry_over_node,
-                products_tree,
-                carry_over_tree,
-            ),
-        )
 
 
 @define(kw_only=True)

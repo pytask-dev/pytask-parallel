@@ -15,7 +15,8 @@ from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
 
-from pytask_parallel.asyncio_executor import AsyncioExecutor
+from pytask_parallel.asyncio_executor import AsyncioBackend
+from pytask_parallel.asyncio_executor import create_asyncio_executor
 from pytask_parallel.event_loop import EventLoopRunner
 
 OPT = {"execution-engine": True}
@@ -106,9 +107,10 @@ def test_cancellation_and_capacity():
             await asyncio.sleep(0)
             stopped.set()
 
-    executor = AsyncioExecutor(Mock(), n_workers=1)
+    executor = create_asyncio_executor(Mock(), n_workers=1)
+    assert isinstance(executor.backend, AsyncioBackend)
     assert executor.capacity().total.n_workers == 1
-    assert executor.runner.thread is None
+    assert executor.backend.runner.thread is None
     task = Mock(markers=[], function=hold, execute=hold, depends_on={}, produces={})
     future = executor.submit(task)
     try:
@@ -120,10 +122,10 @@ def test_cancellation_and_capacity():
     assert stopped.is_set()
     with pytest.raises(CancelledError):
         future.result()
-    assert executor.runner.loop is not None
-    assert executor.runner.loop.is_closed()
-    assert executor.runner.thread is not None
-    assert not executor.runner.thread.is_alive()
+    assert executor.backend.runner.loop is not None
+    assert executor.backend.runner.loop.is_closed()
+    assert executor.backend.runner.thread is not None
+    assert not executor.backend.runner.thread.is_alive()
 
 
 def test_asyncio_failure_does_not_stop_independent_work(tmp_path):
@@ -155,7 +157,8 @@ def test_task_cannot_stop_shared_loop(error):
         await asyncio.sleep(0)
         raise error
 
-    executor = AsyncioExecutor(Mock(), n_workers=1)
+    executor = create_asyncio_executor(Mock(), n_workers=1)
+    assert isinstance(executor.backend, AsyncioBackend)
     task = Mock(markers=[], function=fail, execute=fail, depends_on={}, produces={})
     try:
         for _ in range(2):
@@ -214,7 +217,8 @@ def test_coroutine_can_finish_after_cancel_request():
         except asyncio.CancelledError:
             await asyncio.sleep(0)
 
-    executor = AsyncioExecutor(Mock(), n_workers=1)
+    executor = create_asyncio_executor(Mock(), n_workers=1)
+    assert isinstance(executor.backend, AsyncioBackend)
     task = Mock(markers=[], function=finish, execute=finish, depends_on={}, produces={})
     future = executor.submit(task)
     try:
@@ -244,7 +248,8 @@ def test_cancel_during_product_write_preserves_outcome(fail):
             super().save(value)
 
     output = BlockingProduct()
-    executor = AsyncioExecutor(Mock(), n_workers=1)
+    executor = create_asyncio_executor(Mock(), n_workers=1)
+    assert isinstance(executor.backend, AsyncioBackend)
     task = TaskWithoutPath(
         name="compute", function=compute, produces={"return": output}
     )
@@ -253,8 +258,8 @@ def test_cancel_during_product_write_preserves_outcome(fail):
         assert started.wait(timeout=5)
         future.cancel()
         # Process the cancellation request while the writer is still blocked.
-        assert executor.runner.loop is not None
-        executor.runner.loop.call_soon_threadsafe(release.set)
+        assert executor.backend.runner.loop is not None
+        executor.backend.runner.loop.call_soon_threadsafe(release.set)
         result = future.result(timeout=5)
         if fail:
             assert result.exc_info is not None
@@ -276,7 +281,7 @@ def test_import_and_product_errors_in_fresh_process():
             sys.executable,
             "-c",
             (
-                "from pytask_parallel.asyncio_executor import AsyncioExecutor\n"
+                "from pytask_parallel.asyncio_executor import create_asyncio_executor\n"
                 "from tests.test_asyncio_executor import _check_product_error\n"
                 "_check_product_error(SystemExit)\n"
                 "_check_product_error(KeyboardInterrupt)"
@@ -296,7 +301,8 @@ def _check_product_error(error):
     async def compute():
         return 42
 
-    executor = AsyncioExecutor(Mock(), n_workers=1)
+    executor = create_asyncio_executor(Mock(), n_workers=1)
+    assert isinstance(executor.backend, AsyncioBackend)
     broken = TaskWithoutPath(
         name="broken", function=compute, produces={"return": BrokenProduct()}
     )
@@ -310,8 +316,8 @@ def _check_product_error(error):
         assert output.load() == 42
     finally:
         executor.shutdown()
-    assert executor.runner.thread is not None
-    assert not executor.runner.thread.is_alive()
+    assert executor.backend.runner.thread is not None
+    assert not executor.backend.runner.thread.is_alive()
 
 
 def test_output_isolated_across_routes(tmp_path):
@@ -363,7 +369,8 @@ def test_cancel_waits_for_loading():
     async def hold(value):
         raise AssertionError(value)
 
-    executor = AsyncioExecutor(Mock(), n_workers=1)
+    executor = create_asyncio_executor(Mock(), n_workers=1)
+    assert isinstance(executor.backend, AsyncioBackend)
     task = Mock(
         markers=[],
         function=hold,
@@ -375,8 +382,8 @@ def test_cancel_waits_for_loading():
     try:
         assert started.wait(timeout=5)
         future.cancel()
-        assert executor.runner.loop is not None
-        executor.runner.loop.call_soon_threadsafe(processed.set)
+        assert executor.backend.runner.loop is not None
+        executor.backend.runner.loop.call_soon_threadsafe(processed.set)
         assert processed.wait(timeout=5)
         assert not future.done()
     finally:

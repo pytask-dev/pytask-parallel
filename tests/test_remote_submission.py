@@ -52,7 +52,7 @@ def backend(runner, root, submit=execute, limit=1):
         def shutdown(self):
             pass
 
-    return StagingExecutor(runner, FakeBackend(), root, InlineTransport(), limit)
+    return StagingExecutor(FakeBackend(), limit, runner, root, InlineTransport())
 
 
 def request_cancel(runner, future):

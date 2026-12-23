@@ -10,6 +10,7 @@ from pytask import TaskWorker
 
 from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
+from pytask_parallel.remote import StagingExecutor
 from pytask_parallel.transport import run_remote_task
 from pytask_parallel.transport import stage_task
 from pytask_parallel.transports import configure_transports
@@ -86,6 +87,8 @@ def test_reuse(tmp_path):
         )
         for spec in config["_named_executors"].values()
     ]
+    assert isinstance(executors[0], StagingExecutor)
+    assert isinstance(executors[1], StagingExecutor)
     assert executors[0].transport is executors[1].transport
     for executor in executors:
         executor.shutdown()
@@ -189,3 +192,12 @@ def test_unused_mount(tmp_path):
     assert not payload.mounts
     assert restoration.restore(run_remote_task(payload, TaskWorker())).exc_info is None
     assert (tmp_path / "inline").is_file()
+
+
+def test_direct_is_reserved(tmp_path):
+    config = config_for(tmp_path)
+    config["_named_executors"]["cpu"]["transport"] = "direct"
+    configure_transports(config)
+    config["transports"]["direct"] = {"type": "inline"}
+    with pytest.raises(ValueError, match="reserved"):
+        configure_transports(config)

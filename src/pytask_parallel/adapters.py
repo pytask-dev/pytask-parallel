@@ -32,13 +32,15 @@ from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.execute import submit_task
-from pytask_parallel.remote import RemoteExecutor
+from pytask_parallel.remote import StagingExecutor
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import run_remote_task
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pytask import PTask
     from pytask import Session
     from pytask import TaskWorker
@@ -53,7 +55,7 @@ def register_executors(config: dict[str, Any]) -> None:
         "asyncio", AsyncioExecutor, shared_memory=True, exclusive_process=False
     )
     config["executors"].register(
-        "coiled", CoiledExecutor, shared_memory=False, exclusive_process=False
+        "coiled", create_coiled_executor, shared_memory=False, exclusive_process=False
     )
     for kind in ParallelBackend:
         if kind != ParallelBackend.NONE:
@@ -201,57 +203,68 @@ def _task_key(task: PTask) -> str:
     return f"pytask_{label}_{token}-0{uuid4().hex}"
 
 
-class CoiledExecutor(RemoteExecutor):
-    """Own one lazily provisioned Coiled Function per named route."""
+class CoiledBackend:
+    """Bind one callable per route, leaving cluster lifetime to Coiled."""
 
     def __init__(
-        self,
-        session: Session,
-        *,
-        worker: TaskWorker,
-        n_workers: int | list[int] | None = None,
-        transport: str | None = None,
-        **options: object,
+        self, func: Callable[[Payload], RemoteResult], options: dict[str, object]
     ) -> None:
         self._factory: Any = import_module("coiled").function
-        if n_workers is not None and not (
-            (type(n_workers) is int and n_workers > 0)
-            or (
-                isinstance(n_workers, list)
-                and len(n_workers) == 2  # noqa: PLR2004
-                and all(type(n) is int for n in n_workers)
-                and 0 <= n_workers[0] <= n_workers[1]
-                and n_workers[1] > 0
-            )
-        ):
-            msg = "Coiled n_workers must be a positive integer or [minimum, maximum]."
-            raise ValueError(msg)
-        # Automatic thread counts and custom worker options offer no
-        # guarantee of process-wide isolation.
-        extra = options.get("extra_kwargs")
-        exclusive = options.get("threads_per_worker", 1) == 1 and not (
-            isinstance(extra, dict) and "worker_options" in extra
-        )
-        inspect.signature(self._factory).bind(n_workers=n_workers, **options)
-        self._options = dict(options, n_workers=n_workers)
+        inspect.signature(self._factory).bind(**options)
+        self.func = func
+        self._options = options
         self._function: Any = None
         self._lock = Lock()
-        if "_remote_runner" not in session.config:
-            session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
-        super().__init__(
-            session.config["_remote_runner"],
-            replace(worker, exclusive_process=exclusive),
-            session.config["root"],
-            InlineTransport()
-            if transport is None
-            else session.config["_transports"][transport],
-            n_workers if isinstance(n_workers, int) else None,
-        )
 
-    def submit_remote(self, task: PTask, payload: Payload) -> Future[RemoteResult]:
-        """Coiled forwards the key to distributed.Client.submit."""
+    def submit(self, task: PTask, argument: Payload) -> Future[RemoteResult]:
+        """Forward a unique key with a stable task prefix."""
         with self._lock:
             if self._function is None:
-                self._function = self._factory(**self._options)(run_remote_task)
-        job = self._function.submit(payload, self.worker, key=_task_key(task))
+                self._function = self._factory(**self._options)(self.func)
+        job = self._function.submit(argument, key=_task_key(task))
         return job if isinstance(job, Future) else _DistributedFuture(job)
+
+    def shutdown(self) -> None:
+        """Coiled manages warm starts and client cleanup."""
+
+
+def create_coiled_executor(
+    session: Session,
+    *,
+    worker: TaskWorker,
+    n_workers: int | list[int] | None = None,
+    transport: str | None = None,
+    **options: object,
+) -> StagingExecutor:
+    """Configure the worker, admission limit and transport for a Coiled route."""
+    if n_workers is not None and not (
+        (type(n_workers) is int and n_workers > 0)
+        or (
+            isinstance(n_workers, list)
+            and len(n_workers) == 2  # noqa: PLR2004
+            and all(type(n) is int for n in n_workers)
+            and 0 <= n_workers[0] <= n_workers[1]
+            and n_workers[1] > 0
+        )
+    ):
+        msg = "Coiled n_workers must be a positive integer or [minimum, maximum]."
+        raise ValueError(msg)
+    # Automatic thread counts and custom worker options offer no
+    # guarantee of process-wide isolation.
+    extra = options.get("extra_kwargs")
+    exclusive = options.get("threads_per_worker", 1) == 1 and not (
+        isinstance(extra, dict) and "worker_options" in extra
+    )
+    func = partial(run_remote_task, worker=replace(worker, exclusive_process=exclusive))
+    backend = CoiledBackend(func, dict(options, n_workers=n_workers))
+    if "_remote_runner" not in session.config:
+        session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
+    return StagingExecutor(
+        session.config["_remote_runner"],
+        backend,
+        session.config["root"],
+        InlineTransport()
+        if transport is None
+        else session.config["_transports"][transport],
+        n_workers if isinstance(n_workers, int) else None,
+    )

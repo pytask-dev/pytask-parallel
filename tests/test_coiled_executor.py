@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from concurrent.futures import Future
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,8 +14,9 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 from pytask import build
 
-from pytask_parallel.adapters import CoiledExecutor
+from pytask_parallel.adapters import CoiledBackend
 from pytask_parallel.adapters import _task_key
+from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
 
 coiled = pytest.importorskip("coiled")
@@ -34,8 +36,8 @@ def test_capacity(tmp_path, workers, slots, monkeypatch):
     factory = Mock()
     monkeypatch.setattr(coiled, "function", factory)
     session = Session(config={"root": tmp_path})
-    executor = CoiledExecutor(session, worker=TaskWorker(), n_workers=workers)
-    other = CoiledExecutor(session, worker=TaskWorker())
+    executor = create_coiled_executor(session, worker=TaskWorker(), n_workers=workers)
+    other = create_coiled_executor(session, worker=TaskWorker())
     assert executor.runner is other.runner
     assert executor.capacity().available.n_workers == slots
     assert executor.capacity().total.n_workers == slots
@@ -48,7 +50,7 @@ def test_capacity(tmp_path, workers, slots, monkeypatch):
 @pytest.mark.parametrize("workers", [0, -1, True, [1], [4, 2], [-1, 2], [0, 0], "auto"])
 def test_invalid(tmp_path, workers):
     with pytest.raises(ValueError, match="n_workers"):
-        CoiledExecutor(
+        create_coiled_executor(
             Session(config={"root": tmp_path}), worker=TaskWorker(), n_workers=workers
         )
 
@@ -81,10 +83,10 @@ def test_coiled_build(tmp_path, monkeypatch):
 
     def factory(**options):
         def wrap(func):
-            def submit(payload, worker, key):
+            def submit(payload, key):
                 calls.append((options, key))
                 job = Future()
-                job.set_result(func(payload, worker))
+                job.set_result(func(payload))
                 return job
 
             return SimpleNamespace(
@@ -155,7 +157,9 @@ def test_real_function_with_local_client(tmp_path, monkeypatch):
     ):
         monkeypatch.setattr(cls, "cluster", property(lambda _: cluster))
         monkeypatch.setattr(cls, "client", property(lambda _: client))
-        executor = CoiledExecutor(session, worker=TaskWorker(), n_workers=[0, 100])
+        executor = create_coiled_executor(
+            session, worker=TaskWorker(), n_workers=[0, 100]
+        )
         try:
             task = TaskWithoutPath(name="compute", function=task_a)
             future = executor.submit(task)
@@ -172,7 +176,7 @@ def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
     function.submit.side_effect = ConnectionError
     factory = Mock(return_value=Mock(return_value=function))
     monkeypatch.setattr(coiled, "function", factory)
-    executor = CoiledExecutor(
+    executor = create_coiled_executor(
         session,
         worker=TaskWorker(),
         name="compute",
@@ -207,9 +211,12 @@ def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
 )
 def test_worker_isolation(tmp_path, options, exclusive):
     session = Session(config={"root": tmp_path})
-    executor = CoiledExecutor(session, worker=TaskWorker(), **options)
-    assert executor.worker.exclusive_process is exclusive
-    assert executor.worker.shared_memory is False
+    executor = create_coiled_executor(session, worker=TaskWorker(), **options)
+    assert isinstance(executor.backend, CoiledBackend)
+    assert isinstance(executor.backend.func, partial)
+    worker = executor.backend.func.keywords["worker"]
+    assert worker.exclusive_process is exclusive
+    assert worker.shared_memory is False
     executor.shutdown()
     pytask_unconfigure(session)
 
@@ -237,7 +244,7 @@ def test_coiled_thread_capture(tmp_path, monkeypatch):
     ):
         monkeypatch.setattr(cls, "cluster", property(lambda _: cluster))
         monkeypatch.setattr(cls, "client", property(lambda _: client))
-        executor = CoiledExecutor(
+        executor = create_coiled_executor(
             session, worker=TaskWorker(capture=CaptureMethod.FD), threads_per_worker=2
         )
         original = sys.stdout, sys.stderr

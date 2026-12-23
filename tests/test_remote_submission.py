@@ -4,8 +4,10 @@ import asyncio
 import weakref
 from concurrent.futures import CancelledError
 from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 from pytask import PathNode
@@ -14,7 +16,7 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.remote import StagingExecutor
+from pytask_parallel.remote import OrchestratedExecutor
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import run_remote_task
 
@@ -46,13 +48,16 @@ def execute(payload, worker):
 
 def backend(runner, root, submit=execute, limit=1):
     class FakeBackend:
+        def initialize(self):
+            pass
+
         def submit(self, task, argument):  # noqa: ARG002
             return submit(argument, TaskWorker())
 
         def shutdown(self):
             pass
 
-    return StagingExecutor(FakeBackend(), limit, runner, root, InlineTransport())
+    return OrchestratedExecutor(FakeBackend(), limit, runner, root, InlineTransport())
 
 
 def request_cancel(runner, future):
@@ -255,3 +260,97 @@ def test_staging_slot_released_before_job_completion(tmp_path, runner):
     assert first.result(5).exc_info is None
     assert second.result(5).exc_info is None
     assert executor.capacity().available.n_workers == 3
+
+
+def test_staging_overlaps_one_initialization(tmp_path, runner, monkeypatch):
+    starting, release, staged = Event(), Event(), Event()
+
+    def initialize():
+        starting.set()
+        assert release.wait(10)
+
+    calls = Mock(side_effect=initialize)
+    executor = backend(runner, tmp_path, limit=2)
+    monkeypatch.setattr(executor.backend, "initialize", calls)
+    original = InlineTransport.stage
+
+    def stage(self, path):
+        data = original(self, path)
+        staged.set()
+        return data
+
+    monkeypatch.setattr(InlineTransport, "stage", stage)
+    (tmp_path / "input").write_bytes(b"input")
+    task = make_task(tmp_path)
+    first = executor.submit(task)
+    try:
+        assert starting.wait(5)
+        assert staged.wait(5)
+        assert not first.done()
+        staged.clear()
+        second = executor.submit(task)
+        assert staged.wait(5)
+        assert executor.capacity().available.n_workers == 0
+        first.cancel()
+        with pytest.raises(CancelledError):
+            first.result(5)
+        assert not second.done()
+        assert not (tmp_path / "output").exists()
+    finally:
+        release.set()
+    assert second.result(5).exc_info is None
+    assert (tmp_path / "output").read_bytes() == b"input"
+    calls.assert_called_once()
+    executor.shutdown()
+
+
+def test_startup_failure_is_cached(tmp_path, runner, monkeypatch):
+    initialize = Mock(side_effect=ConnectionError("offline"))
+    submit = Mock()
+    executor = backend(runner, tmp_path, submit, limit=2)
+    monkeypatch.setattr(executor.backend, "initialize", initialize)
+    task = TaskWithoutPath(name="compute", function=lambda: None)
+    for job in [executor.submit(task), executor.submit(task)]:
+        with pytest.raises(ConnectionError, match="offline"):
+            job.result(5)
+    with pytest.raises(ConnectionError, match="offline"):
+        executor.submit(task).result(5)
+    assert executor.capacity().available.n_workers == 2
+    initialize.assert_called_once()
+    submit.assert_not_called()
+    executor.shutdown()
+
+
+def test_direct_cancellation_drains_startup(tmp_path, runner, monkeypatch):
+    starting, release, settled = Event(), Event(), Event()
+
+    def initialize():
+        starting.set()
+        assert release.wait(10)
+        settled.set()
+
+    def shutdown():
+        assert settled.is_set()
+
+    submit = Mock()
+    executor = backend(runner, tmp_path, submit)
+    executor.transport = None
+    monkeypatch.setattr(executor.backend, "initialize", initialize)
+    monkeypatch.setattr(executor.backend, "shutdown", shutdown)
+    task = TaskWithoutPath(name="work", function=lambda: None)
+    with ThreadPoolExecutor(1) as pool:
+        future = executor.submit(task)
+        try:
+            assert starting.wait(5)
+            future.cancel()
+            with pytest.raises(CancelledError):
+                future.result(5)
+            drain = pool.submit(executor.shutdown)
+            other = backend(runner, tmp_path)
+            assert other.submit(task).result(5).exc_info is None
+            other.shutdown()
+            assert not drain.done()
+        finally:
+            release.set()
+        drain.result(5)
+    submit.assert_not_called()

@@ -94,10 +94,10 @@ worker count lets Coiled see the full backlog for adaptive scaling. Each executo
 at most eight submissions concurrently. Dask learns durations by function definition
 across parametrizations.
 
-pytask waits for submitted tasks and leaves cluster cleanup to Coiled. Coiled
-chooses the cluster name unless you supply one. Set `keepalive = "10 minutes"`
-to allow warm starts after clients disconnect. In a long-lived Python process,
-Coiled may keep the client connected between builds.
+pytask waits for submitted tasks and leaves cluster cleanup to Coiled. Coiled chooses
+the cluster name unless you supply one. Set `keepalive = "10 minutes"` to allow warm
+starts after clients disconnect. In a long-lived Python process, Coiled may keep the
+client connected between builds.
 
 By default, declared local input files travel inline. Workers use a temporary directory
 and return declared files before downstream tasks start. Keep files small enough to fit

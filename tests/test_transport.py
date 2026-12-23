@@ -46,7 +46,9 @@ def test_round_trip(tmp_path):
         },
     )
     payload, restoration = stage_task(task, tmp_path, InlineTransport())
-    assert len(payload.entries) == 3
+    assert len(payload.paths) == 3
+    assert len(payload.inputs) == 1
+    assert payload.products == restoration.products
     assert len(restoration.products) == 2
     assert source in restoration.paths
     source.unlink()
@@ -105,6 +107,7 @@ def test_reject_workspace_escape(tmp_path):
         produces={"return": PathNode(path=tmp_path / "out")},
     )
     payload, _ = stage_task(task, tmp_path, InlineTransport())
-    entry = replace(payload.entries[0], relative=PurePosixPath("../out"))
     with pytest.raises(ValueError, match="workspace"):
-        run_remote_task(replace(payload, entries=(entry,)), TaskWorker())
+        run_remote_task(
+            replace(payload, paths=(PurePosixPath("../out"),)), TaskWorker()
+        )

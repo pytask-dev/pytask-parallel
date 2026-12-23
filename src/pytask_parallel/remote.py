@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from abc import ABC
+from abc import abstractmethod
 from concurrent.futures import Future
 from concurrent.futures import wait
 from dataclasses import dataclass
@@ -14,7 +16,6 @@ from pytask import Capacity
 from pytask import Resources
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
     from pytask import PTask
@@ -48,15 +49,14 @@ class _Cancellation:
 
 
 @dataclass
-class RemoteExecutor:
+class RemoteExecutor(ABC):
     """One capacity slot covers the entire round trip, including publication."""
 
     runner: EventLoopRunner
     worker: TaskWorker
     root: Path
     transport: Transport
-    submit_remote: Callable[[Payload, TaskWorker], Future[RemoteResult]]
-    n_workers: int
+    n_workers: int | None
     _pending: set[Future[TaskResult]] = field(default_factory=set, init=False)
     _staging: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(8), init=False
@@ -67,7 +67,10 @@ class RemoteExecutor:
         """Release slots only once the coordinator can consume the result."""
         self._pending = {f for f in self._pending if not f.done()}
         return Capacity(
-            Resources(self.n_workers), Resources(self.n_workers - len(self._pending))
+            Resources(self.n_workers),
+            Resources(
+                None if self.n_workers is None else self.n_workers - len(self._pending)
+            ),
         )
 
     def submit(self, task: PTask) -> Future[TaskResult]:
@@ -81,6 +84,10 @@ class RemoteExecutor:
         )
         self._pending.add(future)
         return future
+
+    @abstractmethod
+    def submit_remote(self, task: PTask, payload: Payload) -> Future[RemoteResult]:
+        """Submit a staged payload and use local task metadata for scheduling."""
 
     def shutdown(self) -> None:
         """Drain this backend. The build owner closes the shared runner."""
@@ -109,7 +116,7 @@ class RemoteExecutor:
         cancellation.check()
         payload, restoration = stage_task(task, self.root, self.transport)
         cancellation.check()
-        return self.submit_remote(payload, self.worker), restoration
+        return self.submit_remote(task, payload), restoration
 
     @staticmethod
     async def _wait(

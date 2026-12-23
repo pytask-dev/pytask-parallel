@@ -251,11 +251,13 @@ def test_cancel_during_product_write_preserves_outcome(monkeypatch, fail):
         # Process the cancellation request while the writer is still blocked.
         assert executor.loop is not None
         executor.loop.call_soon_threadsafe(release.set)
+        result = future.result(timeout=5)
         if fail:
-            with pytest.raises(OSError, match="write failed"):
-                future.result(timeout=5)
+            assert result.exc_info is not None
+            assert isinstance(result.exc_info[1], OSError)
+            assert str(result.exc_info[1]) == "write failed"
         else:
-            assert future.result(timeout=5).exc_info is None
+            assert result.exc_info is None
     finally:
         release.set()
         executor.shutdown()
@@ -305,6 +307,8 @@ def _check_product_error(error):
         executor.shutdown()
     assert executor.thread is not None
     assert not executor.thread.is_alive()
+
+
 def test_output_isolated_across_routes(tmp_path):
     (tmp_path / "task_mix.py").write_text("""
 import asyncio

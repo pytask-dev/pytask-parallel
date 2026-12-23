@@ -96,9 +96,9 @@ type = "dask"
 client = "current"
 ```
 
-Include the interactive route only when a synchronous Dask client is available.
-pytask looks it up on the coordinator before starting work. A missing current client
-raises an error. When calling `pytask.build` you can pass a client object directly.
+Include the interactive route only when a synchronous Dask client is available. pytask
+looks it up on the coordinator before starting work. A missing current client raises an
+error. When calling `pytask.build` you can pass a client object directly.
 
 ```python
 import pytask
@@ -153,14 +153,14 @@ may still refer to the coordinator.
 
 ## Named transports
 
-A private local Dask cluster runs directly on the same filesystem. External Dask
-clients and Coiled default to inline transfer. Set `transport = "direct"` on either
-backend to skip staging and use the original paths. Choose direct execution only
-when every worker can read and write the same files at identical paths. To stage
-local tasks explicitly, set `transport = "files"` using the definition below.
+A private local Dask cluster runs directly on the same filesystem. External Dask clients
+and Coiled default to inline transfer. Set `transport = "direct"` on either backend to
+skip staging and use the original paths. Choose direct execution only when every worker
+can read and write the same files at identical paths. To stage local tasks explicitly,
+set `transport = "files"` using the definition below.
 
-Point multiple Dask or Coiled executors at the same transport by setting `transport = "cluster"`
-in each executor table.
+Point multiple Dask or Coiled executors at the same transport by setting
+`transport = "cluster"` in each executor table.
 
 ```toml
 [tool.pytask.ini_options.transports.files]

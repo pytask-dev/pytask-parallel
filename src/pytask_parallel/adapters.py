@@ -7,6 +7,7 @@ import re
 from concurrent.futures import Executor
 from concurrent.futures import Future
 from concurrent.futures import wait
+from dataclasses import replace
 from functools import partial
 from importlib import import_module
 from threading import Lock
@@ -52,7 +53,7 @@ def register_executors(config: dict[str, Any]) -> None:
         "asyncio", AsyncioExecutor, shared_memory=True, exclusive_process=False
     )
     config["executors"].register(
-        "coiled", CoiledExecutor, shared_memory=False, exclusive_process=True
+        "coiled", CoiledExecutor, shared_memory=False, exclusive_process=False
     )
     for kind in ParallelBackend:
         if kind != ParallelBackend.NONE:
@@ -224,9 +225,12 @@ class CoiledExecutor(RemoteExecutor):
         ):
             msg = "Coiled n_workers must be a positive integer or [minimum, maximum]."
             raise ValueError(msg)
-        if options.get("threads_per_worker", 1) != 1:
-            msg = "Coiled task capture requires threads_per_worker=1."
-            raise ValueError(msg)
+        # Automatic thread counts and custom worker options offer no
+        # guarantee of process-wide isolation.
+        extra = options.get("extra_kwargs")
+        exclusive = options.get("threads_per_worker", 1) == 1 and not (
+            isinstance(extra, dict) and "worker_options" in extra
+        )
         inspect.signature(self._factory).bind(n_workers=n_workers, **options)
         self._options = dict(options, n_workers=n_workers)
         self._function: Any = None
@@ -235,7 +239,7 @@ class CoiledExecutor(RemoteExecutor):
             session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
         super().__init__(
             session.config["_remote_runner"],
-            worker,
+            replace(worker, exclusive_process=exclusive),
             session.config["root"],
             InlineTransport(),
             n_workers if isinstance(n_workers, int) else None,

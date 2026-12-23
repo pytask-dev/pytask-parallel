@@ -88,8 +88,10 @@ region = "eu-central-1"
 n_workers = [0, 100]
 ```
 
-Each route creates one Coiled Function on first submission. Use one thread per worker
-for process-wide output capture. An integer limits outstanding tasks. A range or omitted
+Each route creates one Coiled Function on first submission. The default single
+thread per worker allows file descriptor capture. With multiple or automatic
+threads per worker, each call captures Python streams only. Shared-worker warning
+restrictions apply on the worker. An integer limits outstanding tasks. A range or omitted
 worker count lets Coiled see the full backlog for adaptive scaling. Each executor stages
 at most eight submissions concurrently. Dask learns durations by function definition
 across parametrizations.

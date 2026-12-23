@@ -130,9 +130,9 @@ matching mount wins. Workers read and write shared paths directly, so writes can
 visible after failure. The fallback handles files outside all mounts. Omit it to reject
 unmapped paths before submission.
 
-Before writing any files, workers check that every mount used by the task exists
-as a directory. They create product directories below these roots. This check
-cannot verify that both machines see the same storage.
+Before writing any files, workers check that every mount used by the task exists as a
+directory. They create product directories below these roots. This check cannot verify
+that both machines see the same storage.
 
 ## Limits
 

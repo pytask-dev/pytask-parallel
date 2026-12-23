@@ -1,29 +1,32 @@
-"""Coordinate remote work on a build-owned loop shared across backends."""
+"""Account for admitted tasks across direct and staged execution."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from abc import ABC
+from abc import abstractmethod
 from concurrent.futures import Future
 from concurrent.futures import wait
 from dataclasses import dataclass
 from dataclasses import field
 from typing import TYPE_CHECKING
+from typing import Generic
 from typing import Protocol
 from typing import TypeVar
 
 from pytask import Capacity
+from pytask import PTask
 from pytask import Resources
+from pytask import TaskResult
+
+from pytask_parallel.transport import Payload
+from pytask_parallel.transport import RemoteResult
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from pytask import PTask
-    from pytask import TaskResult
-
     from pytask_parallel.event_loop import EventLoopRunner
-    from pytask_parallel.transport import Payload
-    from pytask_parallel.transport import RemoteResult
     from pytask_parallel.transport import Restoration
     from pytask_parallel.transport import Transport
 
@@ -60,20 +63,20 @@ class _Cancellation:
             raise asyncio.CancelledError
 
 
-@dataclass
-class StagingExecutor:
-    """One capacity slot covers the entire round trip, including publication."""
+_In = TypeVar("_In")
 
-    runner: EventLoopRunner
-    backend: Backend[Payload, RemoteResult]
-    root: Path
-    transport: Transport
+
+@dataclass
+class _Executor(ABC, Generic[_In, _Out]):
+    """Count outer futures until the result is ready for the coordinator."""
+
+    backend: Backend[_In, _Out]
     n_workers: int | None
     _pending: set[Future[TaskResult]] = field(default_factory=set, init=False)
-    _staging: asyncio.Semaphore = field(
-        default_factory=lambda: asyncio.Semaphore(8), init=False
-    )
     _closed: bool = field(default=False, init=False)
+
+    @abstractmethod
+    def _submit(self, task: PTask) -> Future[TaskResult]: ...
 
     def capacity(self) -> Capacity:
         """Release slots only once the coordinator can consume the result."""
@@ -86,14 +89,11 @@ class StagingExecutor:
         )
 
     def submit(self, task: PTask) -> Future[TaskResult]:
-        """Hand off staging without blocking the coordinator."""
+        """Track the whole submission against this route."""
         if self._closed:
-            msg = "Cannot submit to a closed remote executor."
+            msg = "Cannot submit to a closed executor."
             raise RuntimeError(msg)
-        cancellation = _Cancellation()
-        future = self.runner.submit(
-            self._run(task, cancellation), on_cancel=cancellation.request
-        )
+        future = self._submit(task)
         self._pending.add(future)
         return future
 
@@ -102,9 +102,34 @@ class StagingExecutor:
         if self._closed:
             return
         self._closed = True
-        wait(self._pending)
+        wait(f for f in self._pending if not f.done())
         self._pending.clear()
         self.backend.shutdown()
+
+
+class DirectExecutor(_Executor[PTask, TaskResult]):
+    """Send tasks directly to workers with access to the same paths."""
+
+    def _submit(self, task: PTask) -> Future[TaskResult]:
+        return self.backend.submit(task, task)
+
+
+@dataclass
+class StagingExecutor(_Executor[Payload, RemoteResult]):
+    """Include input staging and product publication in each future."""
+
+    runner: EventLoopRunner
+    root: Path
+    transport: Transport
+    _staging: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(8), init=False
+    )
+
+    def _submit(self, task: PTask) -> Future[TaskResult]:
+        cancellation = _Cancellation()
+        return self.runner.submit(
+            self._run(task, cancellation), on_cancel=cancellation.request
+        )
 
     async def _run(self, task: PTask, cancellation: _Cancellation) -> TaskResult:
         cancellation.check()

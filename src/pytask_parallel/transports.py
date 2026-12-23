@@ -110,6 +110,9 @@ def _resolve_transports(config: dict[str, Any]) -> dict[str, Transport]:
             raise ValueError(msg)
         return resolved[name]
 
+    if "direct" in specs:
+        msg = "The transport name 'direct' is reserved."
+        raise ValueError(msg)
     for name in specs:
         resolve(name)
     return resolved
@@ -124,6 +127,8 @@ def configure_transports(config: dict[str, Any]) -> None:
                 msg = "Only Coiled executors support named transports."
                 raise ValueError(msg)
             name = spec["transport"]
+            if name == "direct":
+                continue
             if not isinstance(name, str) or name not in resolved:
                 msg = f"Unknown transport {name!r}."
                 raise ValueError(msg)

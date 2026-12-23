@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import weakref
 from concurrent.futures import CancelledError
 from concurrent.futures import Future
 from pathlib import Path
@@ -193,3 +195,58 @@ def test_remote_chain(tmp_path, runner):
         source = destination
     assert source.read_text() == "data!!"
     assert all(not workspace.exists() for workspace in workspaces)
+
+
+def test_staging_slot_released_before_job_completion(tmp_path, runner):
+    started, release, queued, submitted = Event(), Event(), Event(), Event()
+    jobs = []
+    responses = []
+    payloads = []
+
+    class StagingLimit(asyncio.Semaphore):
+        async def acquire(self):
+            if self.locked():
+                queued.set()
+            return await super().acquire()
+
+    def submit(payload, worker):
+        job = Future()
+        jobs.append(job)
+        payloads.append(weakref.ref(payload))
+        responses.append(run_remote_task(payload, worker))
+        if len(jobs) == 1:
+            started.set()
+            assert release.wait(10)
+        else:
+            submitted.set()
+        return job
+
+    executor = RemoteExecutor(
+        runner, TaskWorker(), tmp_path, InlineTransport(), submit, 3
+    )
+    executor._staging = StagingLimit(1)  # noqa: SLF001 - observe semaphore contention
+    task = TaskWithoutPath(name="compute", function=lambda: None)
+    first = executor.submit(task)
+    try:
+        assert started.wait(5)
+        skipped = executor.submit(task)
+        assert queued.wait(5)
+        skipped.cancel()
+        with pytest.raises(CancelledError):
+            skipped.result(5)
+        queued.clear()
+        second = executor.submit(task)
+        assert queued.wait(5)
+        assert len(jobs) == 1
+        release.set()
+        assert submitted.wait(5)
+        assert not first.done()
+        assert payloads[0]() is None
+        assert executor.capacity().available.n_workers == 1
+    finally:
+        release.set()
+        for job, response in zip(jobs, responses, strict=True):
+            job.set_result(response)
+    assert first.result(5).exc_info is None
+    assert second.result(5).exc_info is None
+    assert executor.capacity().available.n_workers == 3

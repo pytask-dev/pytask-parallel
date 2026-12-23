@@ -138,31 +138,31 @@ def _load(data: bytes, paths: tuple[Path, ...]) -> Any:  # noqa: ANN401
 
 
 @dataclass(frozen=True)
-class StagedTask:
+class Restoration:
     """Retain the original path mapping on the coordinator."""
 
-    payload: Payload
     paths: tuple[Path, ...]
+    products: dict[int, Transfer]
 
     def restore(self, response: RemoteResult) -> TaskResult:
         """Publish only declared products and preserve call diagnostics."""
         result: TaskResult = _load(response.result, self.paths)
         if result.exc_info is not None:
             return result
-        entries = self.payload.entries
-        expected = {i for i, entry in enumerate(entries) if entry.product}
         try:
-            if response.products.keys() != expected:
+            if response.products.keys() != self.products.keys():
                 msg = "Returned files do not match the declared products."
                 raise ValueError(msg)  # noqa: TRY301
             for i, data in response.products.items():
-                entries[i].transfer.materialize(data, self.paths[i])
+                self.products[i].materialize(data, self.paths[i])
         except Exception as error:  # noqa: BLE001
             result.exc_info = (type(error), error, error.__traceback__)
         return result
 
 
-def stage_task(task: PTask, root: Path, transport: Transport) -> StagedTask:
+def stage_task(
+    task: PTask, root: Path, transport: Transport
+) -> tuple[Payload, Restoration]:
     """Register local path nodes by value and stage each input once."""
     root = root.absolute()
     inputs: set[Path] = set()
@@ -183,7 +183,9 @@ def stage_task(task: PTask, root: Path, transport: Transport) -> StagedTask:
             Entry(_relative(path, root, index), transfer, content, path in products)
         )
     prepare_task_for_serialization(task)
-    return StagedTask(Payload(_dump(task, root, ids), tuple(entries)), tuple(ids))
+    payload = Payload(_dump(task, root, ids), tuple(entries))
+    transfers = {i: entry.transfer for i, entry in enumerate(entries) if entry.product}
+    return payload, Restoration(tuple(ids), transfers)
 
 
 def _destination(root: Path, relative: PurePosixPath) -> Path:

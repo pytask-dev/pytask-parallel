@@ -106,6 +106,14 @@ def _normalize_instances(named: dict[str, Any]) -> dict[str, Any]:
                 **spec,
                 "n_workers": 100 if value == "auto" else worker_count(value),
             }
+        elif (
+            isinstance(spec, dict)
+            and spec.get("type") == "dask"
+            and ("client" in spec or "address" in spec)
+            and "n_workers" not in spec
+        ):
+            # External clusters manage their own size. Leave admission unbounded.
+            continue
         elif isinstance(spec, dict) and spec.get("type") in tuple(
             k.value for k in ParallelBackend
         ):

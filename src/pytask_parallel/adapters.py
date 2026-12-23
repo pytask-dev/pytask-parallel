@@ -6,6 +6,7 @@ import inspect
 import re
 from concurrent.futures import Executor
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
 from importlib import import_module
@@ -18,6 +19,7 @@ from uuid import NAMESPACE_URL
 from uuid import uuid4
 from uuid import uuid5
 
+import cloudpickle
 from pytask import TaskResult
 from pytask import hookimpl
 
@@ -39,6 +41,7 @@ from pytask_parallel.utils import prepare_task_for_serialization
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from distributed import Client
     from pytask import PTask
     from pytask import Session
     from pytask import TaskWorker
@@ -56,15 +59,18 @@ def register_executors(config: dict[str, Any]) -> None:
     config["executors"].register(
         "coiled", create_coiled_executor, shared_memory=False, exclusive_process=False
     )
+    config["executors"].register(
+        "dask", create_dask_executor, shared_memory=False, exclusive_process=False
+    )
     for kind in ParallelBackend:
-        if kind != ParallelBackend.NONE:
+        if kind not in {ParallelBackend.NONE, ParallelBackend.DASK}:
             backend = registry.registry.get(kind)
             shared = backend is not None and backend.worker_type == WorkerType.THREADS
             config["executors"].register(
                 kind.value,
                 partial(create_pool_executor, kind),
                 shared_memory=shared,
-                exclusive_process=not shared and kind != ParallelBackend.DASK,
+                exclusive_process=not shared,
             )
 
 
@@ -213,7 +219,7 @@ class CoiledBackend(Generic[_Arg, _T]):
             if self._function is None:
                 self._function = self._factory(**self._options)(self.func)
         if argument is task:
-            prepare_task_for_serialization(task)
+            prepare_task_for_serialization(task, distributed=True)
         job = self._function.submit(argument, key=_task_key(task))
         return job if isinstance(job, Future) else _DistributedFuture(job)
 
@@ -273,4 +279,102 @@ def _staged(
         InlineTransport()
         if transport is None
         else session.config["_transports"][transport],
+    )
+
+
+def _run_direct(data: bytes, *, worker: TaskWorker) -> TaskResult:
+    return worker.run(cloudpickle.loads(data))
+
+
+class DaskBackend(Generic[_Arg, _T]):
+    """Borrow a client or provision one isolated connection on first submission."""
+
+    def __init__(
+        self,
+        func: Callable[[_Arg], _T],
+        *,
+        address: str | None,
+        client: object,
+        n_workers: int | None,
+    ) -> None:
+        self.func = func
+        self.address = address
+        self.client: Any = client
+        self.n_workers = n_workers
+        self._lock = Lock()
+        self._owned = ExitStack()
+
+    def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
+        """Submit with an independent key to prevent reuse across task runs."""
+        with self._lock:
+            if self.client is None:
+                self.client = self._connect()
+        if argument is task:
+            prepare_task_for_serialization(task, distributed=True)
+        # Dask may pickle a graph by reference even after registering the
+        # task module with cloudpickle. Serialize dynamic definitions explicitly.
+        data = cloudpickle.dumps(task) if argument is task else argument
+        job = self.client.submit(self.func, data, key=_task_key(task))
+        return _DistributedFuture(job)
+
+    def _connect(self) -> Client:
+        distributed = import_module("distributed")
+        target: Any = self.address
+        with ExitStack() as stack:
+            if target is None:
+                target = distributed.LocalCluster(
+                    n_workers=self.n_workers,
+                    threads_per_worker=1,
+                    dashboard_address=None,
+                )
+                stack.callback(target.close)
+            client = distributed.Client(target, set_as_default=False)
+            stack.callback(client.close)
+            self._owned = stack.pop_all()
+        return client
+
+    def shutdown(self) -> None:
+        """Disconnect owned clients before closing owned local clusters."""
+        self._owned.close()
+
+
+def create_dask_executor(  # noqa: PLR0913
+    session: Session,
+    *,
+    worker: TaskWorker,
+    n_workers: int | None = None,
+    transport: str | None = None,
+    address: str | None = None,
+    client: object = None,
+) -> DirectExecutor | StagingExecutor:
+    """Select a Dask destination explicitly and infer filesystem access."""
+    distributed = import_module("distributed")
+    if address is not None and (
+        client is not None or not isinstance(address, str) or not address.strip()
+    ):
+        msg = "Use either a nonempty Dask address or a client."
+        raise ValueError(msg)
+    if isinstance(client, str) and client == "current":
+        # Capture the requesting context before handing work to staging threads.
+        try:
+            client = distributed.Client.current()
+        except ValueError as error:
+            msg = "No current Dask client. Omit client to start a local cluster."
+            raise ValueError(msg) from error
+    if client is not None and (
+        not isinstance(client, distributed.Client)
+        or getattr(client, "asynchronous", False)
+    ):
+        msg = "Expected a synchronous Dask client or 'current'."
+        raise TypeError(msg)
+    local = client is None and address is None
+    if local and n_workers is None:
+        n_workers = session.config["n_workers"]
+    if local and transport is None:
+        transport = "direct"
+    factory = partial(DaskBackend, client=client, address=address, n_workers=n_workers)
+    if transport == "direct":
+        return DirectExecutor(factory(partial(_run_direct, worker=worker)), n_workers)
+    return _staged(
+        session, factory(partial(run_remote_task, worker=worker)), n_workers, transport
     )

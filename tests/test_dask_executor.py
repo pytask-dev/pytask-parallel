@@ -15,6 +15,7 @@ from pytask import build
 from pytask_parallel.adapters import DaskBackend
 from pytask_parallel.adapters import create_dask_executor
 from pytask_parallel.adapters import pytask_unconfigure
+from pytask_parallel.config import _normalize_instances
 
 OPT = {"execution-engine": True}
 
@@ -139,26 +140,39 @@ def task_compute(produces=Path("result")):
         assert client.status == "running"
 
 
+@pytest.mark.parametrize(
+    "destination", [{"client": "current"}, {"address": "tcp://scheduler:8786"}]
+)
+@pytest.mark.parametrize("workers", [2, "auto"])
+def test_external_rejects_worker_count(destination, workers):
+    spec = {"type": "dask", "n_workers": workers, **destination}
+    with pytest.raises(ValueError, match="Remove n_workers"):
+        _normalize_instances({"compute": spec})
+
+
 def test_cancel_direct_without_workers(tmp_path):
     with (
         LocalCluster(n_workers=0, processes=False, dashboard_address=None) as empty,
         Client(empty, set_as_default=False) as client,
     ):
         session = Session(config={"root": tmp_path})
+        with pytest.raises(ValueError, match="Remove n_workers"):
+            create_dask_executor(
+                session, worker=TaskWorker(), client=client, n_workers=1
+            )
         executor = create_dask_executor(
             session,
             worker=TaskWorker(),
             client=client,
             transport="direct",
-            n_workers=1,
         )
         future = executor.submit(TaskWithoutPath(name="compute", function=noop))
-        assert executor.capacity().available.n_workers == 0
+        assert executor.capacity().available.n_workers is None
         future.cancel()
         executor.shutdown()
         pytask_unconfigure(session)
         assert future.cancelled()
-        assert executor.capacity().available.n_workers == 1
+        assert executor.capacity().available.n_workers is None
         assert client.status == "running"
 
 

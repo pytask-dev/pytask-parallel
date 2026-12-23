@@ -28,6 +28,7 @@ from pytask_parallel.backends import WorkerType
 from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
+from pytask_parallel.config import EXTERNAL_DASK_ERROR
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.execute import submit_task
 from pytask_parallel.remote import DirectExecutor
@@ -367,6 +368,9 @@ def create_dask_executor(  # noqa: PLR0913
     client: object = None,
 ) -> OrchestratedExecutor:
     """Select a Dask destination explicitly and infer filesystem access."""
+    local = client is None and address is None
+    if not local and n_workers is not None:
+        raise ValueError(EXTERNAL_DASK_ERROR)
     distributed = import_module("distributed")
     if address is not None and (
         client is not None or not isinstance(address, str) or not address.strip()
@@ -386,7 +390,6 @@ def create_dask_executor(  # noqa: PLR0913
     ):
         msg = "Expected a synchronous Dask client or 'current'."
         raise TypeError(msg)
-    local = client is None and address is None
     if local and n_workers is None:
         n_workers = session.config["n_workers"]
     if local and transport is None:

@@ -36,7 +36,6 @@ if TYPE_CHECKING:
     from concurrent.futures import Future
 
     from pytask import TaskResult
-    from pytask import TaskWorker
 
 
 def _get_task_from_dag(session: Session, task_name: str) -> PTask:
@@ -220,25 +219,13 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[TaskResult]:
 
 
 def submit_task(
-    session: Session,
-    task: PTask,
-    kind: ParallelBackend,
-    pool: Executor,
-    *,
-    worker: TaskWorker | None = None,
+    session: Session, task: PTask, kind: ParallelBackend, pool: Executor
 ) -> Future[TaskResult]:
     """Stage arguments and submit through the selected pool or Coiled."""
     parallel_backend = registry.registry[kind]
     worker_type = parallel_backend.worker_type
     remote = parallel_backend.remote
 
-    if (
-        worker_type == WorkerType.THREADS
-        and worker is not None
-        and not is_coiled_function(task)
-        and not remote
-    ):
-        return pool.submit(worker.run, task)
     kwargs = create_kwargs_for_task(task, remote=remote)
 
     if is_coiled_function(task):

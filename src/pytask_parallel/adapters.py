@@ -98,9 +98,7 @@ class ParallelExecutor:
         worker: TaskWorker,
         n_workers: int | None = None,
     ) -> None:
-        # A distributed client can schedule several calls in one process.
-        # Keep its existing wrapper until the client advertises isolation.
-        self.worker = None if kind == ParallelBackend.DASK else worker
+        self.worker = worker
         self.session = session
         self.kind = kind
         self.pending: set[Future[TaskResult]] = set()
@@ -137,7 +135,10 @@ class ParallelExecutor:
                 self.pool = registry.get_parallel_backend(
                     self.kind, n_workers=self.workers
                 )
-        job = submit_task(self.session, task, self.kind, self.pool, worker=self.worker)
+        if self.kind == ParallelBackend.THREADS and not is_coiled_function(task):
+            job = self.pool.submit(self.worker.run, task)
+        else:
+            job = submit_task(self.session, task, self.kind, self.pool)
         future = _as_future(job)
         self.pending.add(future)
         return future

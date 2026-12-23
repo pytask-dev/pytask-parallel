@@ -332,8 +332,8 @@ from threading import Lock
     assert len(session.execution_reports) == 2
     for report in session.execution_reports:
         task = report.task
-        start, end = task.attributes["duration"]
-        assert 0 <= end - start <= task.attributes["elapsed"] + 1e-6
+        duration = task.attributes["duration"]
+        assert 0 <= duration <= task.attributes["elapsed"]
         logs = [
             text
             for when, kind, text in task.report_sections

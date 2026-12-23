@@ -1,7 +1,10 @@
 # Dask
 
+For the experimental engine, see [Dask destinations](experimental_execution.md#dask-destinations).
+The settings below describe the legacy engine.
+
 ```{caution}
-Currently, the dask backend can only be used if your workflow code is organized in a
+The legacy Dask backend requires workflow code organized in a
 package due to how pytask imports your code and dask serializes task functions
 ([issue](https://github.com/dask/distributed/issues/8607)).
 ```

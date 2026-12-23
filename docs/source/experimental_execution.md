@@ -76,6 +76,51 @@ task selection leaves every named destination unused. Workers start only on subm
 For main-thread-only libraries or interactive debugging, use a standalone sequential
 build.
 
+## Dask destinations
+
+With experimental execution, `pytask --parallel-backend dask -n 2` starts a private
+local cluster on first use, even when a Dask client already exists. The local cluster
+uses one thread per worker. For named routes, configure each destination explicitly.
+
+```toml
+[tool.pytask.ini_options.executors.local]
+type = "dask"
+n_workers = 2
+
+[tool.pytask.ini_options.executors.compute]
+type = "dask"
+address = "tcp://scheduler:8786"
+
+[tool.pytask.ini_options.executors.interactive]
+type = "dask"
+client = "current"
+```
+
+Include the interactive route only when a synchronous Dask client is available.
+pytask looks it up on the coordinator before starting work. A missing current client
+raises an error. When calling `pytask.build` you can pass a client object directly.
+
+```python
+import pytask
+from distributed import Client
+
+with Client() as client:
+    pytask.build(
+        experimental={"execution-engine": True},
+        executors={"compute": {"type": "dask", "client": client}},
+        default_executor="compute",
+    )
+```
+
+pytask closes the local cluster and any client it created. You own clients passed
+explicitly or selected with `"current"`. An external cluster controls its own worker
+count. For external routes, `n_workers` optionally caps outstanding submissions,
+including staging and publication. Omit it to admit all ready tasks.
+
+The experimental adapter serializes standalone task definitions by value. Install
+imported packages and pytask-parallel on workers. Dask uses contextual Python stream
+capture, so native output goes to worker logs.
+
 ## Coiled Functions
 
 Install Coiled and replace `@coiled.function` with `@task(executor="compute")` when
@@ -108,7 +153,13 @@ may still refer to the coordinator.
 
 ## Named transports
 
-Point multiple Coiled executors at the same transport by setting `transport = "cluster"`
+A private local Dask cluster runs directly on the same filesystem. External Dask
+clients and Coiled default to inline transfer. Set `transport = "direct"` on either
+backend to skip staging and use the original paths. Choose direct execution only
+when every worker can read and write the same files at identical paths. To stage
+local tasks explicitly, set `transport = "files"` using the definition below.
+
+Point multiple Dask or Coiled executors at the same transport by setting `transport = "cluster"`
 in each executor table.
 
 ```toml

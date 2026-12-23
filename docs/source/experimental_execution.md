@@ -114,8 +114,8 @@ with Client() as client:
 
 pytask closes the local cluster and any client it created. You own clients passed
 explicitly or selected with `"current"`. An external cluster controls its own worker
-count. For external routes, `n_workers` optionally caps outstanding submissions,
-including staging and publication. Omit it to admit all ready tasks.
+count. When you supply `client` or `address`, omit `n_workers`. pytask admits all ready
+tasks and leaves scheduling to Dask. Only local Dask clusters accept `n_workers`.
 
 The experimental adapter serializes standalone task definitions by value. Install
 imported packages and pytask-parallel on workers. Dask uses contextual Python stream

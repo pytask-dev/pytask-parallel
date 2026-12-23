@@ -157,3 +157,37 @@ def test_real_function_with_local_client(tmp_path, monkeypatch):
         finally:
             executor.shutdown()
             pytask_unconfigure(session)
+
+
+def test_shutdown_never_reopens_a_failed_cluster(tmp_path, monkeypatch):
+    session = Session(config={"root": tmp_path})
+    cluster = Mock()
+    client = Mock()
+
+    class Function:
+        failed = False
+
+        @property
+        def cluster(self):
+            assert not self.failed
+            return cluster
+
+        @property
+        def client(self):
+            return client
+
+        def submit(self, *_args, **_kwargs):
+            self.failed = True
+            raise ConnectionError
+
+    monkeypatch.setattr(coiled, "function", lambda **_kwargs: lambda _func: Function())
+    executor = CoiledExecutor(session, worker=TaskWorker())
+    try:
+        with pytest.raises(ConnectionError):
+            executor.submit(TaskWithoutPath(name="compute", function=task_a)).result(5)
+        executor.shutdown()
+        executor.shutdown()
+        client.close.assert_called_once()
+        cluster.close.assert_called_once()
+    finally:
+        pytask_unconfigure(session)

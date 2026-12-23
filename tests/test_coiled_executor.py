@@ -266,3 +266,23 @@ def test_coiled_thread_capture(tmp_path, monkeypatch):
         finally:
             executor.shutdown()
             pytask_unconfigure(session)
+
+
+def test_coiled_direct_callable(monkeypatch):
+    def factory(**_options):
+        def wrap(func):
+            def submit(data, *, key):
+                assert key
+                assert isinstance(data, bytes)
+                job = Future()
+                job.set_result(func(data))
+                return job
+
+            return SimpleNamespace(submit=submit)
+
+        return wrap
+
+    monkeypatch.setattr(coiled, "function", factory)
+    backend = CoiledBackend(lambda task: task.name, {})
+    task = TaskWithoutPath(name="compute", function=task_a)
+    assert backend.submit(task, task).result(5) == "compute"

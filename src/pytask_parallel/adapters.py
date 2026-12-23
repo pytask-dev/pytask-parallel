@@ -26,6 +26,7 @@ from pytask import hookimpl
 from pytask_parallel.asyncio_executor import create_asyncio_executor
 from pytask_parallel.backends import ParallelBackend
 from pytask_parallel.backends import WorkerType
+from pytask_parallel.backends import _deserialize_and_run_with_cloudpickle
 from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
@@ -34,6 +35,7 @@ from pytask_parallel.execute import submit_task
 from pytask_parallel.remote import DirectExecutor
 from pytask_parallel.remote import StagingExecutor
 from pytask_parallel.transport import InlineTransport
+from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import prepare_task_for_serialization
@@ -47,7 +49,6 @@ if TYPE_CHECKING:
     from pytask import TaskWorker
 
     from pytask_parallel.remote import Backend
-    from pytask_parallel.transport import Payload
     from pytask_parallel.transport import RemoteResult
 
 
@@ -199,7 +200,20 @@ def _task_key(task: PTask) -> str:
     return f"pytask_{label}_{token}-0{uuid4().hex}"
 
 
-_Arg = TypeVar("_Arg")
+_Arg = TypeVar("_Arg", bound="PTask | Payload")
+
+
+def _distributed_call(
+    func: Callable[..., object], argument: PTask | Payload
+) -> tuple[Callable[..., object], object]:
+    """Keep staged payloads intact and send direct task definitions by value."""
+    if isinstance(argument, Payload):
+        return func, argument
+    # Dask may pickle a graph by reference even after registering the
+    # task module with cloudpickle. Reuse the process pool wire format.
+    prepare_task_for_serialization(argument, distributed=True)
+    data = cloudpickle.dumps((func, (argument,), {}))
+    return _deserialize_and_run_with_cloudpickle, data
 
 
 class CoiledBackend(Generic[_Arg, _T]):
@@ -215,12 +229,11 @@ class CoiledBackend(Generic[_Arg, _T]):
 
     def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
         """Forward a unique key with a stable task prefix."""
+        func, data = _distributed_call(self.func, argument)
         with self._lock:
             if self._function is None:
-                self._function = self._factory(**self._options)(self.func)
-        if argument is task:
-            prepare_task_for_serialization(task, distributed=True)
-        job = self._function.submit(argument, key=_task_key(task))
+                self._function = self._factory(**self._options)(func)
+        job = self._function.submit(data, key=_task_key(task))
         return job if isinstance(job, Future) else _DistributedFuture(job)
 
     def shutdown(self) -> None:
@@ -282,10 +295,6 @@ def _staged(
     )
 
 
-def _run_direct(data: bytes, *, worker: TaskWorker) -> TaskResult:
-    return worker.run(cloudpickle.loads(data))
-
-
 class DaskBackend(Generic[_Arg, _T]):
     """Borrow a client or provision one isolated connection on first submission."""
 
@@ -306,15 +315,11 @@ class DaskBackend(Generic[_Arg, _T]):
 
     def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
         """Submit with an independent key to prevent reuse across task runs."""
+        func, data = _distributed_call(self.func, argument)
         with self._lock:
             if self.client is None:
                 self.client = self._connect()
-        if argument is task:
-            prepare_task_for_serialization(task, distributed=True)
-        # Dask may pickle a graph by reference even after registering the
-        # task module with cloudpickle. Serialize dynamic definitions explicitly.
-        data = cloudpickle.dumps(task) if argument is task else argument
-        job = self.client.submit(self.func, data, key=_task_key(task))
+        job = self.client.submit(func, data, key=_task_key(task))
         return _DistributedFuture(job)
 
     def _connect(self) -> Client:
@@ -374,7 +379,7 @@ def create_dask_executor(  # noqa: PLR0913
         transport = "direct"
     factory = partial(DaskBackend, client=client, address=address, n_workers=n_workers)
     if transport == "direct":
-        return DirectExecutor(factory(partial(_run_direct, worker=worker)), n_workers)
+        return DirectExecutor(factory(worker.run), n_workers)
     return _staged(
         session, factory(partial(run_remote_task, worker=worker)), n_workers, transport
     )

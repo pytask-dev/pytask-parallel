@@ -174,3 +174,16 @@ def test_cleanup_after_client_failure(tmp_path, monkeypatch):
         executor.submit(TaskWithoutPath(name="compute", function=noop))
     executor.shutdown()
     cluster.close.assert_called_once()
+
+
+def test_direct_backend_receives_task_for_bound_callable(cluster):
+    suffix = " result"
+
+    def compute(task):
+        return task.name + suffix
+
+    with Client(cluster, set_as_default=False) as client:
+        backend = DaskBackend(compute, client=client, address=None, n_workers=None)
+        task = TaskWithoutPath(name="compute", function=noop)
+        assert backend.submit(task, task).result(10) == "compute result"
+        backend.shutdown()

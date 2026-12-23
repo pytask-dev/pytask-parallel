@@ -103,8 +103,11 @@ def test_coiled_build(tmp_path, monkeypatch):
 execution-engine = true
 [tool.pytask.ini_options.executors.compute]
 type="coiled"
+transport="files"
 region="eu-central-1"
 n_workers=[0,100]
+[tool.pytask.ini_options.transports.files]
+type="inline"
 """)
     (tmp_path / "task_example.py").write_text("""
 from pathlib import Path
@@ -120,6 +123,7 @@ def task_two(data=Path("data"), produces=Path("result")):
     assert session.exit_code == ExitCode.OK
     assert (tmp_path / "result").read_text() == "first"
     assert len(calls) == 2
+    assert "transport" not in calls[0][0]
     assert calls[0][0]["region"] == "eu-central-1"
     assert calls[0][0]["n_workers"] == [0, 100]
     assert calls[0][0] is calls[1][0]

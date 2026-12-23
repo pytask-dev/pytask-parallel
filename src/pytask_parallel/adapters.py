@@ -212,6 +212,7 @@ class CoiledExecutor(RemoteExecutor):
         *,
         worker: TaskWorker,
         n_workers: int | list[int] | None = None,
+        transport: str | None = None,
         **options: object,
     ) -> None:
         self._factory: Any = import_module("coiled").function
@@ -243,7 +244,9 @@ class CoiledExecutor(RemoteExecutor):
             session.config["_remote_runner"],
             replace(worker, exclusive_process=exclusive),
             session.config["root"],
-            InlineTransport(),
+            InlineTransport()
+            if transport is None
+            else session.config["_transports"][transport],
             n_workers if isinstance(n_workers, int) else None,
         )
 

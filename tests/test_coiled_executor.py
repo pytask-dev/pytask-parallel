@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import sys
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from pytask import CaptureMethod
 from pytask import ExitCode
 from pytask import Session
 from pytask import TaskWithoutPath
@@ -186,3 +188,65 @@ def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
         )
     finally:
         pytask_unconfigure(session)
+
+
+@pytest.mark.parametrize(
+    ("options", "exclusive"),
+    [
+        ({}, True),
+        ({"threads_per_worker": 1}, True),
+        ({"threads_per_worker": 2}, False),
+        ({"threads_per_worker": -1}, False),
+        ({"threads_per_worker": None}, False),
+        ({"extra_kwargs": {"worker_options": {"nthreads": 2}}}, False),
+    ],
+)
+def test_worker_isolation(tmp_path, options, exclusive):
+    session = Session(config={"root": tmp_path})
+    executor = CoiledExecutor(session, worker=TaskWorker(), **options)
+    assert executor.worker.exclusive_process is exclusive
+    assert executor.worker.shared_memory is False
+    executor.shutdown()
+    pytask_unconfigure(session)
+
+
+def test_coiled_thread_capture(tmp_path, monkeypatch):
+    def compute(label, peer):
+        sys.stdout.write(label)
+        distributed.Event(label).set()
+        assert distributed.Event(peer).wait(timeout=10)
+        sys.stderr.write(label)
+
+    def first():
+        compute("first", "second")
+
+    def second():
+        compute("second", "first")
+
+    cls = type(coiled.function()(task_a))
+    session = Session(config={"root": tmp_path})
+    with (
+        distributed.LocalCluster(
+            n_workers=1, threads_per_worker=2, processes=False, dashboard_address=None
+        ) as cluster,
+        distributed.Client(cluster) as client,
+    ):
+        monkeypatch.setattr(cls, "cluster", property(lambda _: cluster))
+        monkeypatch.setattr(cls, "client", property(lambda _: client))
+        executor = CoiledExecutor(
+            session, worker=TaskWorker(capture=CaptureMethod.FD), threads_per_worker=2
+        )
+        original = sys.stdout, sys.stderr
+        try:
+            jobs = [
+                executor.submit(TaskWithoutPath(name=f.__name__, function=f))
+                for f in (first, second)
+            ]
+            for job, label in zip(jobs, ("first", "second"), strict=True):
+                result = job.result(20)
+                assert result.exc_info is None
+                assert (result.stdout, result.stderr) == (label, label)
+            assert original == (sys.stdout, sys.stderr)
+        finally:
+            executor.shutdown()
+            pytask_unconfigure(session)

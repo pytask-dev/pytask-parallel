@@ -313,6 +313,7 @@ import logging
 from threading import Lock
 
 {keyword}def task_success():
+    logging.debug("filtered by default")
     logging.warning("done %s", "once", extra={{"lock": Lock()}})
 
 {keyword}def task_failure():

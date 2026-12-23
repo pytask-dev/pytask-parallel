@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from abc import ABC
-from abc import abstractmethod
 from concurrent.futures import Future
 from concurrent.futures import wait
 from dataclasses import dataclass
 from dataclasses import field
 from typing import TYPE_CHECKING
+from typing import Protocol
+from typing import TypeVar
 
 from pytask import Capacity
 from pytask import Resources
@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 
     from pytask import PTask
     from pytask import TaskResult
-    from pytask import TaskWorker
 
     from pytask_parallel.event_loop import EventLoopRunner
     from pytask_parallel.transport import Payload
@@ -29,6 +28,19 @@ if TYPE_CHECKING:
     from pytask_parallel.transport import Transport
 
 from pytask_parallel.transport import stage_task
+
+_In_contra = TypeVar("_In_contra", contravariant=True)
+_Out = TypeVar("_Out")
+
+
+class Backend(Protocol[_In_contra, _Out]):
+    """Submit to a bound callable. Only the argument crosses the worker boundary."""
+
+    def submit(self, task: PTask, argument: _In_contra) -> Future[_Out]:
+        """Use task metadata locally when scheduling the argument."""
+
+    def shutdown(self) -> None:
+        """Release owned resources."""
 
 
 class _Cancellation:
@@ -49,11 +61,11 @@ class _Cancellation:
 
 
 @dataclass
-class RemoteExecutor(ABC):
+class StagingExecutor:
     """One capacity slot covers the entire round trip, including publication."""
 
     runner: EventLoopRunner
-    worker: TaskWorker
+    backend: Backend[Payload, RemoteResult]
     root: Path
     transport: Transport
     n_workers: int | None
@@ -85,15 +97,14 @@ class RemoteExecutor(ABC):
         self._pending.add(future)
         return future
 
-    @abstractmethod
-    def submit_remote(self, task: PTask, payload: Payload) -> Future[RemoteResult]:
-        """Submit a staged payload and use local task metadata for scheduling."""
-
     def shutdown(self) -> None:
         """Drain this backend. The build owner closes the shared runner."""
+        if self._closed:
+            return
         self._closed = True
         wait(self._pending)
         self._pending.clear()
+        self.backend.shutdown()
 
     async def _run(self, task: PTask, cancellation: _Cancellation) -> TaskResult:
         cancellation.check()
@@ -116,7 +127,7 @@ class RemoteExecutor(ABC):
         cancellation.check()
         payload, restoration = stage_task(task, self.root, self.transport)
         cancellation.check()
-        return self.submit_remote(task, payload), restoration
+        return self.backend.submit(task, payload), restoration
 
     @staticmethod
     async def _wait(

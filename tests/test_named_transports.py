@@ -8,7 +8,7 @@ from pytask import Session
 from pytask import TaskWithoutPath
 from pytask import TaskWorker
 
-from pytask_parallel.adapters import CoiledExecutor
+from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
 from pytask_parallel.transport import run_remote_task
 from pytask_parallel.transport import stage_task
@@ -81,7 +81,9 @@ def test_reuse(tmp_path):
     configure_transports(config)
     session = Session(config=config)
     executors = [
-        CoiledExecutor(session, worker=TaskWorker(), transport=spec["transport"])
+        create_coiled_executor(
+            session, worker=TaskWorker(), transport=spec["transport"]
+        )
         for spec in config["_named_executors"].values()
     ]
     assert executors[0].transport is executors[1].transport

@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+from distributed import Client
+from distributed import LocalCluster
+from pytask import ExitCode
+from pytask import Session
+from pytask import TaskWithoutPath
+from pytask import TaskWorker
+from pytask import build
+
+from pytask_parallel.adapters import DaskBackend
+from pytask_parallel.adapters import create_dask_executor
+from pytask_parallel.adapters import pytask_unconfigure
+from pytask_parallel.remote import DirectExecutor
+from pytask_parallel.remote import StagingExecutor
+
+OPT = {"execution-engine": True}
+
+
+@pytest.fixture
+def cluster():
+    with LocalCluster(
+        n_workers=1, processes=False, threads_per_worker=2, dashboard_address=None
+    ) as cluster:
+        yield cluster
+
+
+def noop():
+    pass
+
+
+@pytest.mark.parametrize("route", ["address", "current", "instance", "direct"])
+def test_external(tmp_path, cluster, route):
+    session = Session(config={"root": tmp_path})
+    with Client(cluster, set_as_default=False) as client:
+        with client.as_current():
+            options: dict[str, Any] = (
+                {"address": cluster.scheduler_address}
+                if route == "address"
+                else {"client": "current" if route == "current" else client}
+            )
+            if route == "direct":
+                options["transport"] = "direct"
+            executor = create_dask_executor(
+                session, worker=TaskWorker(exclusive_process=False), **options
+            )
+        assert isinstance(
+            executor, DirectExecutor if route == "direct" else StagingExecutor
+        )
+        assert isinstance(executor.backend, DaskBackend)
+        assert executor.capacity().available.n_workers is None
+        try:
+            result = executor.submit(
+                TaskWithoutPath(name="compute", function=noop)
+            ).result(15)
+            assert result.exc_info is None
+        finally:
+            executor.shutdown()
+            pytask_unconfigure(session)
+        if route == "address":
+            assert executor.backend.client.status == "closed"
+        else:
+            assert executor.backend.client is client
+        assert client.submit(int, 42).result() == 42
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_local_cluster(tmp_path, staged):
+    (tmp_path / "task_module.py").write_text("""
+from pathlib import Path
+def task_compute(produces=Path("result")):
+    produces.write_text("local")
+""")
+    if staged:
+        session = build(
+            paths=tmp_path,
+            experimental=OPT,
+            default_executor="default",
+            executors={
+                "default": {"type": "dask", "n_workers": 1, "transport": "files"}
+            },
+            transports={"files": {"type": "inline"}},
+        )
+    else:
+        session = build(
+            paths=tmp_path, experimental=OPT, parallel_backend="dask", n_workers=1
+        )
+    assert session.exit_code == ExitCode.OK
+    assert (tmp_path / "result").read_text() == "local"
+    assert "_remote_runner" not in session.config
+
+
+def test_no_implicit_discovery(tmp_path, cluster):
+    session = Session(config={"root": tmp_path})
+    with Client(cluster) as existing:
+        executor = create_dask_executor(session, worker=TaskWorker(), n_workers=1)
+        assert isinstance(executor, DirectExecutor)
+        assert isinstance(executor.backend, DaskBackend)
+        assert executor.backend.client is None
+        executor.shutdown()
+        assert Client.current() is existing
+
+
+def test_missing_current(tmp_path, monkeypatch):
+    monkeypatch.setattr(Client, "current", Mock(side_effect=ValueError))
+    with pytest.raises(ValueError, match="No current"):
+        create_dask_executor(
+            Session(config={"root": tmp_path}), worker=TaskWorker(), client="current"
+        )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"client": "other"}, {"address": "a", "client": "current"}, {"address": ""}],
+)
+def test_bad_options(tmp_path, options):
+    with pytest.raises((ValueError, TypeError), match="Dask"):
+        create_dask_executor(
+            Session(config={"root": tmp_path}), worker=TaskWorker(), **options
+        )
+
+
+def test_build_with_client(tmp_path, cluster):
+    (tmp_path / "task_module.py").write_text("""
+from pathlib import Path
+from pytask import task
+@task(executor="compute")
+def task_compute(produces=Path("result")):
+    produces.write_text("staged")
+""")
+    with Client(cluster, set_as_default=False) as client:
+        session = build(
+            paths=tmp_path,
+            experimental=OPT,
+            executors={"compute": {"type": "dask", "client": client}},
+        )
+        assert session.exit_code == ExitCode.OK
+        assert (tmp_path / "result").read_text() == "staged"
+        assert client.status == "running"
+
+
+def test_cancel_direct_without_workers(tmp_path):
+    with (
+        LocalCluster(n_workers=0, processes=False, dashboard_address=None) as empty,
+        Client(empty, set_as_default=False) as client,
+    ):
+        executor = create_dask_executor(
+            Session(config={"root": tmp_path}),
+            worker=TaskWorker(),
+            client=client,
+            transport="direct",
+            n_workers=1,
+        )
+        future = executor.submit(TaskWithoutPath(name="compute", function=noop))
+        assert executor.capacity().available.n_workers == 0
+        assert future.cancel()
+        executor.shutdown()
+        assert executor.capacity().available.n_workers == 1
+        assert client.status == "running"
+
+
+def test_cleanup_after_client_failure(tmp_path, monkeypatch):
+    cluster = Mock()
+    monkeypatch.setattr("distributed.LocalCluster", Mock(return_value=cluster))
+    monkeypatch.setattr("distributed.Client", Mock(side_effect=ConnectionError))
+    executor = create_dask_executor(
+        Session(config={"root": tmp_path}), worker=TaskWorker(), n_workers=1
+    )
+    with pytest.raises(ConnectionError):
+        executor.submit(TaskWithoutPath(name="compute", function=noop))
+    executor.shutdown()
+    cluster.close.assert_called_once()

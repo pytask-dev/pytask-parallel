@@ -1,7 +1,8 @@
 # Dask
 
-For the experimental engine, see [Dask destinations](experimental_execution.md#dask-destinations).
-The settings below describe the legacy engine.
+For the experimental engine, see
+[Dask destinations](experimental_execution.md#dask-destinations). The settings below
+describe the legacy engine.
 
 ```{caution}
 The legacy Dask backend requires workflow code organized in a

@@ -88,16 +88,16 @@ region = "eu-central-1"
 n_workers = [0, 100]
 ```
 
-Each route creates one Coiled Function on first submission. Use one thread per
-worker for process-wide output capture. An integer limits outstanding tasks.
-A range or omitted worker count lets Coiled see the full backlog for adaptive
-scaling. Each executor stages at most eight submissions concurrently. Dask
-learns durations by function definition across parametrizations.
+Each route creates one Coiled Function on first submission. Use one thread per worker
+for process-wide output capture. An integer limits outstanding tasks. A range or omitted
+worker count lets Coiled see the full backlog for adaptive scaling. Each executor stages
+at most eight submissions concurrently. Dask learns durations by function definition
+across parametrizations.
 
-By default, declared local input files travel inline. Workers use a temporary
-directory and return declared files before downstream tasks start. Keep files
-small enough to fit in memory. Use the paths passed to your function because
-paths constructed at runtime may still refer to the coordinator.
+By default, declared local input files travel inline. Workers use a temporary directory
+and return declared files before downstream tasks start. Keep files small enough to fit
+in memory. Use the paths passed to your function because paths constructed at runtime
+may still refer to the coordinator.
 
 ## Limits
 

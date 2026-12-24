@@ -74,6 +74,10 @@ executor accepts only coroutine functions.
 Task generators run on the coordinator even when you select a worker pool. The
 coordinator awaits an async task generator before collecting its tasks. This also
 happens during dry runs and when using `--explain`.
+Generators run one at a time, even when the default
+executor is full. They follow the same priority rules as other tasks. Assign an executor
+or an exclusive group to the generated tasks. Setting either on the generator itself
+raises a collection error.
 
 Defining named executors moves the implicit default to a single worker thread even if
 task selection leaves every named destination unused. Workers start only on submission.

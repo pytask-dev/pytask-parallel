@@ -133,3 +133,32 @@ def test_named_mount_and_inline_output(tmp_path):
         assert session.exit_code == ExitCode.OK
         assert (tmp_path / "output").read_text() == "worker"
         assert client.status == "running"
+
+
+def test_async_generator_stays_local_and_routes_child(tmp_path):
+    (tmp_path / "task_generate.py").write_text("""
+import asyncio
+from pathlib import Path
+from threading import current_thread, main_thread
+
+from pytask import task
+
+@task(is_generator=True)
+async def task_generate():
+    await asyncio.sleep(0)
+    assert current_thread() is main_thread()
+
+    @task(executor="downloads")
+    async def task_child(produces=Path("child.txt")):
+        assert current_thread() is not main_thread()
+        await asyncio.sleep(0)
+        produces.write_text("done")
+""")
+    session = build(
+        paths=tmp_path,
+        experimental=OPT,
+        executors={"downloads": {"type": "asyncio"}},
+        default_executor="downloads",
+    )
+    assert session.exit_code == ExitCode.OK
+    assert (tmp_path / "child.txt").read_text() == "done"

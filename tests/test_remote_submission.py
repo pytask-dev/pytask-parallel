@@ -14,7 +14,7 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.remote import RemoteExecutor
+from pytask_parallel.remote import StagingExecutor
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import run_remote_task
 
@@ -45,11 +45,14 @@ def execute(payload, worker):
 
 
 def backend(runner, root, submit=execute, limit=1):
-    class FakeExecutor(RemoteExecutor):
-        def submit_remote(self, task, payload):  # noqa: ARG002
-            return submit(payload, self.worker)
+    class FakeBackend:
+        def submit(self, task, argument):  # noqa: ARG002
+            return submit(argument, TaskWorker())
 
-    return FakeExecutor(runner, TaskWorker(), root, InlineTransport(), limit)
+        def shutdown(self):
+            pass
+
+    return StagingExecutor(runner, FakeBackend(), root, InlineTransport(), limit)
 
 
 def request_cancel(runner, future):

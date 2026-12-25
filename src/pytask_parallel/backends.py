@@ -55,8 +55,31 @@ def set_worker_root(path: os.PathLike[str] | str) -> None:
         os.environ["PYTHONPATH"] = separator.join(parts)
 
 
+def _raise_exception_on_breakpoint(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401, ARG001
+    msg = (
+        "You cannot use 'breakpoint()' or 'pdb.set_trace()' while parallelizing the "
+        "execution of tasks with pytask-parallel. Please, remove the breakpoint or run "
+        "the task without parallelization to debug it."
+    )
+    raise RuntimeError(msg)
+
+
+def _patch_set_trace_and_breakpoint() -> None:
+    """Patch :func:`pdb.set_trace` and :func:`breakpoint`.
+
+    Patch sys.breakpointhook to intercept any call of breakpoint() and pdb.set_trace in
+    a subprocess and print a better exception message.
+
+    """
+    import pdb  # noqa: PLC0415, T100
+
+    pdb.set_trace = _raise_exception_on_breakpoint  # ty: ignore[invalid-assignment]
+    sys.breakpointhook = _raise_exception_on_breakpoint  # ty: ignore[invalid-assignment]
+
+
 def _configure_worker(root: str | None) -> None:
     """Set cwd and sys.path for worker processes."""
+    _patch_set_trace_and_breakpoint()
     if not root:
         return
     os.chdir(root)
@@ -64,11 +87,10 @@ def _configure_worker(root: str | None) -> None:
         sys.path.insert(0, root)
 
 
-def _deserialize_and_run_with_cloudpickle(fn: bytes, kwargs: bytes) -> Any:  # noqa: ANN401
+def _deserialize_and_run_with_cloudpickle(payload: bytes) -> Any:  # noqa: ANN401
     """Deserialize and execute a function and keyword arguments."""
-    deserialized_fn = cloudpickle.loads(fn)
-    deserialized_kwargs = cloudpickle.loads(kwargs)
-    return deserialized_fn(**deserialized_kwargs)
+    fn, args, kwargs = cloudpickle.loads(payload)
+    return fn(*args, **kwargs)
 
 
 class _CloudpickleProcessPoolExecutor(ProcessPoolExecutor):
@@ -78,14 +100,13 @@ class _CloudpickleProcessPoolExecutor(ProcessPoolExecutor):
         self,
         fn: Callable[..., Any],
         /,
-        *args: Any,  # noqa: ANN401, ARG002
+        *args: Any,  # noqa: ANN401
         **kwargs: Any,  # noqa: ANN401
     ) -> Future[Any]:
         """Submit a new task."""
         return super().submit(
             _deserialize_and_run_with_cloudpickle,
-            fn=cloudpickle.dumps(fn),
-            kwargs=cloudpickle.dumps(kwargs),
+            cloudpickle.dumps((fn, args, kwargs)),
         )
 
 

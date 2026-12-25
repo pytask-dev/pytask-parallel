@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
-import cloudpickle
 from attrs import define
 from attrs import field
 from pytask import ExecutionReport
@@ -26,10 +25,8 @@ from pytask_parallel.backends import set_worker_root
 from pytask_parallel.tracebacks import RICH_VERSION
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import create_kwargs_for_task
-from pytask_parallel.utils import get_module
 from pytask_parallel.utils import parse_future_result
-from pytask_parallel.utils import should_pickle_module_by_value
-from pytask_parallel.utils import strip_annotation_locals
+from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
     from concurrent.futures import Executor
@@ -229,20 +226,11 @@ def submit_task(
     kwargs = create_kwargs_for_task(task, remote=remote)
 
     if is_coiled_function(task):
-        strip_annotation_locals(task)
+        prepare_task_for_serialization(task)
         # Prevent circular import for coiled backend.
         from pytask_parallel import wrappers  # noqa: PLC0415
 
         wrapper_func = wrappers.rewrap_task_with_coiled_function(task)
-
-        # Task modules are dynamically loaded and added to `sys.modules`. Thus,
-        # cloudpickle believes the module of the task function is also importable in the
-        # child process. We have to register the module as dynamic again, so that
-        # cloudpickle will pickle it with the function. See cloudpickle#417, pytask#373
-        # and pytask#374.
-        task_module = get_module(task.function, getattr(task, "path", None))
-        if task_module is not None and should_pickle_module_by_value(task_module):
-            cloudpickle.register_pickle_by_value(task_module)
 
         return cast("Any", wrapper_func).submit(
             task=task,
@@ -256,18 +244,9 @@ def submit_task(
         )
 
     if worker_type == WorkerType.PROCESSES:
-        strip_annotation_locals(task)
+        prepare_task_for_serialization(task)
         # Prevent circular import for loky backend.
         from pytask_parallel.wrappers import wrap_task_in_process  # noqa: PLC0415
-
-        # Task modules are dynamically loaded and added to `sys.modules`. Thus,
-        # cloudpickle believes the module of the task function is also importable in the
-        # child process. We have to register the module as dynamic again, so that
-        # cloudpickle will pickle it with the function. See cloudpickle#417, pytask#373
-        # and pytask#374.
-        task_module = get_module(task.function, getattr(task, "path", None))
-        if task_module is not None and should_pickle_module_by_value(task_module):
-            cloudpickle.register_pickle_by_value(task_module)
 
         # An existing Dask client may run on machines without shared source files.
         console_options = (

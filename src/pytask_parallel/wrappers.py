@@ -29,6 +29,7 @@ from pytask import warning_record_to_str
 from pytask.tree_util import PyTree
 from pytask.tree_util import tree_map
 
+from pytask_parallel.backends import _patch_set_trace_and_breakpoint
 from pytask_parallel.nodes import RemotePathNode
 from pytask_parallel.tracebacks import RICH_VERSION
 from pytask_parallel.tracebacks import RemoteExecutionReport
@@ -201,29 +202,6 @@ def rewrap_task_with_coiled_function(task: PTask) -> CoiledFunction:
         cast("Callable[..., Any]", wrapped)
     )
     return cast("CoiledFunction", decorated)
-
-
-def _raise_exception_on_breakpoint(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401, ARG001
-    msg = (
-        "You cannot use 'breakpoint()' or 'pdb.set_trace()' while parallelizing the "
-        "execution of tasks with pytask-parallel. Please, remove the breakpoint or run "
-        "the task without parallelization to debug it."
-    )
-    raise RuntimeError(msg)
-
-
-def _patch_set_trace_and_breakpoint() -> None:
-    """Patch :func:`pdb.set_trace` and :func:`breakpoint`.
-
-    Patch sys.breakpointhook to intercept any call of breakpoint() and pdb.set_trace in
-    a subprocess and print a better exception message.
-
-    """
-    import pdb  # noqa: PLC0415, T100
-    import sys  # noqa: PLC0415
-
-    pdb.set_trace = _raise_exception_on_breakpoint  # ty: ignore[invalid-assignment]
-    sys.breakpointhook = _raise_exception_on_breakpoint  # ty: ignore[invalid-assignment]
 
 
 def _render_traceback_to_string(

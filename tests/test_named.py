@@ -113,3 +113,35 @@ def task_skipped(): pass
     )
     assert session.exit_code == ExitCode.OK
     assert [r.outcome for r in session.execution_reports] == [TaskOutcome.SKIP]
+
+
+@pytest.mark.parametrize("kind", ["threads", "asyncio", "processes"])
+def test_worker_interrupt_stops_admission(tmp_path, kind):
+    keyword = "async " if kind == "asyncio" else ""
+    (tmp_path / "task_interrupt.py").write_text(f"""
+from pathlib import Path
+from pytask import mark
+
+@mark.try_first
+{keyword}def task_interrupt():
+    print("before interrupt")
+    raise KeyboardInterrupt
+
+{keyword}def task_later(produces=Path("later")):
+    produces.touch()
+""")
+    session = build(
+        paths=tmp_path,
+        experimental=OPT,
+        parallel_backend=kind,
+        n_workers=1,
+        max_failures=5,
+    )
+    assert session.exit_code == ExitCode.FAILED
+    assert len(session.execution_reports) == 1
+    report = session.execution_reports[0]
+    assert report.exc_info is not None
+    assert report.exc_info[0] is KeyboardInterrupt
+    assert report.exc_info[2] is None
+    assert ("call", "stdout", "before interrupt\n") in report.sections
+    assert not (tmp_path / "later").exists()

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 
+import cloudpickle
 from pytask import NodeLoadError
 from pytask import PNode
 from pytask import PPathNode
@@ -145,3 +146,13 @@ def should_pickle_module_by_value(module: ModuleType) -> bool:
         return Path(spec.origin).resolve() != Path(module_file).resolve()
     except OSError:
         return True
+
+
+def prepare_task_for_serialization(task: PTask) -> None:
+    """Make dynamically collected modules importable in spawned workers."""
+    strip_annotation_locals(task)
+    # Dynamically loaded task modules appear importable to cloudpickle in the
+    # coordinator even when a fresh interpreter cannot import them.
+    module = get_module(task.function, getattr(task, "path", None))
+    if module is not None and should_pickle_module_by_value(module):
+        cloudpickle.register_pickle_by_value(module)

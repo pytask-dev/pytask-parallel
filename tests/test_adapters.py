@@ -11,8 +11,10 @@ from pytask import ExitCode
 from pytask import TaskOutcome
 from pytask import build
 from pytask import cli
+from rich.traceback import Trace
 
 from pytask_parallel import ParallelBackend
+from pytask_parallel import adapters
 from pytask_parallel.adapters import _as_future
 from pytask_parallel.backends import registry
 
@@ -212,3 +214,92 @@ def task_warn():
     info = session.execution_reports[0].exc_info
     assert info is not None
     assert info[0] is UserWarning
+
+
+def test_process_captures_native_output_on_failure(tmp_path):
+    (tmp_path / "task_native.py").write_text("""
+import os
+
+def task_native():
+    os.write(1, b"native")
+    os.write(2, b"error")
+    raise ValueError("boom")
+""")
+    session = build(
+        paths=tmp_path, experimental=OPT_IN, n_workers=2, parallel_backend="processes"
+    )
+    assert session.exit_code == ExitCode.FAILED
+    info = session.execution_reports[0].exc_info
+    assert info is not None
+    assert isinstance(info[2], Trace)
+    assert session.tasks[0].report_sections == [
+        ("call", "stdout", "native"),
+        ("call", "stderr", "error"),
+    ]
+
+
+@pytest.mark.parametrize("backend", ["threads", "processes", "asyncio"])
+def test_worker_loads_unpicklable_dependency(tmp_path, backend):
+    keyword = "async " if backend == "asyncio" else ""
+    (tmp_path / "task_load.py").write_text(f"""
+from threading import Lock, current_thread
+from pytask import PythonNode
+
+class LockNode(PythonNode):
+    def load(self, is_product=False):
+        print("loading")
+        return current_thread().name, Lock()
+
+{keyword}def task_load(resource=LockNode(value=1)):
+    name, lock = resource
+    assert name != "pytask-asyncio"
+    assert lock.acquire(blocking=False)
+""")
+    session = build(
+        paths=tmp_path, experimental=OPT_IN, n_workers=2, parallel_backend=backend
+    )
+    assert session.exit_code == ExitCode.OK
+    assert session.tasks[0].report_sections == [("call", "stdout", "loading\n")]
+
+
+@pytest.mark.parametrize("backend", ["processes", "threads", "loky"])
+def test_worker_bypasses_legacy_submission(tmp_path, monkeypatch, backend):
+    legacy = Mock(side_effect=AssertionError("legacy submission"))
+    monkeypatch.setattr(adapters, "submit_task", legacy)
+    (tmp_path / "task_direct.py").write_text("""
+def task_direct():
+    print("direct")
+""")
+    session = build(
+        paths=tmp_path, experimental=OPT_IN, parallel_backend=backend, n_workers=2
+    )
+    legacy.assert_not_called()
+    assert session.exit_code == ExitCode.OK
+    assert session.tasks[0].report_sections == [("call", "stdout", "direct\n")]
+
+
+def test_process_warning_before_failure(tmp_path):
+    (tmp_path / "task_warning.py").write_text("""
+import warnings
+from pytask import mark
+
+@mark.filterwarnings("always::UserWarning")
+def task_warn():
+    warnings.warn("individual")
+    raise ValueError("boom")
+""")
+    session = build(
+        paths=tmp_path,
+        experimental=OPT_IN,
+        parallel_backend="processes",
+        n_workers=2,
+        filterwarnings=["error:individual"],
+    )
+    assert session.exit_code == ExitCode.FAILED
+    info = session.execution_reports[0].exc_info
+    assert info is not None
+    assert info[0] is ValueError
+    assert any(
+        "individual" in w.message and w.id_ == session.tasks[0].name
+        for w in session.warnings
+    )

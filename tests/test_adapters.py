@@ -3,9 +3,11 @@ from __future__ import annotations
 import sys
 from concurrent.futures import Future
 from textwrap import dedent
+from threading import get_ident
 from unittest.mock import Mock
 
 import pytest
+from _pytask.logging import LiveLogHandler
 from distributed import Client
 from pytask import ExitCode
 from pytask import TaskOutcome
@@ -311,13 +313,15 @@ def test_worker_diagnostics(tmp_path, backend):
     (tmp_path / "task_logs.py").write_text(f"""
 import logging
 from threading import Lock
+from decimal import Decimal
 
 {keyword}def task_success():
     logging.debug("filtered by default")
-    logging.warning("done %s", "once", extra={{"lock": Lock()}})
+    extra = {{"lock": Lock(), "price": Decimal("1.23")}}
+    logging.warning("done %s", "once", extra=extra)
 
 {keyword}def task_failure():
-    logging.error("before failure")
+    logging.error("before failure", extra={{"price": Decimal("2.34")}})
     raise ValueError("boom")
 """)
     session = build(
@@ -326,7 +330,7 @@ from threading import Lock
         parallel_backend=backend,
         n_workers=2,
         log_file=tmp_path / "tasks.log",
-        log_file_format="%(message)s",
+        log_file_format="%(price).2f %(message)s",
     )
     assert session.exit_code == ExitCode.FAILED
     assert len(session.execution_reports) == 2
@@ -349,6 +353,51 @@ from threading import Lock
             assert "before failure" in logs[0]
             assert "done once" not in logs[0]
     assert sorted((tmp_path / "tasks.log").read_text().splitlines()) == [
-        "before failure",
-        "done once",
+        "1.23 done once",
+        "2.34 before failure",
     ]
+
+
+@pytest.mark.parametrize("backend", ["threads", "asyncio"])
+def test_delivery_before_task_completion(tmp_path, backend, monkeypatch):
+
+    coordinator = get_ident()
+    seen = []
+    observed = tmp_path / "observed"
+    output = tmp_path / "tasks.log"
+
+    def emit(self, record):
+        seen.append((get_ident(), self.format(record)))
+        observed.touch()
+
+    monkeypatch.setattr(LiveLogHandler, "emit", emit)
+    keyword = "async " if backend == "asyncio" else ""
+    sleep = "await asyncio.sleep" if keyword else "time.sleep"
+    (tmp_path / "task_live.py").write_text(f"""
+import asyncio
+import logging
+import time
+from pathlib import Path
+
+{keyword}def task_live():
+    logging.warning("delivered")
+    for _ in range(500):
+        if Path({str(observed)!r}).exists():
+            break
+        {sleep}(0.01)
+    assert Path({str(observed)!r}).exists()
+    assert Path({str(output)!r}).read_text().splitlines() == ["delivered"]
+""")
+    session = build(
+        paths=tmp_path,
+        experimental=OPT_IN,
+        parallel_backend=backend,
+        n_workers=2,
+        log_cli=True,
+        log_cli_format="%(message)s",
+        log_file=output,
+        log_file_format="%(message)s",
+    )
+    assert session.exit_code == ExitCode.OK
+    assert seen == [(coordinator, "delivered")]
+    assert output.read_text().splitlines() == ["delivered"]

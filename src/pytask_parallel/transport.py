@@ -38,10 +38,18 @@ class Transfer(Protocol):
         """Place content at its destination."""
 
 
+@dataclass(frozen=True)
+class SharedPath:
+    """Coordinator-only resolution of a file and its required mount."""
+
+    path: PurePath
+    mount: PurePath
+
+
 class Transport(Protocol):
     """Resolve each path once on the coordinator."""
 
-    def resolve(self, path: Path) -> Transfer:
+    def resolve(self, path: Path) -> SharedPath | Transfer:
         """Choose the transfer for a declared path."""
 
 
@@ -68,9 +76,10 @@ class Payload:
     """The index in paths identifies a file throughout the round trip."""
 
     task: bytes
-    paths: tuple[PurePosixPath, ...]
+    paths: tuple[PurePath, ...]
+    mounts: frozenset[PurePath]
     inputs: dict[int, tuple[Transfer, bytes]]
-    products: dict[int, Transfer]
+    products: dict[int, Transfer | None]
 
 
 @dataclass(frozen=True)
@@ -167,22 +176,36 @@ def stage_task(
                 ids.setdefault(path, len(ids))
                 paths.add(path)
 
-    destinations = []
+    destinations: list[PurePath] = []
+    mounts: set[PurePath] = set()
     staged = {}
-    transfers = {}
+    transfers: dict[int, Transfer | None] = {}
     for path, index in ids.items():
         transfer = transport.resolve(path)
+        if isinstance(transfer, SharedPath):
+            destinations.append(transfer.path)
+            mounts.add(transfer.mount)
+            if path in products:
+                transfers[index] = None
+            continue
         destinations.append(_relative(path, root, index))
         if path in inputs:
             staged[index] = (transfer, transfer.stage(path))
         if path in products:
             transfers[index] = transfer
     prepare_task_for_serialization(task)
-    payload = Payload(_dump(task, root, ids), tuple(destinations), staged, transfers)
-    return payload, Restoration(tuple(ids), transfers.copy())
+    payload = Payload(
+        _dump(task, root, ids),
+        tuple(destinations),
+        frozenset(mounts),
+        staged,
+        transfers,
+    )
+    restored = {i: t for i, t in transfers.items() if t is not None}
+    return payload, Restoration(tuple(ids), restored)
 
 
-def _destination(root: Path, relative: PurePosixPath) -> Path:
+def _destination(root: Path, relative: PurePath) -> Path:
     path = root.joinpath(*relative.parts)
     if (
         not relative.parts
@@ -194,16 +217,49 @@ def _destination(root: Path, relative: PurePosixPath) -> Path:
     return path
 
 
+def _worker_paths(root: Path, payload: Payload) -> tuple[Path, ...]:
+    """Validate all required mounts before writing any file or directory."""
+    for mount in payload.mounts:
+        if not isinstance(Path(), type(mount)) or not mount.is_absolute():
+            msg = f"Shared mount {mount} is incompatible with this worker."
+            raise ValueError(msg)
+        if not Path(mount).is_dir():
+            msg = f"Expected an existing shared mount directory at {mount}."
+            raise NotADirectoryError(msg)
+
+    paths = []
+    for path in payload.paths:
+        if not path.is_absolute():
+            paths.append(_destination(root, path))
+        elif ".." in path.parts or not any(m in path.parents for m in payload.mounts):
+            msg = f"Path {path} is outside the declared shared mounts."
+            raise ValueError(msg)
+        else:
+            paths.append(Path(path))
+    if len(set(paths)) != len(paths):
+        msg = "Workspace paths collide on this worker."
+        raise ValueError(msg)
+    return tuple(paths)
+
+
+def _prepare_parent(path: Path, mounts: frozenset[PurePath]) -> None:
+    """Create subdirectories without recursively recreating a missing mount."""
+    missing = []
+    for parent in path.parents:
+        if parent in mounts or parent.exists():
+            break
+        missing.append(parent)
+    for parent in reversed(missing):
+        parent.mkdir(exist_ok=True)
+
+
 def run_remote_task(payload: Payload, worker: TaskWorker) -> RemoteResult:
     """Run in a fresh workspace and collect files before releasing it."""
     with TemporaryDirectory(prefix="pytask-") as directory:
         root = Path(directory)
-        paths = tuple(_destination(root, path) for path in payload.paths)
-        if len(set(paths)) != len(paths):
-            msg = "Workspace paths collide on this worker."
-            raise ValueError(msg)
+        paths = _worker_paths(root, payload)
         for i in payload.products:
-            paths[i].parent.mkdir(parents=True, exist_ok=True)
+            _prepare_parent(paths[i], payload.mounts)
         for i, (transfer, artifact) in payload.inputs.items():
             transfer.materialize(artifact, paths[i])
 
@@ -213,6 +269,8 @@ def run_remote_task(payload: Payload, worker: TaskWorker) -> RemoteResult:
         if result.exc_info is None:
             try:
                 for i, transfer in payload.products.items():
+                    if transfer is None:
+                        continue
                     _destination(root, payload.paths[i])
                     files[i] = transfer.stage(paths[i])
             except Exception as error:  # noqa: BLE001

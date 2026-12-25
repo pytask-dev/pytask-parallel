@@ -123,8 +123,8 @@ def configure_transports(config: dict[str, Any]) -> None:
     resolved = _resolve_transports(config)
     for spec in config["_named_executors"].values():
         if isinstance(spec, dict) and "transport" in spec:
-            if spec.get("type") != "coiled":
-                msg = "Only Coiled executors support named transports."
+            if spec.get("type") not in {"coiled", "dask"}:
+                msg = "Only Coiled and Dask executors support named transports."
                 raise ValueError(msg)
             name = spec["transport"]
             if name == "direct":

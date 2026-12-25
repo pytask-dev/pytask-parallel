@@ -193,7 +193,7 @@ def stage_task(
             staged[index] = (transfer, transfer.stage(path))
         if path in products:
             transfers[index] = transfer
-    prepare_task_for_serialization(task)
+    prepare_task_for_serialization(task, distributed=True)
     payload = Payload(
         _dump(task, root, ids),
         tuple(destinations),

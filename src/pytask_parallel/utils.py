@@ -148,11 +148,19 @@ def should_pickle_module_by_value(module: ModuleType) -> bool:
         return True
 
 
-def prepare_task_for_serialization(task: PTask) -> None:
+def prepare_task_for_serialization(task: PTask, *, distributed: bool = False) -> None:
     """Make dynamically collected modules importable in spawned workers."""
     strip_annotation_locals(task)
     # Dynamically loaded task modules appear importable to cloudpickle in the
     # coordinator even when a fresh interpreter cannot import them.
     module = get_module(task.function, getattr(task, "path", None))
-    if module is not None and should_pickle_module_by_value(module):
+    # A collected file can have a valid import spec only on the coordinator.
+    if module is not None and (
+        (
+            distributed
+            and getattr(task, "path", None) is not None
+            and not module.__package__
+        )
+        or should_pickle_module_by_value(module)
+    ):
         cloudpickle.register_pickle_by_value(module)

@@ -18,7 +18,7 @@ from pytask_parallel.adapters import CoiledBackend
 from pytask_parallel.adapters import _task_key
 from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
-from pytask_parallel.remote import StagingExecutor
+from pytask_parallel.remote import OrchestratedExecutor
 
 coiled = pytest.importorskip("coiled")
 distributed = pytest.importorskip("distributed")
@@ -39,8 +39,8 @@ def test_capacity(tmp_path, workers, slots, monkeypatch):
     session = Session(config={"root": tmp_path})
     executor = create_coiled_executor(session, worker=TaskWorker(), n_workers=workers)
     other = create_coiled_executor(session, worker=TaskWorker())
-    assert isinstance(executor, StagingExecutor)
-    assert isinstance(other, StagingExecutor)
+    assert isinstance(executor, OrchestratedExecutor)
+    assert isinstance(other, OrchestratedExecutor)
     assert executor.runner is other.runner
     assert executor.capacity().available.n_workers == slots
     assert executor.capacity().total.n_workers == slots
@@ -167,7 +167,7 @@ def test_real_function_with_local_client(tmp_path, monkeypatch, transport):
         try:
             task = TaskWithoutPath(name="compute", function=task_a)
             future = executor.submit(task)
-            assert ("_remote_runner" in session.config) == (transport is None)
+            assert (executor.transport is None) == (transport == "direct")
             assert executor.capacity().available.n_workers is None
             assert future.result(15).exc_info is None
         finally:
@@ -177,7 +177,7 @@ def test_real_function_with_local_client(tmp_path, monkeypatch, transport):
 
 def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
     session = Session(config={"root": tmp_path})
-    function = Mock(spec=["submit"])
+    function = Mock(spec=["submit", "client"])
     function.submit.side_effect = ConnectionError
     factory = Mock(return_value=Mock(return_value=function))
     monkeypatch.setattr(coiled, "function", factory)
@@ -266,3 +266,24 @@ def test_coiled_thread_capture(tmp_path, monkeypatch):
         finally:
             executor.shutdown()
             pytask_unconfigure(session)
+
+
+def test_coiled_direct_callable(monkeypatch):
+    def factory(**_options):
+        def wrap(func):
+            def submit(data, *, key):
+                assert key
+                assert isinstance(data, bytes)
+                job = Future()
+                job.set_result(func(data))
+                return job
+
+            return SimpleNamespace(submit=submit, client=Mock())
+
+        return wrap
+
+    monkeypatch.setattr(coiled, "function", factory)
+    backend = CoiledBackend(lambda task: task.name, {})
+    task = TaskWithoutPath(name="compute", function=task_a)
+    backend.initialize()
+    assert backend.submit(task, task).result(5) == "compute"

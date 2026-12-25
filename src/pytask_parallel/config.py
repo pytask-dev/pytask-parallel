@@ -12,6 +12,8 @@ from pytask_parallel import execute
 from pytask_parallel import logging
 from pytask_parallel.backends import ParallelBackend
 
+EXTERNAL_DASK_ERROR = "Remove n_workers when using a Dask client or address."
+
 
 def worker_count(value: int | str) -> int:
     """Resolve auto or a positive worker count from Click, TOML or Python."""
@@ -106,6 +108,14 @@ def _normalize_instances(named: dict[str, Any]) -> dict[str, Any]:
                 **spec,
                 "n_workers": 100 if value == "auto" else worker_count(value),
             }
+        elif (
+            isinstance(spec, dict)
+            and spec.get("type") == "dask"
+            and ("client" in spec or "address" in spec)
+        ):
+            if "n_workers" in spec:
+                raise ValueError(EXTERNAL_DASK_ERROR)
+            continue
         elif isinstance(spec, dict) and spec.get("type") in tuple(
             k.value for k in ParallelBackend
         ):

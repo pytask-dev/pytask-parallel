@@ -16,6 +16,7 @@ from pytask import hookimpl
 
 from pytask_parallel.asyncio_executor import AsyncioExecutor
 from pytask_parallel.backends import ParallelBackend
+from pytask_parallel.backends import WorkerType
 from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
@@ -25,14 +26,24 @@ from pytask_parallel.typing import is_coiled_function
 if TYPE_CHECKING:
     from pytask import PTask
     from pytask import Session
+    from pytask import TaskWorker
 
 
 def register_executors(config: dict[str, Any]) -> None:
     """Expose the legacy pool builders under their string names."""
-    config["executors"].register("asyncio", AsyncioExecutor)
+    config["executors"].register(
+        "asyncio", AsyncioExecutor, shared_memory=True, exclusive_process=False
+    )
     for kind in ParallelBackend:
         if kind != ParallelBackend.NONE:
-            config["executors"].register(kind.value, partial(ParallelExecutor, kind))
+            backend = registry.registry.get(kind)
+            shared = backend is not None and backend.worker_type == WorkerType.THREADS
+            config["executors"].register(
+                kind.value,
+                partial(ParallelExecutor, kind),
+                shared_memory=shared,
+                exclusive_process=not shared and kind != ParallelBackend.DASK,
+            )
 
 
 @hookimpl
@@ -80,8 +91,14 @@ class ParallelExecutor:
     """Let core drive the build while this adapter manages the worker pool."""
 
     def __init__(
-        self, kind: ParallelBackend, session: Session, *, n_workers: int | None = None
+        self,
+        kind: ParallelBackend,
+        session: Session,
+        *,
+        worker: TaskWorker,
+        n_workers: int | None = None,
     ) -> None:
+        self.worker = worker
         self.session = session
         self.kind = kind
         self.pending: set[Future[TaskResult]] = set()
@@ -103,7 +120,7 @@ class ParallelExecutor:
         )
 
     def submit(self, task: PTask) -> Future[TaskResult]:
-        """Submit with the same argument staging and capture as the legacy engine."""
+        """Submit through the configured worker or staged remote adapter."""
         if self.session.config["_named_executors"] and is_coiled_function(task):
             msg = "Coiled functions cannot override a named executor."
             raise ValueError(msg)
@@ -118,7 +135,10 @@ class ParallelExecutor:
                 self.pool = registry.get_parallel_backend(
                     self.kind, n_workers=self.workers
                 )
-        job = submit_task(self.session, task, self.kind, self.pool)
+        if self.kind == ParallelBackend.THREADS and not is_coiled_function(task):
+            job = self.pool.submit(self.worker.run, task)
+        else:
+            job = submit_task(self.session, task, self.kind, self.pool)
         future = _as_future(job)
         self.pending.add(future)
         return future

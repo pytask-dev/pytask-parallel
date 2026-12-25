@@ -80,9 +80,17 @@ build. Coiled-decorated functions currently require simple mode.
 
 Each asyncio instance shares one loop across its tasks. Blocking code inside a coroutine
 stalls its peers. Keep background work scoped to the task, for example with
-`asyncio.TaskGroup`. Use a process executor for isolated output and warning capture.
-Threads and coroutines share process state, so their output and warning filters cannot
-be isolated reliably.
+`asyncio.TaskGroup`.
+
+Threads and coroutines capture Python stdout and stderr per task. Native and subprocess
+writes pass through. Use a process executor for file descriptor capture.
+
+Task-specific warning filters and warning reports in shared workers require Python 3.14
+or later with context-aware warnings enabled. For example, run
+`python -X context_aware_warnings=1 -m pytask`. Otherwise, build-wide filters apply,
+warnings follow Python's normal output path, and a task with a `filterwarnings` mark
+fails before its body starts. Process workers support individual filters on all
+supported Python versions.
 
 When a build reaches its failure limit, pytask stops scheduling new tasks. It asks all
 unfinished futures to cancel before waiting for any executor to shut down. A running

@@ -71,6 +71,11 @@ when configured. All other tasks use `default_executor`. A regular function retu
 awaitable follows the regular route, where the worker awaits its result. The asyncio
 executor accepts only coroutine functions.
 
+Task generators always run one at a time on the coordinator, even when the default
+executor is full. They follow the same priority rules as other tasks. Assign an executor
+or an exclusive group to the generated tasks. Setting either on the generator itself
+raises a collection error.
+
 Defining named executors moves the implicit default to a single worker thread even if
 task selection leaves every named destination unused. Workers start only on submission.
 For main-thread-only libraries or interactive debugging, use a standalone sequential

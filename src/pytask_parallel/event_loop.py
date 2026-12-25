@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from pytask import TaskResult
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Coroutine
     from typing import Any
 
@@ -20,11 +21,15 @@ class _AsyncFuture(Future[TaskResult]):
     """Request cancellation on the loop, preserving a coroutine's late result."""
 
     def __init__(
-        self, loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, TaskResult]
+        self,
+        loop: asyncio.AbstractEventLoop,
+        coro: Coroutine[Any, Any, TaskResult],
+        on_cancel: Callable[[], None] | None,
     ) -> None:
         super().__init__()
         self._loop = loop
         self._requested = False
+        self._on_cancel = on_cancel
         self._task: asyncio.Task[TaskResult]
         loop.call_soon_threadsafe(self._start, coro)
 
@@ -41,10 +46,16 @@ class _AsyncFuture(Future[TaskResult]):
         return self.cancelled()
 
     def _request_cancel(self) -> None:
-        if not self._requested:
+        if self._requested or self._task.done():
+            return
+        if self._on_cancel is None:
             self._requested = self._task.cancel()
+        else:
+            self._requested = True
+            self._on_cancel()
 
     def _complete(self, task: asyncio.Task[TaskResult]) -> None:
+        self._on_cancel = None
         if task.cancelled() and self._requested:
             super().cancel()
             self.set_running_or_notify_cancel()
@@ -68,8 +79,13 @@ class EventLoopRunner:
         self._lock = Lock()
         self._pending: set[Future[TaskResult]] = set()
 
-    def submit(self, coro: Coroutine[Any, Any, TaskResult]) -> Future[TaskResult]:
-        """Start lazily and retain the result until the owner can drain it."""
+    def submit(
+        self,
+        coro: Coroutine[Any, Any, TaskResult],
+        *,
+        on_cancel: Callable[[], None] | None = None,
+    ) -> Future[TaskResult]:
+        """Run on_cancel on the loop when supplied, otherwise cancel the task."""
         if self._closed:
             coro.close()
             msg = "Cannot submit to a closed event loop runner."
@@ -78,7 +94,7 @@ class EventLoopRunner:
             self.loop = asyncio.new_event_loop()
             self.thread = Thread(target=self._run, args=(self.loop,), name=self.name)
             self.thread.start()
-        future = _AsyncFuture(self.loop, coro)
+        future = _AsyncFuture(self.loop, coro, on_cancel)
         with self._lock:
             self._pending.add(future)
         future.add_done_callback(self._discard)

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+from concurrent.futures import CancelledError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -22,6 +25,7 @@ from pytask_parallel.slurm import SlurmJob
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires a POSIX batch shell")
 def test_mixed_slurm(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(tmp_path.parent))
     client = Mock()
     monkeypatch.setattr(slurm, "import_module", lambda _name: client)
     options = {}
@@ -156,9 +160,10 @@ def test_corrupt_result_does_not_stop_monitor(tmp_path, monkeypatch):
         2: SimpleNamespace(state="TIMEOUT"),
     }
     (tmp_path / "result").write_bytes(b"partial")
-    backend = slurm.SlurmBackend(Mock(), tmp_path, {}, 0.01, 2)
+    monitor = slurm.SlurmMonitor(0.01)
+    backend = slurm.SlurmBackend(Mock(), tmp_path, {}, monitor, 2)
     first, second = (SlurmJob(client, n, tmp_path) for n in (1, 2))
-    backend.jobs.update({1: first, 2: second})
+    monitor.jobs.update({1: (first, 2), 2: (second, 2)})
     backend.initialize()
     try:
         with pytest.raises(RuntimeError, match="cannot read result"):
@@ -167,7 +172,7 @@ def test_corrupt_result_does_not_stop_monitor(tmp_path, monkeypatch):
             second.result(timeout=3)
     finally:
         backend.shutdown()
-    assert not backend.thread.is_alive()
+    assert not monitor.thread.is_alive()
     client.Jobs.load.assert_called_once()
 
 
@@ -219,3 +224,119 @@ def test_purged_job_with_late_result(tmp_path):
     job.update(None, 30)
     assert job.result(timeout=0).stdout == "ok"
     assert not directory.exists()
+
+
+def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    session = SimpleNamespace(config={"root": tmp_path})
+    cpu = create_slurm_executor(session, worker=Mock(), resources={"cpus_per_task": 2})
+    gpu = create_slurm_executor(session, worker=Mock(), resources={"gpus": 1})
+    monitor = cpu.backend.monitor
+    assert monitor is gpu.backend.monitor
+    cpu.backend.initialize()
+    gpu.backend.initialize()
+    a, b = (SlurmJob(client, n, tmp_path) for n in (1, 2))
+    monitor.jobs.update({1: (a, 20), 2: (b, 40)})
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(state="FAILED"),
+        2: SimpleNamespace(state="PENDING"),
+    }
+    try:
+        monitor.poll()
+        client.Jobs.load.assert_called_once_with()
+        assert a.done()
+        assert not b.done()
+        cpu.shutdown()
+        assert monitor.thread.is_alive()
+        client.Jobs.load.return_value = {2: SimpleNamespace(state="TIMEOUT")}
+        monitor.poll()
+        assert b.done()
+    finally:
+        cpu.shutdown()
+        gpu.shutdown()
+        session.config["_remote_runner"].shutdown()
+    assert not monitor.thread.is_alive()
+
+
+def test_completed_job_survives_controller_outage(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    monitor.client.Jobs.load.return_value = {7: SimpleNamespace(state="COMPLETED")}
+    directory = tmp_path / "job"
+    directory.mkdir()
+    job = SlurmJob(monitor.client, 7, directory)
+    monitor.jobs[7] = (job, 10)
+    monitor.poll()
+    job.cancel()
+    monitor.client.Job.assert_not_called()
+    monitor.client.Jobs.load.side_effect = RuntimeError("offline")
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="ok",
+        stderr="",
+    )
+    (directory / "result").write_bytes(cloudpickle.dumps(result))
+    monitor.poll()
+    assert job.result(timeout=0).stdout == "ok"
+    monitor.client.Jobs.load.assert_called_once_with()
+
+
+def test_job_record_survives_failure(tmp_path, monkeypatch):
+    client = Mock()
+    client.JobSubmitDescription.return_value.submit.return_value = 42
+    client.Jobs.load.return_value = {42: SimpleNamespace(state="NODE_FAIL")}
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    monitor = slurm.SlurmMonitor(60)
+    backend = slurm.SlurmBackend(None, tmp_path, {}, monitor, 30)
+    task = SimpleNamespace(name="example", function=json.dumps)
+    backend.initialize()
+    try:
+        job = backend.submit(task, task)
+        record = next(tmp_path.glob("*/job.json"))
+        assert json.loads(record.read_text()) == {"task": "example", "job_id": 42}
+        monitor.poll()
+        assert record.exists()
+        with pytest.raises(RuntimeError, match="42: NODE_FAIL"):
+            job.result(timeout=0)
+    finally:
+        backend.shutdown()
+
+
+def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    submitting, release, requested = Event(), Event(), Event()
+
+    def submit():
+        submitting.set()
+        if not release.wait(5):
+            raise TimeoutError
+        return 17
+
+    client.JobSubmitDescription.return_value.submit.side_effect = submit
+    client.Job.return_value.cancel.side_effect = requested.set
+    client.Jobs.load.return_value = {17: SimpleNamespace(state="COMPLETING")}
+    session = SimpleNamespace(config={"root": tmp_path})
+    executor = create_slurm_executor(
+        session, worker=None, n_workers=1, poll_interval=0.02
+    )
+    try:
+        future = executor.submit(SimpleNamespace(name="queued", function=json.dumps))
+        assert submitting.wait(5)
+        assert not future.cancel()
+        release.set()
+        assert requested.wait(5)
+        assert executor.capacity().available.n_workers == 0
+        client.Jobs.load.return_value = {17: SimpleNamespace(state="CANCELLED")}
+        with pytest.raises(CancelledError):
+            future.result(timeout=5)
+        assert executor.capacity().available.n_workers == 1
+        client.Job.assert_called_once_with(17)
+    finally:
+        release.set()
+        client.Jobs.load.return_value = {17: SimpleNamespace(state="CANCELLED")}
+        executor.shutdown()
+        session.config["_remote_runner"].shutdown()

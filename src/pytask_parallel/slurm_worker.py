@@ -11,6 +11,7 @@ import cloudpickle
 def run(directory: Path) -> None:
     """Publish only complete results, even if the worker is killed."""
     with (directory / "input").open("rb") as stream:
+        sys.path[:] = cloudpickle.load(stream)
         worker, task = cloudpickle.load(stream)
     result = worker.run(task)
     temporary = directory / "result.tmp"

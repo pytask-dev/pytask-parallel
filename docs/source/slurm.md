@@ -74,12 +74,32 @@ Run `pytask` from the project directory without `-n` or `--parallel-backend`. Ch
   `cpus_per_task`, `memory_per_node` and `gpus` options. Omit the table to use PySlurm
   and site defaults. Create another named executor for a different profile and select it
   with the task decorator. Limits apply separately to each profile.
-- `poll_interval` defaults to ten seconds. Each active executor queries the controller
-  for a job snapshot once per interval. Respect your site's polling guidelines,
+- `poll_interval` defaults to ten seconds. Executors with the same interval share one
+  controller query per poll within a build. Once Slurm confirms completion, the monitor
+  checks only the result file for that job. Respect your site's polling guidelines,
   especially on large clusters.
 - `result_timeout` allows 300 seconds by default for a completed or missing job's result
   to appear, or for controller access to recover. It does not limit queue time or
   runtime. Use `time_limit` to bound runtime.
+
+## Monitor jobs
+
+After submission, look for `job.json` in each job directory under `work_dir`. For
+example, from the project root with the default configuration, run
+
+```console
+cat .pytask/slurm/*/job.json
+```
+
+Each record pairs a pytask task name with its Slurm job ID. Use `squeue -j JOB_ID` to
+inspect a job. Records disappear after successful result transfer. A record can outlive
+the job after a failure or interruption. Verify ownership and job name before cancelling
+an old ID. If the submission host cannot write a record, it logs the ID and continues
+tracking the job in memory.
+
+Avoid editing inputs or project code while jobs are queued. Workers read shared files
+when they run, possibly long after pytask checked those files. Write job files outside
+directories that your tasks scan for inputs.
 
 ## Diagnose a failed build
 

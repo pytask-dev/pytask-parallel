@@ -34,6 +34,7 @@ from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import DirectExecutor
 from pytask_parallel.remote import OrchestratedExecutor
 from pytask_parallel.slurm import SlurmBackend
+from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
@@ -83,6 +84,7 @@ def register_executors(config: dict[str, Any]) -> None:
 def pytask_unconfigure(session: Session) -> None:
     """Discard custom builders registered by the project."""
     registry.reset()
+    session.config.pop("_slurm_monitors", None)
     runner = session.config.pop("_remote_runner", None)
     if runner is not None:
         runner.shutdown()
@@ -455,7 +457,10 @@ def create_slurm_executor(  # noqa: PLR0913
         msg = f"Expected a Slurm resources table with keys from {sorted(allowed)}."
         raise ValueError(msg)
     directory = (session.config["root"] / Path(work_dir).expanduser()).resolve()
+    monitors = session.config.setdefault("_slurm_monitors", {})
+    if poll_interval not in monitors:
+        monitors[poll_interval] = SlurmMonitor(poll_interval)
     backend = SlurmBackend(
-        worker, directory, resources or {}, poll_interval, result_timeout
+        worker, directory, resources or {}, monitors[poll_interval], result_timeout
     )
     return _orchestrated(session, backend, n_workers, "direct")

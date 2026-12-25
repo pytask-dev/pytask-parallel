@@ -74,7 +74,37 @@ executor accepts only coroutine functions.
 Defining named executors moves the implicit default to a single worker thread even if
 task selection leaves every named destination unused. Workers start only on submission.
 For main-thread-only libraries or interactive debugging, use a standalone sequential
-build. Coiled-decorated functions currently require simple mode.
+build.
+
+## Coiled Functions
+
+Install Coiled and replace `@coiled.function` with `@task(executor="compute")` when
+using the experimental engine. The legacy engine still supports the decorator.
+
+```toml
+[tool.pytask.ini_options.executors.compute]
+type = "coiled"
+region = "eu-central-1"
+n_workers = [0, 100]
+```
+
+Each route creates one Coiled Function on first submission. The default single thread
+per worker allows file descriptor capture. With multiple or automatic threads per
+worker, each call captures Python streams only. Shared-worker warning restrictions apply
+on the worker. An integer limits outstanding tasks. A range or omitted worker count lets
+Coiled see the full backlog for adaptive scaling. Each executor stages at most eight
+submissions concurrently. Dask learns durations by function definition across
+parametrizations.
+
+pytask waits for submitted tasks and leaves cluster cleanup to Coiled. Coiled chooses
+the cluster name unless you supply one. Set `keepalive = "10 minutes"` to allow warm
+starts after clients disconnect. In a long-lived Python process, Coiled may keep the
+client connected between builds.
+
+By default, declared local input files travel inline. Workers use a temporary directory
+and return declared files before downstream tasks start. Keep files small enough to fit
+in memory. Use the paths passed to your function because paths constructed at runtime
+may still refer to the coordinator.
 
 ## Limits
 

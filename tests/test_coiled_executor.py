@@ -18,6 +18,7 @@ from pytask_parallel.adapters import CoiledBackend
 from pytask_parallel.adapters import _task_key
 from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
+from pytask_parallel.remote import StagingExecutor
 
 coiled = pytest.importorskip("coiled")
 distributed = pytest.importorskip("distributed")
@@ -38,6 +39,8 @@ def test_capacity(tmp_path, workers, slots, monkeypatch):
     session = Session(config={"root": tmp_path})
     executor = create_coiled_executor(session, worker=TaskWorker(), n_workers=workers)
     other = create_coiled_executor(session, worker=TaskWorker())
+    assert isinstance(executor, StagingExecutor)
+    assert isinstance(other, StagingExecutor)
     assert executor.runner is other.runner
     assert executor.capacity().available.n_workers == slots
     assert executor.capacity().total.n_workers == slots
@@ -146,7 +149,8 @@ def task_one(): pass
     assert "Replace @coiled.function" in capsys.readouterr().out
 
 
-def test_real_function_with_local_client(tmp_path, monkeypatch):
+@pytest.mark.parametrize("transport", [None, "direct"])
+def test_real_function_with_local_client(tmp_path, monkeypatch, transport):
     cls = type(coiled.function()(task_a))
     session = Session(config={"root": tmp_path})
     with (
@@ -158,11 +162,12 @@ def test_real_function_with_local_client(tmp_path, monkeypatch):
         monkeypatch.setattr(cls, "cluster", property(lambda _: cluster))
         monkeypatch.setattr(cls, "client", property(lambda _: client))
         executor = create_coiled_executor(
-            session, worker=TaskWorker(), n_workers=[0, 100]
+            session, worker=TaskWorker(), n_workers=[0, 100], transport=transport
         )
         try:
             task = TaskWithoutPath(name="compute", function=task_a)
             future = executor.submit(task)
+            assert ("_remote_runner" in session.config) == (transport is None)
             assert executor.capacity().available.n_workers is None
             assert future.result(15).exc_info is None
         finally:

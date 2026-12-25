@@ -6,7 +6,6 @@ import inspect
 import re
 from concurrent.futures import Executor
 from concurrent.futures import Future
-from concurrent.futures import wait
 from dataclasses import replace
 from functools import partial
 from importlib import import_module
@@ -19,12 +18,10 @@ from uuid import NAMESPACE_URL
 from uuid import uuid4
 from uuid import uuid5
 
-from pytask import Capacity
-from pytask import Resources
 from pytask import TaskResult
 from pytask import hookimpl
 
-from pytask_parallel.asyncio_executor import AsyncioExecutor
+from pytask_parallel.asyncio_executor import create_asyncio_executor
 from pytask_parallel.backends import ParallelBackend
 from pytask_parallel.backends import WorkerType
 from pytask_parallel.backends import independent_loky_executor
@@ -32,6 +29,7 @@ from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.execute import submit_task
+from pytask_parallel.remote import DirectExecutor
 from pytask_parallel.remote import StagingExecutor
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import run_remote_task
@@ -45,6 +43,7 @@ if TYPE_CHECKING:
     from pytask import Session
     from pytask import TaskWorker
 
+    from pytask_parallel.remote import Backend
     from pytask_parallel.transport import Payload
     from pytask_parallel.transport import RemoteResult
 
@@ -52,7 +51,7 @@ if TYPE_CHECKING:
 def register_executors(config: dict[str, Any]) -> None:
     """Expose the legacy pool builders under their string names."""
     config["executors"].register(
-        "asyncio", AsyncioExecutor, shared_memory=True, exclusive_process=False
+        "asyncio", create_asyncio_executor, shared_memory=True, exclusive_process=False
     )
     config["executors"].register(
         "coiled", create_coiled_executor, shared_memory=False, exclusive_process=False
@@ -63,7 +62,7 @@ def register_executors(config: dict[str, Any]) -> None:
             shared = backend is not None and backend.worker_type == WorkerType.THREADS
             config["executors"].register(
                 kind.value,
-                partial(ParallelExecutor, kind),
+                partial(create_pool_executor, kind),
                 shared_memory=shared,
                 exclusive_process=not shared and kind != ParallelBackend.DASK,
             )
@@ -127,34 +126,31 @@ def _as_future(source: Any) -> Future[TaskResult]:  # noqa: ANN401
     return source if isinstance(source, Future) else _DistributedFuture(source)
 
 
-class ParallelExecutor:
-    """Let core drive the build while this adapter manages the worker pool."""
+def create_pool_executor(
+    kind: ParallelBackend,
+    session: Session,
+    *,
+    worker: TaskWorker,
+    n_workers: int | None = None,
+) -> DirectExecutor:
+    """Bind the common worker and let the coordinator measure capacity."""
+    limit = n_workers if n_workers is not None else session.config["n_workers"]
+    return DirectExecutor(PoolBackend(kind, session, worker, limit), limit)
+
+
+class PoolBackend:
+    """Start a local pool on demand."""
 
     def __init__(
-        self,
-        kind: ParallelBackend,
-        session: Session,
-        *,
-        worker: TaskWorker,
-        n_workers: int | None = None,
+        self, kind: ParallelBackend, session: Session, worker: TaskWorker, workers: int
     ) -> None:
         self.worker = worker
         self.session = session
         self.kind = kind
-        self.pending: set[Future[TaskResult]] = set()
-        workers = n_workers if n_workers is not None else session.config["n_workers"]
         self.workers = workers
         self.pool: Executor | None = None
 
-    def capacity(self) -> Capacity:
-        """Report free slots including reservations for outstanding jobs."""
-        self.pending = {f for f in self.pending if not f.done()}
-        return Capacity(
-            total=Resources(self.workers),
-            available=Resources(max(0, self.workers - len(self.pending))),
-        )
-
-    def submit(self, task: PTask) -> Future[TaskResult]:
+    def submit(self, task: PTask, argument: PTask) -> Future[TaskResult]:
         """Submit through the configured worker or staged remote adapter."""
         if self.pool is None:
             set_worker_root(self.session.config["root"])
@@ -174,23 +170,17 @@ class ParallelExecutor:
         }
         if self.kind in local and not registry.registry[self.kind].remote:
             if not self.worker.shared_memory:
-                prepare_task_for_serialization(task)
-            job = self.pool.submit(self.worker.run, task)
+                prepare_task_for_serialization(argument)
+            job = self.pool.submit(self.worker.run, argument)
         else:
             # Distributed and custom pools retain their existing staging contract.
             job = submit_task(self.session, task, self.kind, self.pool)
-        future = _as_future(job)
-        self.pending.add(future)
-        return future
+        return _as_future(job)
 
     def shutdown(self) -> None:
-        """Drain outstanding workers, including remote jobs outside the pool."""
-        try:
-            if self.pool is not None:
-                self.pool.shutdown(wait=True)
-            wait(future for future in self.pending if not future.done())
-        finally:
-            self.pending.clear()
+        """Close a provisioned pool."""
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
 
 
 def _task_key(task: PTask) -> str:
@@ -203,12 +193,13 @@ def _task_key(task: PTask) -> str:
     return f"pytask_{label}_{token}-0{uuid4().hex}"
 
 
-class CoiledBackend:
+_Arg = TypeVar("_Arg")
+
+
+class CoiledBackend(Generic[_Arg, _T]):
     """Bind one callable per route, leaving cluster lifetime to Coiled."""
 
-    def __init__(
-        self, func: Callable[[Payload], RemoteResult], options: dict[str, object]
-    ) -> None:
+    def __init__(self, func: Callable[[_Arg], _T], options: dict[str, object]) -> None:
         self._factory: Any = import_module("coiled").function
         inspect.signature(self._factory).bind(**options)
         self.func = func
@@ -216,11 +207,13 @@ class CoiledBackend:
         self._function: Any = None
         self._lock = Lock()
 
-    def submit(self, task: PTask, argument: Payload) -> Future[RemoteResult]:
+    def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
         """Forward a unique key with a stable task prefix."""
         with self._lock:
             if self._function is None:
                 self._function = self._factory(**self._options)(self.func)
+        if argument is task:
+            prepare_task_for_serialization(task)
         job = self._function.submit(argument, key=_task_key(task))
         return job if isinstance(job, Future) else _DistributedFuture(job)
 
@@ -235,7 +228,7 @@ def create_coiled_executor(
     n_workers: int | list[int] | None = None,
     transport: str | None = None,
     **options: object,
-) -> StagingExecutor:
+) -> StagingExecutor | DirectExecutor:
     """Configure the worker, admission limit and transport for a Coiled route."""
     if n_workers is not None and not (
         (type(n_workers) is int and n_workers > 0)
@@ -255,16 +248,29 @@ def create_coiled_executor(
     exclusive = options.get("threads_per_worker", 1) == 1 and not (
         isinstance(extra, dict) and "worker_options" in extra
     )
-    func = partial(run_remote_task, worker=replace(worker, exclusive_process=exclusive))
-    backend = CoiledBackend(func, dict(options, n_workers=n_workers))
+    worker = replace(worker, exclusive_process=exclusive)
+    options["n_workers"] = n_workers
+    limit = n_workers if isinstance(n_workers, int) else None
+    if transport == "direct":
+        return DirectExecutor(CoiledBackend(worker.run, options), limit)
+    func = partial(run_remote_task, worker=worker)
+    return _staged(session, CoiledBackend(func, options), limit, transport)
+
+
+def _staged(
+    session: Session,
+    backend: Backend[Payload, RemoteResult],
+    limit: int | None,
+    transport: str | None,
+) -> StagingExecutor:
     if "_remote_runner" not in session.config:
         session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
     return StagingExecutor(
-        session.config["_remote_runner"],
         backend,
+        limit,
+        session.config["_remote_runner"],
         session.config["root"],
         InlineTransport()
         if transport is None
         else session.config["_transports"][transport],
-        n_workers if isinstance(n_workers, int) else None,
     )

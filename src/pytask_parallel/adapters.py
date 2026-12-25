@@ -10,6 +10,8 @@ from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
 from importlib import import_module
+from math import isfinite
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Generic
@@ -31,6 +33,7 @@ from pytask_parallel.config import EXTERNAL_DASK_ERROR
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import DirectExecutor
 from pytask_parallel.remote import OrchestratedExecutor
+from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
@@ -60,6 +63,9 @@ def register_executors(config: dict[str, Any]) -> None:
     )
     config["executors"].register(
         "dask", create_dask_executor, shared_memory=False, exclusive_process=False
+    )
+    config["executors"].register(
+        "slurm", create_slurm_executor, shared_memory=False, exclusive_process=True
     )
     for kind in ParallelBackend:
         if kind not in {ParallelBackend.NONE, ParallelBackend.DASK}:
@@ -412,3 +418,44 @@ def create_dask_executor(  # noqa: PLR0913
     return _orchestrated(
         session, factory(partial(run_remote_task, worker=worker)), n_workers, transport
     )
+
+
+def create_slurm_executor(  # noqa: PLR0913
+    session: Session,
+    *,
+    worker: TaskWorker,
+    n_workers: int = 4,
+    poll_interval: float = 10,
+    result_timeout: float = 300,
+    work_dir: str = ".pytask/slurm",
+    resources: dict[str, Any] | None = None,
+) -> OrchestratedExecutor:
+    """Bind a named Slurm resource profile to a shared-filesystem worker."""
+    if type(n_workers) is not int or n_workers <= 0:
+        msg = "Slurm n_workers must be a positive integer."
+        raise ValueError(msg)
+    if not all(
+        type(v) in (float, int) and isfinite(v) and v > 0
+        for v in (poll_interval, result_timeout)
+    ):
+        msg = "Slurm poll_interval and result_timeout must be positive finite seconds."
+        raise ValueError(msg)
+    allowed = {
+        "partitions",
+        "account",
+        "qos",
+        "time_limit",
+        "memory_per_node",
+        "cpus_per_task",
+        "gpus",
+    }
+    if resources is not None and (
+        not isinstance(resources, dict) or resources.keys() - allowed
+    ):
+        msg = f"Expected a Slurm resources table with keys from {sorted(allowed)}."
+        raise ValueError(msg)
+    directory = (session.config["root"] / Path(work_dir).expanduser()).resolve()
+    backend = SlurmBackend(
+        worker, directory, resources or {}, poll_interval, result_timeout
+    )
+    return _orchestrated(session, backend, n_workers, "direct")

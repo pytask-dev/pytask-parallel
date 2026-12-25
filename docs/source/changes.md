@@ -7,6 +7,7 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 ## Unreleased
 
+- Add an experimental [Slurm executor](slurm.md) for shared filesystems.
 - {pull}`198` raises the minimum supported Python version to 3.11.
 
 ## 0.5.5 - 2026-08-23

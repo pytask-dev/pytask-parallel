@@ -1,0 +1,633 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import CancelledError
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from textwrap import dedent
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import cloudpickle
+import pytest
+from pytask import ExecutionStateUnknownError
+from pytask import ExitCode
+from pytask import Task
+from pytask import TaskResult
+from pytask import TaskWorker
+from pytask import build
+
+from pytask_parallel import slurm
+from pytask_parallel.adapters import create_slurm_executor
+from pytask_parallel.slurm import SlurmJob
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires a POSIX batch shell")
+def test_mixed_slurm(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(tmp_path.parent))
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "11")
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    options = {}
+
+    def submit(**kwargs):
+        options.update(kwargs)
+        subprocess.run(["/bin/sh", "-c", kwargs["script"]], check=True)  # noqa: S603
+        return SimpleNamespace(submit=lambda: 7)
+
+    client.JobSubmitDescription.side_effect = submit
+    client.Jobs.load.side_effect = lambda: {
+        7: SimpleNamespace(state="COMPLETED", name=options["name"])
+    }
+    (tmp_path / "task_flow.py").write_text(
+        dedent("""
+        from pathlib import Path
+        from pytask import mark, task
+
+        @task(executor="local")
+        def task_start(produces=Path("source")):
+            produces.write_text("start")
+
+        @mark.slurm(cpus_per_task=3)
+        @task(executor="batch")
+        def task_batch(source=Path("source"), produces=Path("out")):
+            print("compute")
+            produces.write_text(source.read_text()+" batch")
+
+        @task(executor="local")
+        def task_end(out=Path("out"), produces=Path("final")):
+            produces.write_text(out.read_text()+" end")
+    """)
+    )
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        executors={
+            "local": {"type": "threads", "n_workers": 1},
+            "batch": {
+                "type": "slurm",
+                "work_dir": str(tmp_path / "job's space"),
+                "poll_interval": 0.02,
+                "resources": {"partitions": "debug", "cpus_per_task": 2},
+            },
+        },
+    )
+    assert session.exit_code == ExitCode.OK
+    assert (tmp_path / "final").read_text() == "start batch end"
+    assert options["partitions"] == "debug"
+    assert options["environment"]["PATH"] == os.environ["PATH"]
+    assert options["cpus_per_task"] == 3
+    assert options["environment"]["SLURM_CPUS_PER_TASK"] == "3"
+    assert not list((tmp_path / "job's space").iterdir())
+    assert any(
+        ("call", "stdout", "compute\n") in task.report_sections
+        for task in session.tasks
+    )
+
+
+@pytest.mark.parametrize("state", ["TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "FAILED"])
+def test_failed_job(tmp_path, state):
+    job = SlurmJob(Mock(), 5, tmp_path)
+    job.update(state, 1)
+    with pytest.raises(RuntimeError, match=f"5: {state}.*job.log"):
+        job.result(timeout=0)
+
+
+def test_cancel(tmp_path):
+    client = Mock()
+    job = SlurmJob(client, 9, tmp_path)
+    assert not job.cancel()
+    client.Job.assert_called_once_with(9)
+    client.Job.return_value.cancel.assert_called_once_with()
+    job.update("COMPLETING", 1)
+    assert not job.done()
+    job.update("CANCELLED", 1)
+    assert job.cancelled()
+
+
+@pytest.mark.parametrize("state", [None, "COMPLETED"])
+def test_delayed_result(tmp_path, state, monkeypatch):
+    job = SlurmJob(Mock(), 3, tmp_path)
+    monkeypatch.setattr(slurm, "monotonic", Mock(side_effect=[1, 4, 7]))
+    job.update(state, 5)
+    job.update(state, 5)
+    assert not job.done()
+    job.update(state, 5)
+    error = RuntimeError if state else ExecutionStateUnknownError
+    with pytest.raises(error, match="without a result"):
+        job.result(timeout=0)
+
+
+def test_cancel_rpc_failure(tmp_path):
+    client = Mock()
+    client.Job.return_value.cancel.side_effect = RuntimeError("offline")
+    job = SlurmJob(client, 9, tmp_path)
+    with pytest.raises(RuntimeError, match="offline"):
+        job.cancel()
+    assert not job.done()
+    job.update("CANCELLED", 1)
+    with pytest.raises(RuntimeError, match="CANCELLED"):
+        job.result(timeout=0)
+
+
+def test_controller_retry(tmp_path, monkeypatch):
+    job = SlurmJob(Mock(), 5, tmp_path)
+    monkeypatch.setattr(slurm, "monotonic", Mock(side_effect=[1, 7, 13]))
+    job.unavailable(RuntimeError("offline"), 5)
+    job.update("RUNNING", 5)
+    job.unavailable(RuntimeError("offline"), 5)
+    assert not job.done()
+    job.unavailable(RuntimeError("offline"), 5)
+    with pytest.raises(ExecutionStateUnknownError, match="may still be running"):
+        job.result(timeout=0)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"poll_interval": 0},
+        {"result_timeout": -1},
+        {"n_workers": True},
+        {"resources": {"script": "invalid"}},
+    ],
+)
+def test_invalid_options(options):
+
+    with pytest.raises(ValueError, match="Slurm"):
+        create_slurm_executor(Mock(), worker=Mock(), **options)
+
+
+def test_corrupt_result_does_not_stop_monitor(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(state="COMPLETED"),
+        2: SimpleNamespace(state="TIMEOUT"),
+    }
+    (tmp_path / "result").write_bytes(b"partial")
+    monitor = slurm.SlurmMonitor(0.01)
+    backend = slurm.SlurmBackend(Mock(), tmp_path, {}, monitor, 2)
+    first, second = (SlurmJob(client, n, tmp_path) for n in (1, 2))
+    monitor.jobs.update({1: (first, 2), 2: (second, 2)})
+    backend.initialize()
+    try:
+        with pytest.raises(RuntimeError, match="cannot read result"):
+            first.result(timeout=3)
+        with pytest.raises(RuntimeError, match="TIMEOUT"):
+            second.result(timeout=3)
+    finally:
+        backend.shutdown()
+    assert not monitor.thread.is_alive()
+    client.Jobs.load.assert_called_once()
+
+
+@pytest.mark.skipif(
+    "PYTASK_SLURM_TEST_DIR" not in os.environ,
+    reason="Requires a shared directory and permission to submit a Slurm job",
+)
+def test_live_slurm():
+    """Submit a one-CPU job to the default partition."""
+    with TemporaryDirectory(dir=os.environ["PYTASK_SLURM_TEST_DIR"]) as directory:
+        root = Path(directory).resolve()
+        (root / "pyproject.toml").write_text("[tool.pytask.ini_options]\n")
+        (root / "task_slurm_integration.py").write_text(
+            dedent("""
+            from pathlib import Path
+            from pytask import task
+            import os
+
+            @task(executor="batch")
+            def task_job(produces=Path("job.txt")):
+                job = os.environ["SLURM_JOB_ID"]
+                assert os.environ["SLURM_CPUS_PER_TASK"] == "1"
+                produces.write_text(job + " " + os.environ["SLURM_JOB_NAME"])
+        """)
+        )
+        session = build(
+            paths=root,
+            experimental={"execution-engine": True},
+            executors={
+                "batch": {
+                    "type": "slurm",
+                    "resources": {"time_limit": "00:05:00", "cpus_per_task": 1},
+                }
+            },
+        )
+        assert session.exit_code == ExitCode.OK
+        number, name = (root / "job.txt").read_text().split(" ", 1)
+        assert number.isdigit()
+        assert name.startswith("pytask-")
+        if os.environ.get("PYTASK_SLURM_TEST_ACCOUNTING") == "1":
+            _check_accounting(root, int(number), name)
+
+
+def _check_accounting(root, number, name):
+    # Simulate controller purge without changing site retention or submitting again.
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    monitor.client.Jobs.load.return_value = {}
+    directory = root / "history"
+    directory.mkdir()
+    job = SlurmJob(monitor.client, number, directory)
+    job.accounting = True
+    job.record = {"task": "example", "name": name}
+    monitor.jobs[number] = (job, 90)
+    for _ in range(12):
+        monitor.poll()
+        if job.completed:
+            return
+        time.sleep(5)
+    pytest.fail(f"No matching COMPLETED accounting record for {number}")
+
+
+def test_purged_job_with_late_result(tmp_path):
+    directory = tmp_path / "job"
+    directory.mkdir()
+    job = SlurmJob(Mock(), 5, directory)
+    job.update(None, 30)
+    assert not job.done()
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="ok",
+        stderr="",
+    )
+    (directory / "result").write_bytes(cloudpickle.dumps(result))
+    job.update(None, 30)
+    assert job.result(timeout=0).stdout == "ok"
+    assert not directory.exists()
+
+
+def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    session = Mock(config={"root": tmp_path})
+    cpu = create_slurm_executor(session, worker=Mock(), resources={"cpus_per_task": 2})
+    gpu = create_slurm_executor(session, worker=Mock(), resources={"gpus": 1})
+    assert isinstance(cpu.backend, slurm.SlurmBackend)
+    assert isinstance(gpu.backend, slurm.SlurmBackend)
+    monitor = cpu.backend.monitor
+    assert monitor is gpu.backend.monitor
+    cpu.backend.initialize()
+    gpu.backend.initialize()
+    a, b = (SlurmJob(client, n, tmp_path) for n in (1, 2))
+    monitor.jobs.update({1: (a, 20), 2: (b, 40)})
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(state="FAILED"),
+        2: SimpleNamespace(state="PENDING"),
+    }
+    try:
+        monitor.poll()
+        client.Jobs.load.assert_called_once_with()
+        assert a.done()
+        assert not b.done()
+        cpu.shutdown()
+        assert monitor.thread.is_alive()
+        client.Jobs.load.return_value = {2: SimpleNamespace(state="TIMEOUT")}
+        monitor.poll()
+        assert b.done()
+    finally:
+        cpu.shutdown()
+        gpu.shutdown()
+        session.config["_remote_runner"].shutdown()
+    assert not monitor.thread.is_alive()
+
+
+def test_completed_job_survives_controller_outage(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    monitor.client.Jobs.load.side_effect = lambda: {
+        7: SimpleNamespace(state="COMPLETED")
+    }
+    directory = tmp_path / "job"
+    directory.mkdir()
+    job = SlurmJob(monitor.client, 7, directory)
+    monitor.jobs[7] = (job, 10)
+    monitor.poll()
+    job.cancel()
+    monitor.client.Job.assert_not_called()
+    monitor.client.Jobs.load.side_effect = RuntimeError("offline")
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="ok",
+        stderr="",
+    )
+    (directory / "result").write_bytes(cloudpickle.dumps(result))
+    monitor.poll()
+    assert job.result(timeout=0).stdout == "ok"
+    monitor.client.Jobs.load.assert_called_once_with()
+
+
+def test_job_record_survives_failure(tmp_path, monkeypatch):
+    client = Mock()
+    client.JobSubmitDescription.return_value.submit.return_value = 42
+    client.Jobs.load.return_value = {42: SimpleNamespace(state="NODE_FAIL")}
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    monitor = slurm.SlurmMonitor(60)
+    backend = slurm.SlurmBackend(
+        TaskWorker(),
+        tmp_path,
+        {},
+        monitor,
+        30,
+        export=["PATH"],
+        launcher=["/path with space/wrapper"],
+    )
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    backend.initialize()
+    try:
+        job = backend.submit(task, task)
+        record = next(tmp_path.glob("*/job.json"))
+        assert json.loads(record.read_text())["job_id"] == 42
+        options = client.JobSubmitDescription.call_args.kwargs
+        assert set(options["environment"]) == {"PATH", "PYTASK_SLURM_WORKER"}
+        assert "exec '/path with space/wrapper'" in options["script"]
+        client.Jobs.load.return_value[42].name = options["name"]
+        monitor.poll()
+        assert record.exists()
+        with pytest.raises(RuntimeError, match="42: NODE_FAIL"):
+            job.result(timeout=0)
+    finally:
+        backend.shutdown()
+
+
+def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    submitting, release, requested = Event(), Event(), Event()
+
+    def submit():
+        submitting.set()
+        if not release.wait(5):
+            raise TimeoutError
+        return 17
+
+    def details():
+        return client.JobSubmitDescription.call_args.kwargs["name"]
+
+    client.Job.load.side_effect = lambda _n: SimpleNamespace(name=details())
+    client.JobSubmitDescription.return_value.submit.side_effect = submit
+    client.Job.return_value.cancel.side_effect = requested.set
+    client.Jobs.load.side_effect = lambda: {
+        17: SimpleNamespace(state="COMPLETING", name=details())
+    }
+    session = Mock(config={"root": tmp_path})
+    executor = create_slurm_executor(
+        session, worker=TaskWorker(), n_workers=1, poll_interval=0.02
+    )
+    try:
+        future = executor.submit(
+            Task(base_name="queued", path=tmp_path / "task.py", function=json.dumps)
+        )
+        assert submitting.wait(5)
+        assert not future.cancel()
+        release.set()
+        assert requested.wait(5)
+        assert executor.capacity().available.n_workers == 0
+        client.Jobs.load.side_effect = lambda: {
+            17: SimpleNamespace(state="CANCELLED", name=details())
+        }
+        with pytest.raises(CancelledError):
+            future.result(timeout=5)
+        assert executor.capacity().available.n_workers == 1
+        client.Job.assert_called_once_with(17)
+    finally:
+        release.set()
+        client.Jobs.load.side_effect = lambda: {
+            17: SimpleNamespace(state="CANCELLED", name=details())
+        }
+        executor.shutdown()
+        session.config["_remote_runner"].shutdown()
+
+
+def test_accounting_rejects_reused_ids(tmp_path, monkeypatch):
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    monitor.client.Jobs.load.return_value = {}
+    db = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: db)
+    job = SlurmJob(monitor.client, 9, tmp_path)
+    job.accounting = True
+    job.record = {"name": "current", "task": "example"}
+    monitor.jobs[9] = (job, 30)
+    db.Jobs.load.return_value = {9: SimpleNamespace(name="old", state="FAILED")}
+    monitor.poll()
+    assert not job.done()
+    db.Jobs.load.side_effect = RuntimeError("no accounting")
+    monitor.poll()
+    assert not job.done()
+    db.Jobs.load.side_effect = None
+    db.Jobs.load.return_value = {
+        9: SimpleNamespace(name="current", state="OUT_OF_MEMORY")
+    }
+    monitor.poll()
+    with pytest.raises(RuntimeError, match="OUT_OF_MEMORY"):
+        job.result(timeout=0)
+
+
+def test_pending_budget(tmp_path):
+    session = Mock(config={"root": tmp_path})
+    executor = create_slurm_executor(
+        session, worker=TaskWorker(), n_workers=4, max_pending=1
+    )
+    job = SlurmJob(Mock(), 2, tmp_path)
+    assert isinstance(executor.backend, slurm.SlurmBackend)
+    job.running_ids = executor.backend.running_ids
+    try:
+        assert executor.capacity().available.n_workers == 1
+        executor._pending.add(job)  # noqa: SLF001
+        assert executor.capacity().available.n_workers == 0
+        job.update("RUNNING", 10)
+        assert executor.capacity().available.n_workers == 1
+        job.update("PENDING", 10)
+        assert executor.capacity().available.n_workers == 0
+    finally:
+        job.update("FAILED", 10)
+        executor.shutdown()
+        session.config["_remote_runner"].shutdown()
+
+
+def test_recycled_controller_id_is_not_cancelled(tmp_path):
+    client = Mock()
+    foreign = SimpleNamespace(name="another-build", state="FAILED")
+    client.Job.load.return_value = foreign
+    client.Jobs.load.return_value = {51: foreign}
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = client
+    job = SlurmJob(client, 51, tmp_path)
+    job.record = {"task": "example", "name": "ours"}
+    monitor.jobs[51] = (job, 20)
+    monitor.poll()
+    assert job.record["state"] == "UNKNOWN"
+    assert not job.done()
+    with pytest.raises(RuntimeError, match="no longer matches"):
+        job.cancel()
+    client.Job.return_value.cancel.assert_not_called()
+
+
+def test_pickle_error_removes_partial_payload(tmp_path, monkeypatch):
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    monkeypatch.setattr(
+        slurm.cloudpickle, "dump", Mock(side_effect=TypeError("unserializable"))
+    )
+    with pytest.raises(TypeError, match="unserializable"):
+        backend.submit(task, task)
+    assert not list(tmp_path.iterdir())
+    monitor.client.JobSubmitDescription.assert_not_called()
+    backend.shutdown()
+
+
+def test_lost_submission_reply_preserves_identity(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+
+    def lose_reply():
+        record = json.loads(next(tmp_path.glob("*/job.json")).read_text())
+        assert record["state"] == "SUBMITTING"
+        assert record["name"] == client.JobSubmitDescription.call_args.kwargs["name"]
+        raise TimeoutError
+
+    client.JobSubmitDescription.return_value.submit.side_effect = lose_reply
+    with pytest.raises(ExecutionStateUnknownError) as caught:
+        backend.submit(task, task)
+    client.JobSubmitDescription.return_value.submit.assert_called_once_with()
+    directory = next(tmp_path.iterdir())
+    assert (directory / "input").exists()
+    assert isinstance(caught.value.__cause__, TimeoutError)
+    assert str(directory) in str(caught.value)
+    assert not monitor.jobs
+    backend.shutdown()
+
+
+def test_running_job_wakes_scheduler(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    names = {}
+    seen = []
+    deadline = 0.0
+
+    def submit(**kwargs):
+        nonlocal deadline
+        number = len(names) + 1
+        names[number] = kwargs["name"]
+        if number == 1:
+            deadline = time.monotonic() + 5
+        result = TaskResult(
+            carry_over_products={},
+            warning_reports=[],
+            exc_info=None,
+            stdout="",
+            stderr="",
+        )
+        directory = Path(kwargs["standard_output"]).parent
+        (directory / "result").write_bytes(cloudpickle.dumps(result))
+        return SimpleNamespace(submit=lambda: number)
+
+    def snapshot():
+        state = "COMPLETED" if len(names) == 2 else "RUNNING"
+        if time.monotonic() > deadline:
+            state = "TIMEOUT"
+        seen.append((len(names), state))
+        return {n: SimpleNamespace(name=name, state=state) for n, name in names.items()}
+
+    client.JobSubmitDescription.side_effect = submit
+    client.Jobs.load.side_effect = snapshot
+    (tmp_path / "task_example.py").write_text("def task_a(): pass\ndef task_b(): pass")
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        default_executor="batch",
+        executors={
+            "batch": {
+                "type": "slurm",
+                "work_dir": str(tmp_path / "jobs"),
+                "n_workers": 2,
+                "max_pending": 1,
+                "poll_interval": 0.02,
+            }
+        },
+    )
+    assert session.exit_code == ExitCode.OK
+    assert seen[0] == (1, "RUNNING")
+    assert seen[-1] == (2, "COMPLETED")
+
+
+def test_only_notify_on_running_transition(tmp_path):
+    job = SlurmJob(Mock(), 7, tmp_path)
+    running_ids: set[int] = set()
+    job.running_ids = running_ids
+    snapshots = []
+    job.notify_capacity_changed = lambda: snapshots.append(running_ids.copy())
+    for state in ("PENDING", "RUNNING", "RUNNING", "PENDING", "RUNNING", "COMPLETED"):
+        job.observe(state)
+    assert snapshots == [{7}, {7}]
+
+
+@pytest.mark.parametrize("scenario", ["lost_reply", "offline", "missing", "failed"])
+def test_uncertain_job_blocks_exclusive_group(tmp_path, monkeypatch, scenario):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    names = {}
+
+    def submit(**kwargs):
+        def send():
+            number = len(names) + 1
+            names[number] = kwargs["name"]
+            if scenario == "lost_reply":
+                raise TimeoutError
+            return number
+
+        return SimpleNamespace(submit=send)
+
+    def snapshot():
+        if scenario == "offline":
+            raise ConnectionError
+        if scenario == "missing":
+            return {}
+        return {
+            n: SimpleNamespace(name=name, state="FAILED") for n, name in names.items()
+        }
+
+    client.JobSubmitDescription.side_effect = submit
+    client.Jobs.load.side_effect = snapshot
+    (tmp_path / "task_case.py").write_text("""
+from pytask import mark
+@mark.exclusive_group("fit")
+def task_a(): pass
+@mark.exclusive_group("fit")
+def task_b(): pass
+""")
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        max_failures=5,
+        default_executor="batch",
+        executors={
+            "batch": {
+                "type": "slurm",
+                "work_dir": str(tmp_path / "jobs"),
+                "n_workers": 2,
+                "poll_interval": 0.01,
+                "result_timeout": 0.03,
+            }
+        },
+    )
+    assert session.exit_code == ExitCode.FAILED
+    expected = 2 if scenario == "failed" else 1
+    assert len(names) == len(session.execution_reports) == expected
+    error = session.execution_reports[0].exc_info
+    assert error is not None
+    assert isinstance(error[1], ExecutionStateUnknownError) == (scenario != "failed")

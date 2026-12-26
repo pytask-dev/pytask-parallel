@@ -10,6 +10,8 @@ from contextlib import ExitStack
 from dataclasses import replace
 from functools import partial
 from importlib import import_module
+from math import isfinite
+from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Generic
@@ -31,6 +33,10 @@ from pytask_parallel.config import EXTERNAL_DASK_ERROR
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import DirectExecutor
 from pytask_parallel.remote import OrchestratedExecutor
+from pytask_parallel.slurm import SlurmBackend
+from pytask_parallel.slurm import SlurmExecutor
+from pytask_parallel.slurm import SlurmMonitor
+from pytask_parallel.slurm import validate_resources
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
@@ -61,6 +67,13 @@ def register_executors(config: dict[str, Any]) -> None:
     config["executors"].register(
         "dask", create_dask_executor, shared_memory=False, exclusive_process=False
     )
+    config["executors"].register(
+        "slurm",
+        create_slurm_executor,
+        shared_memory=False,
+        exclusive_process=True,
+        capacity_notifications=True,
+    )
     for kind in ParallelBackend:
         if kind not in {ParallelBackend.NONE, ParallelBackend.DASK}:
             backend = registry.registry.get(kind)
@@ -77,6 +90,7 @@ def register_executors(config: dict[str, Any]) -> None:
 def pytask_unconfigure(session: Session) -> None:
     """Discard custom builders registered by the project."""
     registry.reset()
+    session.config.pop("_slurm_monitors", None)
     runner = session.config.pop("_remote_runner", None)
     if runner is not None:
         runner.shutdown()
@@ -294,6 +308,12 @@ def create_coiled_executor(
     return _orchestrated(session, CoiledBackend(func, options), limit, transport)
 
 
+def _remote_runner(session: Session) -> EventLoopRunner:
+    if "_remote_runner" not in session.config:
+        session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
+    return session.config["_remote_runner"]
+
+
 def _orchestrated(
     session: Session,
     backend: OrchestratedBackend[Payload, RemoteResult]
@@ -301,8 +321,6 @@ def _orchestrated(
     limit: int | None,
     transport: str | None,
 ) -> OrchestratedExecutor:
-    if "_remote_runner" not in session.config:
-        session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
     resolved = None
     if transport != "direct":
         resolved = (
@@ -313,7 +331,7 @@ def _orchestrated(
     return OrchestratedExecutor(
         backend,
         limit,
-        session.config["_remote_runner"],
+        _remote_runner(session),
         session.config["root"],
         resolved,
     )
@@ -411,4 +429,70 @@ def create_dask_executor(  # noqa: PLR0913
         return _orchestrated(session, factory(worker.run), n_workers, transport)
     return _orchestrated(
         session, factory(partial(run_remote_task, worker=worker)), n_workers, transport
+    )
+
+
+def create_slurm_executor(  # noqa: PLR0913
+    session: Session,
+    *,
+    worker: TaskWorker,
+    n_workers: int = 4,
+    poll_interval: float = 10,
+    result_timeout: float = 300,
+    work_dir: str = ".pytask/slurm",
+    resources: dict[str, Any] | None = None,
+    accounting: bool = False,
+    max_pending: int | None = None,
+    notify_capacity_changed: Callable[[], None] | None = None,
+    export: list[str] | None = None,
+    launcher: list[str] | None = None,
+) -> OrchestratedExecutor:
+    """Bind a named Slurm resource profile to a shared-filesystem worker."""
+    if type(n_workers) is not int or n_workers <= 0:
+        msg = "Slurm n_workers must be a positive integer."
+        raise ValueError(msg)
+    if not all(
+        type(v) in (float, int) and isfinite(v) and v > 0
+        for v in (poll_interval, result_timeout)
+    ):
+        msg = "Slurm poll_interval and result_timeout must be positive finite seconds."
+        raise ValueError(msg)
+    if max_pending is not None and (type(max_pending) is not int or max_pending < 1):
+        msg = "Slurm max_pending must be a positive integer."
+        raise ValueError(msg)
+    validate_resources(resources)
+    for value in (export, launcher):
+        if value is not None and (
+            not isinstance(value, list)
+            or not all(isinstance(item, str) and item for item in value)
+        ):
+            msg = "Slurm export and launcher must be lists of nonempty strings."
+            raise ValueError(msg)
+    if type(accounting) is not bool:
+        msg = "Slurm accounting must be a boolean."
+        raise ValueError(msg)
+    directory = (session.config["root"] / Path(work_dir).expanduser()).resolve()
+    monitors = session.config.setdefault("_slurm_monitors", {})
+    if poll_interval not in monitors:
+        monitors[poll_interval] = SlurmMonitor(poll_interval)
+    backend = SlurmBackend(
+        worker,
+        directory,
+        resources or {},
+        monitors[poll_interval],
+        result_timeout,
+        accounting=accounting,
+        notify_capacity_changed=notify_capacity_changed
+        if max_pending is not None and max_pending < n_workers
+        else None,
+        export=export,
+        launcher=launcher,
+    )
+    return SlurmExecutor(
+        backend,
+        n_workers,
+        _remote_runner(session),
+        session.config["root"],
+        None,
+        max_pending=max_pending,
     )

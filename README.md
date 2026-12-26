@@ -15,8 +15,6 @@ ______________________________________________________________________
 Parallelize the execution of tasks with `pytask-parallel`, a plugin for
 [pytask](https://github.com/pytask-dev/pytask).
 
-pytask-parallel 0.6.0 requires Python 3.11 or later and pytask 0.7.1 or later.
-
 ## Documentation
 
 You find the documentation at <https://pytask-parallel.readthedocs.io> with a

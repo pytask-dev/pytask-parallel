@@ -104,9 +104,9 @@ above its resources table.
 
 - `max_pending = 2` starts with room for two submissions. At each scheduling decision
   the executor can admit up to two jobs beyond those observed running, still respecting
-  `n_workers`. When polling shows a job has started, pytask checks for more work
-  without waiting for that job to finish. This estimate can lag by a polling interval.
-  Omit it to use the full admission limit immediately.
+  `n_workers`. When polling shows a job has started, pytask checks for more work without
+  waiting for that job to finish. This estimate can lag by a polling interval. Omit it
+  to use the full admission limit immediately.
 - `accounting = true` looks up missing controller records in Slurm's accounting database
   in batches. The job name and ID must both match. If accounting is unavailable the
   executor continues checking result files. Leave it off on sites without slurmdbd.

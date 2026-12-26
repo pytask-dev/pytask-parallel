@@ -9,10 +9,10 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 - {pull}`207` shows remote file paths, line numbers and source excerpts in worker
   tracebacks when the source is available on the worker.
-- {pull}`206` returns structured tracebacks from local process workers for pytask
-  to render. This requires pytask 0.7.1 or later.
-- {pull}`220` reports the outcomes of tasks that were already running when the
-  build reached its failure limit.
+- {pull}`206` returns structured tracebacks from local process workers for pytask to
+  render. This requires pytask 0.7.1 or later.
+- {pull}`220` reports the outcomes of tasks that were already running when the build
+  reached its failure limit.
 - {pull}`213` processes task reports before releasing dependent tasks and keeps
   `--explain` runs on the main process without submitting tasks to workers.
 - {pull}`198` raises the minimum supported Python version to 3.11.

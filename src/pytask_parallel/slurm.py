@@ -29,6 +29,7 @@ from pytask_parallel.remote import OrchestratedExecutor
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import ModuleType
 
     from pytask import PTask
@@ -98,6 +99,7 @@ class SlurmJob(Future[TaskResult]):
         self.client = client
         self.accounting = False
         self.running_ids: set[int] | None = None
+        self.notify_capacity_changed: Callable[[], None] | None = None
         self.record: dict[str, Any] = {}
         self.requested = False
         self.completed = False
@@ -133,11 +135,14 @@ class SlurmJob(Future[TaskResult]):
 
     def observe(self, state: str | None) -> None:
         """Keep the per-profile running count current."""
-        if self.running_ids is not None:
-            if state == "RUNNING":
-                self.running_ids.add(self.number)
-            else:
-                self.running_ids.discard(self.number)
+        if self.running_ids is None:
+            return
+        if state != "RUNNING":
+            self.running_ids.discard(self.number)
+        elif self.number not in self.running_ids:
+            self.running_ids.add(self.number)
+            if self.notify_capacity_changed is not None:
+                self.notify_capacity_changed()
 
     def update(self, state: str | None, grace: float) -> None:
         """Allow for delayed result visibility and purged controller records."""
@@ -305,10 +310,12 @@ class SlurmBackend:
         grace: float,
         *,
         accounting: bool = False,
+        notify_capacity_changed: Callable[[], None] | None = None,
         export: list[str] | None = None,
         launcher: list[str] | None = None,
     ) -> None:
         self.accounting = accounting
+        self.notify_capacity_changed = notify_capacity_changed
         self.export = export
         self.launcher = launcher or []
         self.worker = worker
@@ -378,6 +385,7 @@ class SlurmBackend:
             )
             raise
         job.running_ids = self.running_ids
+        job.notify_capacity_changed = self.notify_capacity_changed
         job.accounting = self.accounting
         job.record = record
         job.record_state(job_id=number, state="SUBMITTED")

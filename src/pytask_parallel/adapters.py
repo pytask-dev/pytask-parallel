@@ -68,7 +68,11 @@ def register_executors(config: dict[str, Any]) -> None:
         "dask", create_dask_executor, shared_memory=False, exclusive_process=False
     )
     config["executors"].register(
-        "slurm", create_slurm_executor, shared_memory=False, exclusive_process=True
+        "slurm",
+        create_slurm_executor,
+        shared_memory=False,
+        exclusive_process=True,
+        capacity_notifications=True,
     )
     for kind in ParallelBackend:
         if kind not in {ParallelBackend.NONE, ParallelBackend.DASK}:
@@ -439,6 +443,7 @@ def create_slurm_executor(  # noqa: PLR0913
     resources: dict[str, Any] | None = None,
     accounting: bool = False,
     max_pending: int | None = None,
+    notify_capacity_changed: Callable[[], None] | None = None,
     export: list[str] | None = None,
     launcher: list[str] | None = None,
 ) -> OrchestratedExecutor:
@@ -477,6 +482,9 @@ def create_slurm_executor(  # noqa: PLR0913
         monitors[poll_interval],
         result_timeout,
         accounting=accounting,
+        notify_capacity_changed=notify_capacity_changed
+        if max_pending is not None and max_pending < n_workers
+        else None,
         export=export,
         launcher=launcher,
     )

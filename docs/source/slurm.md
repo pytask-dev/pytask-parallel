@@ -96,9 +96,11 @@ from pytask import mark, task
 def task_fit(): ...
 ```
 
-For GPU jobs use a suitable partition and add `gpus=1`. GPU syntax and availability
-depend on your site. Configure the following optional settings directly in
-`[tool.pytask.ini_options.executors.batch]`, above its resources table.
+When you specify `cpus_per_task`, the worker receives the effective value in
+`SLURM_CPUS_PER_TASK`, including any task override. For GPU jobs use a suitable
+partition and add `gpus=1`. GPU syntax and availability depend on your site. Configure
+the following optional settings directly in `[tool.pytask.ini_options.executors.batch]`,
+above its resources table.
 
 - `max_pending = 2` starts with room for two submissions. At each scheduling decision
   the executor can admit up to two jobs beyond those observed running, still respecting

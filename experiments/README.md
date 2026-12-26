@@ -16,8 +16,8 @@ execution, real RPCs and shared network storage.
 
 On an isolated test cluster with the matching PySlurm installed, run from a shared
 checkout. Set the directory variable only on a trusted integration runner. The test
-submits one job with site defaults. Keep untrusted PRs off this runner. The ordinary
-test suite uses a fake controller and skips the live job.
+submits a one-CPU job to the default partition. Keep untrusted PRs off this runner. The
+ordinary test suite uses a fake controller and skips the live job.
 
 ```sh
 export PYTASK_SLURM_TEST_DIR="$(mktemp -d "$PWD/slurm-ci.XXXXXXXX")"
@@ -113,3 +113,24 @@ not predict performance without that limit.
 The prototype was tested in a separate local core checkout. This PR leaves the engine
 unchanged. For the current engine, omit `max_pending` unless limiting queued jobs
 matters more than filling slots promptly.
+
+## Multiple profiles and early stops
+
+Use a local task to write a common input, then route twelve independent consumers evenly
+across three Slurm profiles. Give each profile its own work directory, two slots and a
+one-second polling interval. Request two CPUs in the profile and override that request
+to one CPU on each task. Check the allocated CPU count in accounting and check
+`SLURM_CPUS_PER_TASK` inside the worker. On the test node, PySlurm 24.11 requested the
+correct CPU count but left that variable unset, while `sbatch -c` supplied it. The
+adapter now passes the resolved request explicitly.
+
+Repeat the build in one coordinator process using fresh project directories. For each
+build, require twelve distinct job IDs, no remaining successful job directories and no
+surviving monitor or event loop thread. Count calls to `Jobs.load()` to verify that
+three profiles at the same interval issue one query per poll.
+
+For early stops, pair a slow task with one that raises a Python exception and run with
+`-x`. Repeat with a worker that exits abruptly. In both tests the slow job was
+cancelled. The Python exception reached the task report, while the abrupt exit produced
+a FAILED record and retained job files. In a separate run both jobs exceeded their
+one-minute limit and both TIMEOUT records were preserved.

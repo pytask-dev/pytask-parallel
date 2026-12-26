@@ -29,6 +29,7 @@ from pytask_parallel.slurm import SlurmJob
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires a POSIX batch shell")
 def test_mixed_slurm(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(tmp_path.parent))
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "11")
     client = Mock()
     monkeypatch.setattr(slurm, "import_module", lambda _name: client)
     options = {}
@@ -80,6 +81,7 @@ def test_mixed_slurm(tmp_path, monkeypatch):
     assert options["partitions"] == "debug"
     assert options["environment"]["PATH"] == os.environ["PATH"]
     assert options["cpus_per_task"] == 3
+    assert options["environment"]["SLURM_CPUS_PER_TASK"] == "3"
     assert not list((tmp_path / "job's space").iterdir())
     assert any(
         ("call", "stdout", "compute\n") in task.report_sections
@@ -187,7 +189,7 @@ def test_corrupt_result_does_not_stop_monitor(tmp_path, monkeypatch):
     reason="Requires a shared directory and permission to submit a Slurm job",
 )
 def test_live_slurm():
-    """Submit one real job using the site's default resources."""
+    """Submit a one-CPU job to the default partition."""
     with TemporaryDirectory(dir=os.environ["PYTASK_SLURM_TEST_DIR"]) as directory:
         root = Path(directory).resolve()
         (root / "pyproject.toml").write_text("[tool.pytask.ini_options]\n")
@@ -200,6 +202,7 @@ def test_live_slurm():
             @task(executor="batch")
             def task_job(produces=Path("job.txt")):
                 job = os.environ["SLURM_JOB_ID"]
+                assert os.environ["SLURM_CPUS_PER_TASK"] == "1"
                 produces.write_text(job + " " + os.environ["SLURM_JOB_NAME"])
         """)
         )
@@ -207,7 +210,10 @@ def test_live_slurm():
             paths=root,
             experimental={"execution-engine": True},
             executors={
-                "batch": {"type": "slurm", "resources": {"time_limit": "00:05:00"}}
+                "batch": {
+                    "type": "slurm",
+                    "resources": {"time_limit": "00:05:00", "cpus_per_task": 1},
+                }
             },
         )
         assert session.exit_code == ExitCode.OK

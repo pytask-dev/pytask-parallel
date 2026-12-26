@@ -2,6 +2,8 @@
 
 ## Installation
 
+pytask-parallel 0.6.0 requires Python 3.11 or later and pytask 0.7.1 or later.
+
 pytask-parallel is available on [PyPI](https://pypi.org/project/pytask-parallel) and
 [Anaconda.org](https://anaconda.org/conda-forge/pytask-parallel). Install it with
 

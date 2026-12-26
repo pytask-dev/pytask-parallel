@@ -34,7 +34,9 @@ from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import DirectExecutor
 from pytask_parallel.remote import OrchestratedExecutor
 from pytask_parallel.slurm import SlurmBackend
+from pytask_parallel.slurm import SlurmExecutor
 from pytask_parallel.slurm import SlurmMonitor
+from pytask_parallel.slurm import validate_resources
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
@@ -302,6 +304,12 @@ def create_coiled_executor(
     return _orchestrated(session, CoiledBackend(func, options), limit, transport)
 
 
+def _remote_runner(session: Session) -> EventLoopRunner:
+    if "_remote_runner" not in session.config:
+        session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
+    return session.config["_remote_runner"]
+
+
 def _orchestrated(
     session: Session,
     backend: OrchestratedBackend[Payload, RemoteResult]
@@ -309,8 +317,6 @@ def _orchestrated(
     limit: int | None,
     transport: str | None,
 ) -> OrchestratedExecutor:
-    if "_remote_runner" not in session.config:
-        session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
     resolved = None
     if transport != "direct":
         resolved = (
@@ -321,7 +327,7 @@ def _orchestrated(
     return OrchestratedExecutor(
         backend,
         limit,
-        session.config["_remote_runner"],
+        _remote_runner(session),
         session.config["root"],
         resolved,
     )
@@ -431,6 +437,10 @@ def create_slurm_executor(  # noqa: PLR0913
     result_timeout: float = 300,
     work_dir: str = ".pytask/slurm",
     resources: dict[str, Any] | None = None,
+    accounting: bool = False,
+    max_pending: int | None = None,
+    export: list[str] | None = None,
+    launcher: list[str] | None = None,
 ) -> OrchestratedExecutor:
     """Bind a named Slurm resource profile to a shared-filesystem worker."""
     if type(n_workers) is not int or n_workers <= 0:
@@ -442,25 +452,39 @@ def create_slurm_executor(  # noqa: PLR0913
     ):
         msg = "Slurm poll_interval and result_timeout must be positive finite seconds."
         raise ValueError(msg)
-    allowed = {
-        "partitions",
-        "account",
-        "qos",
-        "time_limit",
-        "memory_per_node",
-        "cpus_per_task",
-        "gpus",
-    }
-    if resources is not None and (
-        not isinstance(resources, dict) or resources.keys() - allowed
-    ):
-        msg = f"Expected a Slurm resources table with keys from {sorted(allowed)}."
+    if max_pending is not None and (type(max_pending) is not int or max_pending < 1):
+        msg = "Slurm max_pending must be a positive integer."
+        raise ValueError(msg)
+    validate_resources(resources)
+    for value in (export, launcher):
+        if value is not None and (
+            not isinstance(value, list)
+            or not all(isinstance(item, str) and item for item in value)
+        ):
+            msg = "Slurm export and launcher must be lists of nonempty strings."
+            raise ValueError(msg)
+    if type(accounting) is not bool:
+        msg = "Slurm accounting must be a boolean."
         raise ValueError(msg)
     directory = (session.config["root"] / Path(work_dir).expanduser()).resolve()
     monitors = session.config.setdefault("_slurm_monitors", {})
     if poll_interval not in monitors:
         monitors[poll_interval] = SlurmMonitor(poll_interval)
     backend = SlurmBackend(
-        worker, directory, resources or {}, monitors[poll_interval], result_timeout
+        worker,
+        directory,
+        resources or {},
+        monitors[poll_interval],
+        result_timeout,
+        accounting=accounting,
+        export=export,
+        launcher=launcher,
     )
-    return _orchestrated(session, backend, n_workers, "direct")
+    return SlurmExecutor(
+        backend,
+        n_workers,
+        _remote_runner(session),
+        session.config["root"],
+        None,
+        max_pending=max_pending,
+    )

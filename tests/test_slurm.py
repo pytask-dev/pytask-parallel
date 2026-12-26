@@ -507,3 +507,67 @@ def test_lost_submission_reply_preserves_identity(tmp_path):
     assert str(directory) in caught.value.__notes__[0]
     assert not monitor.jobs
     backend.shutdown()
+
+
+def test_running_job_wakes_scheduler(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    names = {}
+    seen = []
+    deadline = 0.0
+
+    def submit(**kwargs):
+        nonlocal deadline
+        number = len(names) + 1
+        names[number] = kwargs["name"]
+        if number == 1:
+            deadline = time.monotonic() + 5
+        result = TaskResult(
+            carry_over_products={},
+            warning_reports=[],
+            exc_info=None,
+            stdout="",
+            stderr="",
+        )
+        directory = Path(kwargs["standard_output"]).parent
+        (directory / "result").write_bytes(cloudpickle.dumps(result))
+        return SimpleNamespace(submit=lambda: number)
+
+    def snapshot():
+        state = "COMPLETED" if len(names) == 2 else "RUNNING"
+        if time.monotonic() > deadline:
+            state = "TIMEOUT"
+        seen.append((len(names), state))
+        return {n: SimpleNamespace(name=name, state=state) for n, name in names.items()}
+
+    client.JobSubmitDescription.side_effect = submit
+    client.Jobs.load.side_effect = snapshot
+    (tmp_path / "task_example.py").write_text("def task_a(): pass\ndef task_b(): pass")
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        default_executor="batch",
+        executors={
+            "batch": {
+                "type": "slurm",
+                "work_dir": str(tmp_path / "jobs"),
+                "n_workers": 2,
+                "max_pending": 1,
+                "poll_interval": 0.02,
+            }
+        },
+    )
+    assert session.exit_code == ExitCode.OK
+    assert seen[0] == (1, "RUNNING")
+    assert seen[-1] == (2, "COMPLETED")
+
+
+def test_only_notify_on_running_transition(tmp_path):
+    job = SlurmJob(Mock(), 7, tmp_path)
+    running_ids: set[int] = set()
+    job.running_ids = running_ids
+    snapshots = []
+    job.notify_capacity_changed = lambda: snapshots.append(running_ids.copy())
+    for state in ("PENDING", "RUNNING", "RUNNING", "PENDING", "RUNNING", "COMPLETED"):
+        job.observe(state)
+    assert snapshots == [{7}, {7}]

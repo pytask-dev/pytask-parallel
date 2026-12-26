@@ -55,8 +55,8 @@ comparison. Output checks have 0.5 s resolution.
 - [Dask Jobqueue](https://github.com/dask/dask-jobqueue/blob/main/dask_jobqueue/slurm.py)
   provisions workers for a cluster. A persistent allocation could amortize Python
   startup for tiny tasks but requires separate allocation and task lifetimes. The
-  current admission estimate uses observed running jobs. An engine wakeup for capacity
-  changes would allow prompt refill without waiting for task completion.
+  current admission estimate uses observed running jobs. The engine wakes on capacity
+  changes so a profile can refill before a task completes.
 
 ## Accounting and interruption checks
 
@@ -110,9 +110,9 @@ overlapping tasks in fourteen builds and three in four. It finished sooner in al
 eighteen pairs. These measurements describe the backlog limit on this workload. They do
 not predict performance without that limit.
 
-The prototype was tested in a separate local core checkout. This PR leaves the engine
-unchanged. For the current engine, omit `max_pending` unless limiting queued jobs
-matters more than filling slots promptly.
+The measurements used a separate local core prototype. The current implementation
+uses a shared notifier and an injected callback. Slurm invokes it on transitions
+to RUNNING when the pending limit can constrain admission.
 
 ## Multiple profiles and early stops
 

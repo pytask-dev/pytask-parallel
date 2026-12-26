@@ -68,7 +68,10 @@ def register_executors(config: dict[str, Any]) -> None:
         "dask", create_dask_executor, shared_memory=False, exclusive_process=False
     )
     config["executors"].register(
-        "slurm", create_slurm_executor, shared_memory=False, exclusive_process=True
+        "slurm",
+        create_slurm_executor,
+        shared_memory=False,
+        exclusive_process=True,
     )
     for kind in ParallelBackend:
         if kind not in {ParallelBackend.NONE, ParallelBackend.DASK}:
@@ -147,6 +150,7 @@ def create_pool_executor(
     session: Session,
     *,
     worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
     n_workers: int | None = None,
 ) -> DirectExecutor | OrchestratedExecutor:
     """Bind the common worker and let the coordinator measure capacity."""
@@ -270,6 +274,7 @@ def create_coiled_executor(
     session: Session,
     *,
     worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
     n_workers: int | list[int] | None = None,
     transport: str | None = None,
     **options: object,
@@ -388,6 +393,7 @@ def create_dask_executor(  # noqa: PLR0913
     session: Session,
     *,
     worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
     n_workers: int | None = None,
     transport: str | None = None,
     address: str | None = None,
@@ -439,6 +445,7 @@ def create_slurm_executor(  # noqa: PLR0913
     resources: dict[str, Any] | None = None,
     accounting: bool = False,
     max_pending: int | None = None,
+    notify_capacity_changed: Callable[[], None] | None = None,
     export: list[str] | None = None,
     launcher: list[str] | None = None,
 ) -> OrchestratedExecutor:
@@ -477,6 +484,9 @@ def create_slurm_executor(  # noqa: PLR0913
         monitors[poll_interval],
         result_timeout,
         accounting=accounting,
+        notify_capacity_changed=notify_capacity_changed
+        if max_pending is not None and max_pending < n_workers
+        else None,
         export=export,
         launcher=launcher,
     )

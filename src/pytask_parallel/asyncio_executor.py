@@ -12,6 +12,7 @@ from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import DirectExecutor
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from concurrent.futures import Future
 
     from pytask import PTask
@@ -19,7 +20,11 @@ if TYPE_CHECKING:
 
 
 def create_asyncio_executor(
-    _session: Session, *, worker: TaskWorker | None = None, n_workers: int = 100
+    _session: Session,
+    *,
+    worker: TaskWorker | None = None,
+    n_workers: int = 100,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
 ) -> DirectExecutor:
     """Bind the asynchronous entry point to a dedicated loop."""
     worker = worker or TaskWorker(shared_memory=True, exclusive_process=False)

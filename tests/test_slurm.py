@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import cloudpickle
 import pytest
+from pytask import ExecutionStateUnknownError
 from pytask import ExitCode
 from pytask import Task
 from pytask import TaskResult
@@ -117,7 +118,8 @@ def test_delayed_result(tmp_path, state, monkeypatch):
     job.update(state, 5)
     assert not job.done()
     job.update(state, 5)
-    with pytest.raises(RuntimeError, match="without a result"):
+    error = RuntimeError if state else ExecutionStateUnknownError
+    with pytest.raises(error, match="without a result"):
         job.result(timeout=0)
 
 
@@ -141,7 +143,7 @@ def test_controller_retry(tmp_path, monkeypatch):
     job.unavailable(RuntimeError("offline"), 5)
     assert not job.done()
     job.unavailable(RuntimeError("offline"), 5)
-    with pytest.raises(RuntimeError, match="may still be running"):
+    with pytest.raises(ExecutionStateUnknownError, match="may still be running"):
         job.result(timeout=0)
 
 
@@ -499,12 +501,13 @@ def test_lost_submission_reply_preserves_identity(tmp_path):
         raise TimeoutError
 
     client.JobSubmitDescription.return_value.submit.side_effect = lose_reply
-    with pytest.raises(TimeoutError) as caught:
+    with pytest.raises(ExecutionStateUnknownError) as caught:
         backend.submit(task, task)
     client.JobSubmitDescription.return_value.submit.assert_called_once_with()
     directory = next(tmp_path.iterdir())
     assert (directory / "input").exists()
-    assert str(directory) in caught.value.__notes__[0]
+    assert isinstance(caught.value.__cause__, TimeoutError)
+    assert str(directory) in str(caught.value)
     assert not monitor.jobs
     backend.shutdown()
 
@@ -571,3 +574,60 @@ def test_only_notify_on_running_transition(tmp_path):
     for state in ("PENDING", "RUNNING", "RUNNING", "PENDING", "RUNNING", "COMPLETED"):
         job.observe(state)
     assert snapshots == [{7}, {7}]
+
+
+@pytest.mark.parametrize("scenario", ["lost_reply", "offline", "missing", "failed"])
+def test_uncertain_job_blocks_exclusive_group(tmp_path, monkeypatch, scenario):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: client)
+    names = {}
+
+    def submit(**kwargs):
+        def send():
+            number = len(names) + 1
+            names[number] = kwargs["name"]
+            if scenario == "lost_reply":
+                raise TimeoutError
+            return number
+
+        return SimpleNamespace(submit=send)
+
+    def snapshot():
+        if scenario == "offline":
+            raise ConnectionError
+        if scenario == "missing":
+            return {}
+        return {
+            n: SimpleNamespace(name=name, state="FAILED") for n, name in names.items()
+        }
+
+    client.JobSubmitDescription.side_effect = submit
+    client.Jobs.load.side_effect = snapshot
+    (tmp_path / "task_case.py").write_text("""
+from pytask import mark
+@mark.exclusive_group("fit")
+def task_a(): pass
+@mark.exclusive_group("fit")
+def task_b(): pass
+""")
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        max_failures=5,
+        default_executor="batch",
+        executors={
+            "batch": {
+                "type": "slurm",
+                "work_dir": str(tmp_path / "jobs"),
+                "n_workers": 2,
+                "poll_interval": 0.01,
+                "result_timeout": 0.03,
+            }
+        },
+    )
+    assert session.exit_code == ExitCode.FAILED
+    expected = 2 if scenario == "failed" else 1
+    assert len(names) == len(session.execution_reports) == expected
+    error = session.execution_reports[0].exc_info
+    assert error is not None
+    assert isinstance(error[1], ExecutionStateUnknownError) == (scenario != "failed")

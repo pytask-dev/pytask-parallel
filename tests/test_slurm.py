@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from concurrent.futures import CancelledError
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,7 +39,9 @@ def test_mixed_slurm(tmp_path, monkeypatch):
         return SimpleNamespace(submit=lambda: 7)
 
     client.JobSubmitDescription.side_effect = submit
-    client.Jobs.load.return_value = {7: SimpleNamespace(state="COMPLETED")}
+    client.Jobs.load.side_effect = lambda: {
+        7: SimpleNamespace(state="COMPLETED", name=options["name"])
+    }
     (tmp_path / "task_flow.py").write_text(
         dedent("""
         from pathlib import Path
@@ -196,7 +199,8 @@ def test_live_slurm():
 
             @task(executor="batch")
             def task_job(produces=Path("job.txt")):
-                produces.write_text(os.environ["SLURM_JOB_ID"])
+                job = os.environ["SLURM_JOB_ID"]
+                produces.write_text(job + " " + os.environ["SLURM_JOB_NAME"])
         """)
         )
         session = build(
@@ -207,7 +211,30 @@ def test_live_slurm():
             },
         )
         assert session.exit_code == ExitCode.OK
-        assert (root / "job.txt").read_text().isdigit()
+        number, name = (root / "job.txt").read_text().split(" ", 1)
+        assert number.isdigit()
+        assert name.startswith("pytask-")
+        if os.environ.get("PYTASK_SLURM_TEST_ACCOUNTING") == "1":
+            _check_accounting(root, int(number), name)
+
+
+def _check_accounting(root, number, name):
+    # Simulate controller purge without changing site retention or submitting again.
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    monitor.client.Jobs.load.return_value = {}
+    directory = root / "history"
+    directory.mkdir()
+    job = SlurmJob(monitor.client, number, directory)
+    job.accounting = True
+    job.record = {"task": "example", "name": name}
+    monitor.jobs[number] = (job, 90)
+    for _ in range(12):
+        monitor.poll()
+        if job.completed:
+            return
+        time.sleep(5)
+    pytest.fail(f"No matching COMPLETED accounting record for {number}")
 
 
 def test_purged_job_with_late_result(tmp_path):
@@ -267,7 +294,9 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
 def test_completed_job_survives_controller_outage(tmp_path):
     monitor = slurm.SlurmMonitor(1)
     monitor.client = Mock()
-    monitor.client.Jobs.load.return_value = {7: SimpleNamespace(state="COMPLETED")}
+    monitor.client.Jobs.load.side_effect = lambda: {
+        7: SimpleNamespace(state="COMPLETED")
+    }
     directory = tmp_path / "job"
     directory.mkdir()
     job = SlurmJob(monitor.client, 7, directory)
@@ -313,6 +342,7 @@ def test_job_record_survives_failure(tmp_path, monkeypatch):
         options = client.JobSubmitDescription.call_args.kwargs
         assert set(options["environment"]) == {"PATH", "PYTASK_SLURM_WORKER"}
         assert "exec '/path with space/wrapper'" in options["script"]
+        client.Jobs.load.return_value[42].name = options["name"]
         monitor.poll()
         assert record.exists()
         with pytest.raises(RuntimeError, match="42: NODE_FAIL"):
@@ -332,9 +362,15 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
             raise TimeoutError
         return 17
 
+    def details():
+        return client.JobSubmitDescription.call_args.kwargs["name"]
+
+    client.Job.load.side_effect = lambda _n: SimpleNamespace(name=details())
     client.JobSubmitDescription.return_value.submit.side_effect = submit
     client.Job.return_value.cancel.side_effect = requested.set
-    client.Jobs.load.return_value = {17: SimpleNamespace(state="COMPLETING")}
+    client.Jobs.load.side_effect = lambda: {
+        17: SimpleNamespace(state="COMPLETING", name=details())
+    }
     session = Mock(config={"root": tmp_path})
     executor = create_slurm_executor(
         session, worker=TaskWorker(), n_workers=1, poll_interval=0.02
@@ -348,14 +384,18 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
         release.set()
         assert requested.wait(5)
         assert executor.capacity().available.n_workers == 0
-        client.Jobs.load.return_value = {17: SimpleNamespace(state="CANCELLED")}
+        client.Jobs.load.side_effect = lambda: {
+            17: SimpleNamespace(state="CANCELLED", name=details())
+        }
         with pytest.raises(CancelledError):
             future.result(timeout=5)
         assert executor.capacity().available.n_workers == 1
         client.Job.assert_called_once_with(17)
     finally:
         release.set()
-        client.Jobs.load.return_value = {17: SimpleNamespace(state="CANCELLED")}
+        client.Jobs.load.side_effect = lambda: {
+            17: SimpleNamespace(state="CANCELLED", name=details())
+        }
         executor.shutdown()
         session.config["_remote_runner"].shutdown()
 
@@ -405,3 +445,59 @@ def test_pending_budget(tmp_path):
         job.update("FAILED", 10)
         executor.shutdown()
         session.config["_remote_runner"].shutdown()
+
+
+def test_recycled_controller_id_is_not_cancelled(tmp_path):
+    client = Mock()
+    foreign = SimpleNamespace(name="another-build", state="FAILED")
+    client.Job.load.return_value = foreign
+    client.Jobs.load.return_value = {51: foreign}
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = client
+    job = SlurmJob(client, 51, tmp_path)
+    job.record = {"task": "example", "name": "ours"}
+    monitor.jobs[51] = (job, 20)
+    monitor.poll()
+    assert job.record["state"] == "UNKNOWN"
+    assert not job.done()
+    with pytest.raises(RuntimeError, match="no longer matches"):
+        job.cancel()
+    client.Job.return_value.cancel.assert_not_called()
+
+
+def test_pickle_error_removes_partial_payload(tmp_path, monkeypatch):
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    monkeypatch.setattr(
+        slurm.cloudpickle, "dump", Mock(side_effect=TypeError("unserializable"))
+    )
+    with pytest.raises(TypeError, match="unserializable"):
+        backend.submit(task, task)
+    assert not list(tmp_path.iterdir())
+    monitor.client.JobSubmitDescription.assert_not_called()
+    backend.shutdown()
+
+
+def test_lost_submission_reply_preserves_identity(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+
+    def lose_reply():
+        record = json.loads(next(tmp_path.glob("*/job.json")).read_text())
+        assert record["state"] == "SUBMITTING"
+        assert record["name"] == client.JobSubmitDescription.call_args.kwargs["name"]
+        raise TimeoutError
+
+    client.JobSubmitDescription.return_value.submit.side_effect = lose_reply
+    with pytest.raises(TimeoutError) as caught:
+        backend.submit(task, task)
+    client.JobSubmitDescription.return_value.submit.assert_called_once_with()
+    directory = next(tmp_path.iterdir())
+    assert (directory / "input").exists()
+    assert str(directory) in caught.value.__notes__[0]
+    assert not monitor.jobs
+    backend.shutdown()

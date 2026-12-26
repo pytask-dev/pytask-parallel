@@ -333,6 +333,9 @@ class SlurmBackend:
             else {key: os.environ[key] for key in self.export}
         )
         environment["PYTASK_SLURM_WORKER"] = "1"
+        # PySlurm requests the CPUs but does not set the sbatch worker variable.
+        if "cpus_per_task" in options:
+            environment["SLURM_CPUS_PER_TASK"] = str(options["cpus_per_task"])
         prepare_task_for_serialization(argument, distributed=True)
         directory = Path(mkdtemp(dir=self.directory))
         name = f"pytask-{directory.name}-{task.name}"[:120]

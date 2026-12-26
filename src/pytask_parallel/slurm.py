@@ -22,6 +22,7 @@ from typing import Any
 
 import cloudpickle
 from pytask import Capacity
+from pytask import ExecutionStateUnknownError
 from pytask import Resources
 from pytask import TaskResult
 
@@ -169,12 +170,8 @@ class SlurmJob(Future[TaskResult]):
             if self.missing_since is None:
                 self.missing_since = now
             if now - self.missing_since >= grace:
-                reason = (
-                    "COMPLETED"
-                    if self.completed
-                    else "UNKNOWN (job may still be running)"
-                )
-                self.fail(f"{reason} without a result")
+                reason = "COMPLETED" if self.completed else "UNKNOWN"
+                self.fail(f"{reason} without a result", unknown=not self.completed)
             return
         with stream:
             result = cloudpickle.load(stream)
@@ -191,13 +188,16 @@ class SlurmJob(Future[TaskResult]):
         if self.outage_since is None:
             self.outage_since = now
         if now - self.outage_since >= grace:
-            self.fail(f"controller error ({error}), job may still be running")
+            self.fail(f"controller error ({error})", unknown=True)
 
-    def fail(self, reason: str) -> None:
+    def fail(self, reason: str, *, unknown: bool = False) -> None:
         """Keep failed job files for diagnostics."""
+        if unknown:
+            reason += ", job may still be running"
         message = f"Slurm job {self.number}: {reason}. See {self.directory}/job.log"
         self.record_state(error=reason)
-        self.set_exception(RuntimeError(message))
+        error = ExecutionStateUnknownError if unknown else RuntimeError
+        self.set_exception(error(message))
 
 
 class SlurmMonitor:
@@ -284,7 +284,7 @@ class SlurmMonitor:
                     )
                     job.update(states[number], grace)
             except Exception as error:  # noqa: BLE001
-                job.fail(f"cannot read result ({error})")
+                job.fail(f"cannot read result ({error})", unknown=not job.completed)
             if job.done():
                 with _RPC:
                     self.jobs.pop(number)
@@ -366,24 +366,26 @@ class SlurmBackend:
                 str(directory),
             ]
         )
-        try:
-            with _RPC:
-                number = self.monitor.client.JobSubmitDescription(
-                    name=name,
-                    script=f"#!/bin/sh\nexec {command}\n",
-                    working_directory=str(Path.cwd()),
-                    standard_output=str(directory / "job.log"),
-                    # PySlurm can see an empty native environment.
-                    environment=environment,
-                    is_requeueable=False,
-                    **options,
-                ).submit()
-                job = SlurmJob(self.monitor.client, number, directory)
-        except Exception as error:
-            error.add_note(
-                f"Check Slurm for {name!r} before retrying. Job files: {directory}"
+        with _RPC:
+            description = self.monitor.client.JobSubmitDescription(
+                name=name,
+                script=f"#!/bin/sh\nexec {command}\n",
+                working_directory=str(Path.cwd()),
+                standard_output=str(directory / "job.log"),
+                # PySlurm can see an empty native environment.
+                environment=environment,
+                is_requeueable=False,
+                **options,
             )
-            raise
+            try:
+                number = description.submit()
+            except Exception as error:
+                msg = (
+                    f"Slurm submission could not be confirmed. Job {name!r} may "
+                    f"still be running. Check before retrying. Job files: {directory}"
+                )
+                raise ExecutionStateUnknownError(msg) from error
+        job = SlurmJob(self.monitor.client, number, directory)
         job.running_ids = self.running_ids
         job.notify_capacity_changed = self.notify_capacity_changed
         job.accounting = self.accounting

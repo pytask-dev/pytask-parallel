@@ -9,6 +9,7 @@ import shlex
 import shutil
 import sys
 from concurrent.futures import Future
+from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from tempfile import mkdtemp
@@ -20,8 +21,11 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 import cloudpickle
+from pytask import Capacity
+from pytask import Resources
 from pytask import TaskResult
 
+from pytask_parallel.remote import OrchestratedExecutor
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
@@ -45,18 +49,70 @@ _FAILURES = {
 }
 
 
+def validate_resources(resources: dict[str, Any] | None) -> None:
+    """Restrict overrides to resource fields owned by the user."""
+    allowed = {
+        "partitions",
+        "account",
+        "qos",
+        "time_limit",
+        "memory_per_node",
+        "cpus_per_task",
+        "gpus",
+    }
+    if resources is not None and (
+        not isinstance(resources, dict) or resources.keys() - allowed
+    ):
+        msg = f"Expected a Slurm resources table with keys from {sorted(allowed)}."
+        raise ValueError(msg)
+    if resources and "cpus_per_task" in resources:
+        cpus = resources["cpus_per_task"]
+        if type(cpus) is not int or cpus < 1:
+            msg = "Slurm cpus_per_task must be a positive integer."
+            raise ValueError(msg)
+
+
+def task_resources(task: PTask) -> dict[str, Any]:
+    """Read one keyword-only resource marker."""
+    marks = [m for m in getattr(task, "markers", ()) if m.name == "slurm"]
+    if not marks:
+        return {}
+    if len(marks) > 1 or marks[0].args:
+        msg = "Use a single Slurm marker with keyword arguments."
+        raise ValueError(msg)
+    validate_resources(marks[0].kwargs)
+    return dict(marks[0].kwargs)
+
+
 class SlurmJob(Future[TaskResult]):
     """Request cancellation immediately, keeping capacity until Slurm confirms."""
 
     def __init__(self, client: ModuleType, number: int, directory: Path) -> None:
         super().__init__()
         self.client = client
+        self.accounting = False
+        self.running_ids: set[int] | None = None
+        self.record: dict[str, Any] = {}
         self.requested = False
         self.completed = False
         self.outage_since: float | None = None
         self.number = number
         self.directory = directory
         self.missing_since: float | None = None
+
+    def record_state(self, **fields: object) -> None:
+        """Publish changes without depending on the diagnostic file for scheduling."""
+        if not self.record or all(self.record.get(k) == v for k, v in fields.items()):
+            return
+        self.record.update(fields)
+        try:
+            temporary = self.directory / "job.tmp"
+            temporary.write_text(json.dumps(self.record), encoding="utf-8")
+            temporary.replace(self.directory / "job.json")
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "Cannot record Slurm job %s for %s", self.number, self.record["task"]
+            )
 
     def cancel(self) -> bool:
         """Leave the future pending while cancellation is in flight."""
@@ -66,8 +122,17 @@ class SlurmJob(Future[TaskResult]):
                 self.requested = True
         return self.cancelled()
 
+    def observe(self, state: str | None) -> None:
+        """Keep the per-profile running count current."""
+        if self.running_ids is not None:
+            if state == "RUNNING":
+                self.running_ids.add(self.number)
+            else:
+                self.running_ids.discard(self.number)
+
     def update(self, state: str | None, grace: float) -> None:
         """Allow for delayed result visibility and purged controller records."""
+        self.observe(state)
         self.outage_since = None
         if state == "CANCELLED" and self.requested:
             super().cancel()
@@ -107,6 +172,7 @@ class SlurmJob(Future[TaskResult]):
 
     def unavailable(self, error: Exception, grace: float) -> None:
         """Retry transient controller failures without losing ownership."""
+        self.observe(None)
         now = monotonic()
         if self.outage_since is None:
             self.outage_since = now
@@ -116,6 +182,7 @@ class SlurmJob(Future[TaskResult]):
     def fail(self, reason: str) -> None:
         """Keep failed job files for diagnostics."""
         message = f"Slurm job {self.number}: {reason}. See {self.directory}/job.log"
+        self.record_state(error=reason)
         self.set_exception(RuntimeError(message))
 
 
@@ -140,12 +207,31 @@ class SlurmMonitor:
         while not self.stop.wait(self.interval):
             self.poll()
 
+    def _history(self, missing: dict[int, SlurmJob]) -> dict[int, str]:
+        """Match both ID and unique name to avoid stale accounting records."""
+        if not missing:
+            return {}
+        try:
+            db = import_module("pyslurm.db")
+            rows = db.Jobs.load(db.JobFilter(ids=list(missing)))
+            return {
+                n: row.state
+                for n, job in missing.items()
+                if (row := rows.get(n)) is not None
+                and row.name == job.record["name"]
+                and row.state in _FAILURES | {"COMPLETED"}
+            }
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).debug("Slurm accounting unavailable: %s", error)
+            return {}
+
     def poll(self) -> None:
         """Read native state under the RPC lock, then handle files outside it."""
         with _RPC:
             pending = self.jobs.copy()
             active = [n for n, (job, _) in pending.items() if not job.completed]
             states: dict[int, str | None] = {}
+            reasons = {}
             failure = None
             if active:
                 try:
@@ -153,6 +239,17 @@ class SlurmMonitor:
                     states = {
                         n: getattr(snapshot.get(n), "state", None) for n in active
                     }
+                    reasons = {
+                        n: getattr(snapshot.get(n), "state_reason", None)
+                        for n in active
+                        if states[n] == "PENDING"
+                    }
+                    missing = {
+                        n: pending[n][0]
+                        for n in active
+                        if states[n] is None and pending[n][0].accounting
+                    }
+                    states.update(self._history(missing))
                 except Exception as error:  # noqa: BLE001
                     failure = error
 
@@ -163,6 +260,9 @@ class SlurmMonitor:
                 elif failure is not None:
                     job.unavailable(failure, grace)
                 else:
+                    job.record_state(
+                        state=states[number] or "UNKNOWN", reason=reasons.get(number)
+                    )
                     job.update(states[number], grace)
             except Exception as error:  # noqa: BLE001
                 job.fail(f"cannot read result ({error})")
@@ -182,18 +282,26 @@ class SlurmMonitor:
 class SlurmBackend:
     """Bind one resource profile to a shared monitor."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         worker: TaskWorker,
         directory: Path,
         options: dict[str, Any],
         monitor: SlurmMonitor,
         grace: float,
+        *,
+        accounting: bool = False,
+        export: list[str] | None = None,
+        launcher: list[str] | None = None,
     ) -> None:
+        self.accounting = accounting
+        self.export = export
+        self.launcher = launcher or []
         self.worker = worker
         self.directory = directory
         self.options = options
         self.grace = grace
+        self.running_ids: set[int] = set()
         self.monitor = monitor
         monitor.owners += 1
 
@@ -204,6 +312,13 @@ class SlurmBackend:
 
     def submit(self, task: PTask, argument: PTask) -> Future[TaskResult]:
         """Serialize before submission so compute nodes never read partial input."""
+        options = self.options | task_resources(task)
+        environment = (
+            dict(os.environ)
+            if self.export is None
+            else {key: os.environ[key] for key in self.export}
+        )
+        environment["PYTASK_SLURM_WORKER"] = "1"
         prepare_task_for_serialization(argument, distributed=True)
         directory = Path(mkdtemp(dir=self.directory))
         with (directory / "input").open("wb") as stream:
@@ -211,31 +326,31 @@ class SlurmBackend:
             cloudpickle.dump(list(sys.path), stream)
             cloudpickle.dump((self.worker, argument), stream)
         command = shlex.join(
-            [sys.executable, "-m", "pytask_parallel.slurm_worker", str(directory)]
+            [
+                *self.launcher,
+                sys.executable,
+                "-m",
+                "pytask_parallel.slurm_worker",
+                str(directory),
+            ]
         )
+        name = f"pytask-{directory.name}-{task.name}"[:120]
         with _RPC:
             number = self.monitor.client.JobSubmitDescription(
-                name=f"pytask-{task.name}",
+                name=name,
                 script=f"#!/bin/sh\nexec {command}\n",
                 working_directory=str(Path.cwd()),
                 standard_output=str(directory / "job.log"),
                 # Explicit export also works when PySlurm sees an empty native environ.
-                environment=dict(os.environ),
+                environment=environment,
                 is_requeueable=False,
-                **self.options,
+                **options,
             ).submit()
             job = SlurmJob(self.monitor.client, number, directory)
-        # A submitted job must remain tracked even if writing diagnostics fails.
-        try:
-            temporary = directory / "job.tmp"
-            temporary.write_text(
-                json.dumps({"job_id": number, "task": task.name}), encoding="utf-8"
-            )
-            temporary.replace(directory / "job.json")
-        except OSError:
-            logging.getLogger(__name__).warning(
-                "Cannot record Slurm job %s for %s", number, task.name
-            )
+        job.running_ids = self.running_ids
+        job.accounting = self.accounting
+        job.record = {"job_id": number, "task": task.name, "name": name}
+        job.record_state(state="SUBMITTED")
         with _RPC:
             self.monitor.jobs[number] = (job, self.grace)
         return job
@@ -243,3 +358,24 @@ class SlurmBackend:
     def shutdown(self) -> None:
         """Release this route's interest in the monitor."""
         self.monitor.release()
+
+
+@dataclass
+class SlurmExecutor(OrchestratedExecutor):
+    """Bound the backlog using the latest observation of running jobs."""
+
+    max_pending: int | None = None
+
+    def capacity(self) -> Capacity:
+        """Count unobserved submissions against both limits."""
+        capacity = super().capacity()
+        total = capacity.total.n_workers
+        available = capacity.available.n_workers
+        if self.max_pending is None or total is None or available is None:
+            return capacity
+        active = total - available
+        if not isinstance(self.backend, SlurmBackend):
+            return capacity
+        running = len(self.backend.running_ids)
+        budget = max(0, self.max_pending + running - active)
+        return Capacity(capacity.total, Resources(min(available, budget)))

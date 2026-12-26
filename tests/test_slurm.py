@@ -15,7 +15,9 @@ from unittest.mock import Mock
 import cloudpickle
 import pytest
 from pytask import ExitCode
+from pytask import Task
 from pytask import TaskResult
+from pytask import TaskWorker
 from pytask import build
 
 from pytask_parallel import slurm
@@ -40,12 +42,13 @@ def test_mixed_slurm(tmp_path, monkeypatch):
     (tmp_path / "task_flow.py").write_text(
         dedent("""
         from pathlib import Path
-        from pytask import task
+        from pytask import mark, task
 
         @task(executor="local")
         def task_start(produces=Path("source")):
             produces.write_text("start")
 
+        @mark.slurm(cpus_per_task=3)
         @task(executor="batch")
         def task_batch(source=Path("source"), produces=Path("out")):
             print("compute")
@@ -73,7 +76,7 @@ def test_mixed_slurm(tmp_path, monkeypatch):
     assert (tmp_path / "final").read_text() == "start batch end"
     assert options["partitions"] == "debug"
     assert options["environment"]["PATH"] == os.environ["PATH"]
-    assert options["cpus_per_task"] == 2
+    assert options["cpus_per_task"] == 3
     assert not list((tmp_path / "job's space").iterdir())
     assert any(
         ("call", "stdout", "compute\n") in task.report_sections
@@ -229,9 +232,11 @@ def test_purged_job_with_late_result(tmp_path):
 def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
     client = Mock()
     monkeypatch.setattr(slurm, "import_module", lambda _name: client)
-    session = SimpleNamespace(config={"root": tmp_path})
+    session = Mock(config={"root": tmp_path})
     cpu = create_slurm_executor(session, worker=Mock(), resources={"cpus_per_task": 2})
     gpu = create_slurm_executor(session, worker=Mock(), resources={"gpus": 1})
+    assert isinstance(cpu.backend, slurm.SlurmBackend)
+    assert isinstance(gpu.backend, slurm.SlurmBackend)
     monitor = cpu.backend.monitor
     assert monitor is gpu.backend.monitor
     cpu.backend.initialize()
@@ -290,13 +295,24 @@ def test_job_record_survives_failure(tmp_path, monkeypatch):
     client.Jobs.load.return_value = {42: SimpleNamespace(state="NODE_FAIL")}
     monkeypatch.setattr(slurm, "import_module", lambda _name: client)
     monitor = slurm.SlurmMonitor(60)
-    backend = slurm.SlurmBackend(None, tmp_path, {}, monitor, 30)
-    task = SimpleNamespace(name="example", function=json.dumps)
+    backend = slurm.SlurmBackend(
+        TaskWorker(),
+        tmp_path,
+        {},
+        monitor,
+        30,
+        export=["PATH"],
+        launcher=["/path with space/wrapper"],
+    )
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
     backend.initialize()
     try:
         job = backend.submit(task, task)
         record = next(tmp_path.glob("*/job.json"))
-        assert json.loads(record.read_text()) == {"task": "example", "job_id": 42}
+        assert json.loads(record.read_text())["job_id"] == 42
+        options = client.JobSubmitDescription.call_args.kwargs
+        assert set(options["environment"]) == {"PATH", "PYTASK_SLURM_WORKER"}
+        assert "exec '/path with space/wrapper'" in options["script"]
         monitor.poll()
         assert record.exists()
         with pytest.raises(RuntimeError, match="42: NODE_FAIL"):
@@ -319,12 +335,14 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
     client.JobSubmitDescription.return_value.submit.side_effect = submit
     client.Job.return_value.cancel.side_effect = requested.set
     client.Jobs.load.return_value = {17: SimpleNamespace(state="COMPLETING")}
-    session = SimpleNamespace(config={"root": tmp_path})
+    session = Mock(config={"root": tmp_path})
     executor = create_slurm_executor(
-        session, worker=None, n_workers=1, poll_interval=0.02
+        session, worker=TaskWorker(), n_workers=1, poll_interval=0.02
     )
     try:
-        future = executor.submit(SimpleNamespace(name="queued", function=json.dumps))
+        future = executor.submit(
+            Task(base_name="queued", path=tmp_path / "task.py", function=json.dumps)
+        )
         assert submitting.wait(5)
         assert not future.cancel()
         release.set()
@@ -338,5 +356,52 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
     finally:
         release.set()
         client.Jobs.load.return_value = {17: SimpleNamespace(state="CANCELLED")}
+        executor.shutdown()
+        session.config["_remote_runner"].shutdown()
+
+
+def test_accounting_rejects_reused_ids(tmp_path, monkeypatch):
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    monitor.client.Jobs.load.return_value = {}
+    db = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _name: db)
+    job = SlurmJob(monitor.client, 9, tmp_path)
+    job.accounting = True
+    job.record = {"name": "current", "task": "example"}
+    monitor.jobs[9] = (job, 30)
+    db.Jobs.load.return_value = {9: SimpleNamespace(name="old", state="FAILED")}
+    monitor.poll()
+    assert not job.done()
+    db.Jobs.load.side_effect = RuntimeError("no accounting")
+    monitor.poll()
+    assert not job.done()
+    db.Jobs.load.side_effect = None
+    db.Jobs.load.return_value = {
+        9: SimpleNamespace(name="current", state="OUT_OF_MEMORY")
+    }
+    monitor.poll()
+    with pytest.raises(RuntimeError, match="OUT_OF_MEMORY"):
+        job.result(timeout=0)
+
+
+def test_pending_budget(tmp_path):
+    session = Mock(config={"root": tmp_path})
+    executor = create_slurm_executor(
+        session, worker=TaskWorker(), n_workers=4, max_pending=1
+    )
+    job = SlurmJob(Mock(), 2, tmp_path)
+    assert isinstance(executor.backend, slurm.SlurmBackend)
+    job.running_ids = executor.backend.running_ids
+    try:
+        assert executor.capacity().available.n_workers == 1
+        executor._pending.add(job)  # noqa: SLF001
+        assert executor.capacity().available.n_workers == 0
+        job.update("RUNNING", 10)
+        assert executor.capacity().available.n_workers == 1
+        job.update("PENDING", 10)
+        assert executor.capacity().available.n_workers == 0
+    finally:
+        job.update("FAILED", 10)
         executor.shutdown()
         session.config["_remote_runner"].shutdown()

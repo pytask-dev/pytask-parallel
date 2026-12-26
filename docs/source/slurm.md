@@ -82,6 +82,42 @@ Run `pytask` from the project directory without `-n` or `--parallel-backend`. Ch
   to appear, or for controller access to recover. It does not limit queue time or
   runtime. Use `time_limit` to bound runtime.
 
+## Customize a batch job
+
+Override a resource on one task with a single marker. The marker changes the named
+profile for that submission only. It does not select the executor.
+
+```python
+from pytask import mark, task
+
+
+@task(executor="batch")
+@mark.slurm(cpus_per_task=4, memory_per_node="8G")
+def task_fit(): ...
+```
+
+For GPU jobs use a suitable partition and add `gpus=1`. GPU syntax and availability
+depend on your site. Configure the following optional settings directly in
+`[tool.pytask.ini_options.executors.batch]`, above its resources table.
+
+- `max_pending = 2` starts with room for two submissions. At each scheduling decision
+  the executor can admit up to two jobs beyond those observed running, still respecting
+  `n_workers`. A status change alone does not wake pytask. For long-running independent
+  jobs a small value can leave workers idle. This is a local estimate, not a cluster
+  quota. Omit it to use the full admission limit immediately.
+- `accounting = true` looks up missing controller records in Slurm's accounting database
+  in batches. The job name and ID must both match. If accounting is unavailable the
+  executor continues checking result files. Leave it off on sites without slurmdbd.
+- `export = ["PATH", "HOME", "LD_LIBRARY_PATH"]` forwards only the listed submission
+  variables. Each must exist. PySlurm and Slurm can add scheduler variables, including
+  existing `SLURM_*` entries. The backend sets `PYTASK_SLURM_WORKER=1`. Without `export`
+  it passes the full environment.
+- `launcher = ["/shared/bin/start-worker"]` prefixes the Python command with a site
+  wrapper. For example, a wrapper can load modules and then run `exec "$@"`.
+  Alternatively use `launcher = ["apptainer", "exec", "/shared/worker.sif"]` when the
+  image and mounts expose the same interpreter and project paths. Each list item is one
+  argument. Shell expressions are not expanded.
+
 ## Monitor jobs
 
 After submission, look for `job.json` in each job directory under `work_dir`. For
@@ -91,11 +127,11 @@ example, from the project root with the default configuration, run
 cat .pytask/slurm/*/job.json
 ```
 
-Each record pairs a pytask task name with its Slurm job ID. Use `squeue -j JOB_ID` to
-inspect a job. Records disappear after successful result transfer. A record can outlive
-the job after a failure or interruption. Verify ownership and job name before cancelling
-an old ID. If the submission host cannot write a record, it logs the ID and continues
-tracking the job in memory.
+Each record includes the task, Slurm ID, job name, last observed state and any pending
+reason. Use `squeue -j JOB_ID` to inspect a job. Records disappear after successful
+result transfer. A record can outlive the job after a failure or interruption. Verify
+ownership and job name before cancelling an old ID. If the submission host cannot write
+a record, it logs the ID and continues tracking the job in memory.
 
 Avoid editing inputs or project code while jobs are queued. Workers read shared files
 when they run, possibly long after pytask checked those files. Write job files outside
@@ -116,7 +152,7 @@ and use `scancel JOB_ID` for any unwanted jobs. Builds cannot reattach to earlie
 ```{warning}
 Use a trusted private shared directory for `work_dir`. Relative paths resolve
 against the project root. Job files contain executable pickles and may include
-sensitive task data. The backend exports the submission environment to each job.
+sensitive task data. Limit environment export when the submitting process has credentials.
 The backend removes job files after reading a valid result. Inspect and remove
 leftover directories only after confirming that their jobs have stopped.
 ```

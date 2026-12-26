@@ -72,6 +72,7 @@ def pytask_post_parse(config: dict[str, Any]) -> None:
 
         if isinstance(config["_named_executors"], dict):
             configure_transports(config)
+        config["markers"]["slurm"] = "Override resources on a Slurm executor."
         adapters.register_executors(config)
         config["pm"].register(adapters)
         if config["pdb"] or config["trace"]:

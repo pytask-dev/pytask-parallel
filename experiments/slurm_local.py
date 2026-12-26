@@ -35,9 +35,14 @@ def main(count: int = 500) -> None:
         jobs = [backend.submit(task, task) for _ in range(count)]
         submitted = perf_counter()
         for state in ("PENDING", "RUNNING"):
-            monitor.client.Jobs.load.return_value = dict.fromkeys(
-                range(count), SimpleNamespace(state=state, state_reason="Resources")
-            )
+            monitor.client.Jobs.load.return_value = {
+                i: SimpleNamespace(
+                    state=state, state_reason="Resources", name=call.kwargs["name"]
+                )
+                for i, call in enumerate(
+                    monitor.client.JobSubmitDescription.call_args_list
+                )
+            }
             monitor.poll()
         elapsed = perf_counter() - submitted
         print(len(jobs), "submit", submitted - start, "polls", elapsed)  # noqa: T201

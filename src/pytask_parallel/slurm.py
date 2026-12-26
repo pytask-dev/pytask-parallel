@@ -84,6 +84,12 @@ def task_resources(task: PTask) -> dict[str, Any]:
     return dict(marks[0].kwargs)
 
 
+def _write_record(directory: Path, fields: dict[str, Any]) -> None:
+    temporary = directory / "job.tmp"
+    temporary.write_text(json.dumps(fields), encoding="utf-8")
+    temporary.replace(directory / "job.json")
+
+
 class SlurmJob(Future[TaskResult]):
     """Request cancellation immediately, keeping capacity until Slurm confirms."""
 
@@ -106,9 +112,7 @@ class SlurmJob(Future[TaskResult]):
             return
         self.record.update(fields)
         try:
-            temporary = self.directory / "job.tmp"
-            temporary.write_text(json.dumps(self.record), encoding="utf-8")
-            temporary.replace(self.directory / "job.json")
+            _write_record(self.directory, self.record)
         except OSError:
             logging.getLogger(__name__).warning(
                 "Cannot record Slurm job %s for %s", self.number, self.record["task"]
@@ -118,6 +122,11 @@ class SlurmJob(Future[TaskResult]):
         """Leave the future pending while cancellation is in flight."""
         with _RPC:
             if not self.done() and not self.requested and not self.completed:
+                # A long outage can outlive a controller record and its numeric ID.
+                expected = self.record.get("name")
+                if expected and self.client.Job.load(self.number).name != expected:
+                    msg = f"Slurm job {self.number} no longer matches {expected!r}."
+                    raise RuntimeError(msg)
                 self.client.Job(self.number).cancel()
                 self.requested = True
         return self.cancelled()
@@ -236,9 +245,14 @@ class SlurmMonitor:
             if active:
                 try:
                     snapshot = self.client.Jobs.load()
-                    states = {
-                        n: getattr(snapshot.get(n), "state", None) for n in active
-                    }
+                    states = {}
+                    for n in active:
+                        row = snapshot.get(n)
+                        expected = pending[n][0].record.get("name")
+                        if row is not None and (not expected or row.name == expected):
+                            states[n] = row.state
+                        else:
+                            states[n] = None
                     reasons = {
                         n: getattr(snapshot.get(n), "state_reason", None)
                         for n in active
@@ -321,10 +335,18 @@ class SlurmBackend:
         environment["PYTASK_SLURM_WORKER"] = "1"
         prepare_task_for_serialization(argument, distributed=True)
         directory = Path(mkdtemp(dir=self.directory))
-        with (directory / "input").open("wb") as stream:
-            # Restore package imports resolved during collection.
-            cloudpickle.dump(list(sys.path), stream)
-            cloudpickle.dump((self.worker, argument), stream)
+        name = f"pytask-{directory.name}-{task.name}"[:120]
+        record = {"name": name, "task": task.name, "state": "SUBMITTING"}
+        try:
+            with (directory / "input").open("wb") as stream:
+                # Restore package imports resolved during collection.
+                cloudpickle.dump(list(sys.path), stream)
+                cloudpickle.dump((self.worker, argument), stream)
+            # If the reply is lost, the unique name is the only way to find the job.
+            _write_record(directory, record)
+        except BaseException:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
         command = shlex.join(
             [
                 *self.launcher,
@@ -334,23 +356,28 @@ class SlurmBackend:
                 str(directory),
             ]
         )
-        name = f"pytask-{directory.name}-{task.name}"[:120]
-        with _RPC:
-            number = self.monitor.client.JobSubmitDescription(
-                name=name,
-                script=f"#!/bin/sh\nexec {command}\n",
-                working_directory=str(Path.cwd()),
-                standard_output=str(directory / "job.log"),
-                # Explicit export also works when PySlurm sees an empty native environ.
-                environment=environment,
-                is_requeueable=False,
-                **options,
-            ).submit()
-            job = SlurmJob(self.monitor.client, number, directory)
+        try:
+            with _RPC:
+                number = self.monitor.client.JobSubmitDescription(
+                    name=name,
+                    script=f"#!/bin/sh\nexec {command}\n",
+                    working_directory=str(Path.cwd()),
+                    standard_output=str(directory / "job.log"),
+                    # PySlurm can see an empty native environment.
+                    environment=environment,
+                    is_requeueable=False,
+                    **options,
+                ).submit()
+                job = SlurmJob(self.monitor.client, number, directory)
+        except Exception as error:
+            error.add_note(
+                f"Check Slurm for {name!r} before retrying. Job files: {directory}"
+            )
+            raise
         job.running_ids = self.running_ids
         job.accounting = self.accounting
-        job.record = {"job_id": number, "task": task.name, "name": name}
-        job.record_state(state="SUBMITTED")
+        job.record = record
+        job.record_state(job_id=number, state="SUBMITTED")
         with _RPC:
             self.monitor.jobs[number] = (job, self.grace)
         return job

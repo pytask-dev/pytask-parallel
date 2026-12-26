@@ -57,3 +57,59 @@ comparison. Output checks have 0.5 s resolution.
   startup for tiny tasks but requires separate allocation and task lifetimes. The
   current admission estimate uses observed running jobs. An engine wakeup for capacity
   changes would allow prompt refill without waiting for task completion.
+
+## Accounting and interruption checks
+
+With a working Slurm accounting database, set `PYTASK_SLURM_TEST_ACCOUNTING=1`
+alongside `PYTASK_SLURM_TEST_DIR`. The live test uses the ID and name observed inside
+the batch job. It then supplies an empty controller view and queries the real
+accounting service for the matching completion record. Allow up to a minute for
+accounting lag. This does not change cluster retention settings.
+
+For a separate purge test on an isolated installation, submit one successful job,
+one job exiting with a nonzero code and a third job that sleeps until cancelled.
+Wait for all three IDs to disappear from the controller. Check that the adapter's
+batched lookup returns COMPLETED, FAILED and CANCELLED for the matching names.
+Repeat with a wrong name to check that an old ID cannot authorize cancellation.
+
+The tests for ambiguous submission and recycled IDs use a fake client. Losing
+the submission reply must preserve the initial record and input, with no second
+submission. A serialization failure occurs before any RPC and must remove the
+partial payload instead.
+
+## When admission capacity changes without a completion
+
+A local prototype extended pytask at `7519ffa` with an optional
+`executor.capacity_changed() -> Future[None]`. The coordinator gets the signal
+**before** reading capacity. It waits on signals alongside task completions and
+the existing live log signal. A resolved capacity signal triggers another scheduling
+pass. It never produces a task report or releases a dependency.
+
+The prototype used a single Slurm profile. When the observed running count increased,
+the monitor swapped in a fresh future and completed the previous one. This ordering
+avoids losing a transition between reading capacity and entering the wait. Multiple
+transitions can coalesce. A production implementation should use a signal per
+executor and complete it outside the lock. A capacity change must never cause a
+busy loop for an executor that stays full.
+
+| Workload | Stock median | Wakeup median |
+| --- | ---: | ---: |
+| 250 simulated builds per variant | 5.705 s | 1.665 s |
+| 18 live builds per variant | 40.945 s | 21.415 s |
+
+The simulation used twelve independent tasks, four slots, one pending submission,
+a 20 ms poll, and controller states switching to running after 50 ms and completed
+after 450 ms. The timers model scheduler behavior only.
+
+For the live comparison, each build used six independent tasks on a disposable
+three-CPU Slurm node. Each task requested one CPU, recorded its start time, slept
+four seconds and wrote its end time and job ID. Use three slots, one pending
+submission and a one-second poll. Alternate the order of the two variants between
+pairs. The cluster also ran accounting probes. Every stock build ran tasks serially.
+The prototype reached two overlapping tasks in fourteen builds and three in four.
+It finished sooner in all eighteen pairs. These measurements describe the backlog
+limit on this workload. They do not predict performance without that limit.
+
+The prototype was tested in a separate local core checkout. This PR leaves the
+engine unchanged. For the current engine, omit `max_pending` unless limiting queued
+jobs matters more than filling slots promptly.

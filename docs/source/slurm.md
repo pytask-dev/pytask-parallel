@@ -120,18 +120,31 @@ depend on your site. Configure the following optional settings directly in
 
 ## Monitor jobs
 
-After submission, look for `job.json` in each job directory under `work_dir`. For
-example, from the project root with the default configuration, run
+Look for `job.json` in each job directory under `work_dir`. For example, from the
+project root with the default configuration, run
 
 ```console
 cat .pytask/slurm/*/job.json
 ```
 
-Each record includes the task, Slurm ID, job name, last observed state and any pending
-reason. Use `squeue -j JOB_ID` to inspect a job. Records disappear after successful
-result transfer. A record can outlive the job after a failure or interruption. Verify
-ownership and job name before cancelling an old ID. If the submission host cannot write
-a record, it logs the ID and continues tracking the job in memory.
+Before calling Slurm, pytask writes the task name, a unique job name and the state
+`SUBMITTING`. After Slurm replies, pytask adds the job ID and updates the state and
+pending reason as it polls. A failure to create the initial record prevents submission.
+If a later update fails, pytask logs the ID and continues tracking the job in memory.
+
+If a record stays at `SUBMITTING` after a crash or network error, the job may already be
+running. Search for the exact name from the record before retrying.
+
+```console
+squeue --user="$USER" --name="JOB_NAME"
+sacct --name="JOB_NAME" --starttime=today
+```
+
+Adjust the start time for older submissions. Once you know the ID, use
+`squeue -j JOB_ID`. Records disappear after successful result transfer but can outlive a
+failed or interrupted job. Verify ownership and job name before cancelling an old ID.
+Slurm can recycle IDs. The backend checks the name before cancellation and ignores
+mismatched controller and accounting records.
 
 Avoid editing inputs or project code while jobs are queued. Workers read shared files
 when they run, possibly long after pytask checked those files. Write job files outside

@@ -110,9 +110,9 @@ overlapping tasks in fourteen builds and three in four. It finished sooner in al
 eighteen pairs. These measurements describe the backlog limit on this workload. They do
 not predict performance without that limit.
 
-The measurements used a separate local core prototype. The current implementation
-uses a shared notifier and an injected callback. Slurm invokes it on transitions
-to RUNNING when the pending limit can constrain admission.
+The measurements used a separate local core prototype. The current implementation uses a
+shared notifier and an injected callback. Slurm invokes it on transitions to RUNNING
+when the pending limit can constrain admission.
 
 ## Multiple profiles and early stops
 

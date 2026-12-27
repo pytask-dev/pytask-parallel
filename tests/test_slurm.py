@@ -279,12 +279,12 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
     session = Mock(config={"root": tmp_path})
     cpu = create_slurm_executor(session, worker=Mock(), resources={"cpus_per_task": 2})
     gpu = create_slurm_executor(session, worker=Mock(), resources={"gpus": 1})
-    assert isinstance(cpu.backend, slurm.SlurmBackend)
-    assert isinstance(gpu.backend, slurm.SlurmBackend)
-    monitor = cpu.backend.monitor
-    assert monitor is gpu.backend.monitor
-    cpu.backend.initialize()
-    gpu.backend.initialize()
+    assert isinstance(cpu.backend.worker_backend, slurm.SlurmBackend)
+    assert isinstance(gpu.backend.worker_backend, slurm.SlurmBackend)
+    monitor = cpu.backend.worker_backend.monitor
+    assert monitor is gpu.backend.worker_backend.monitor
+    cpu.backend.worker_backend.initialize()
+    gpu.backend.worker_backend.initialize()
     a, b = (SlurmJob(client, n, tmp_path) for n in (1, 2))
     monitor.jobs.update({1: (a, 20), 2: (b, 40)})
     client.Jobs.load.return_value = {
@@ -443,25 +443,26 @@ def test_accounting_rejects_reused_ids(tmp_path, monkeypatch):
 
 
 def test_pending_budget(tmp_path):
-    session = Mock(config={"root": tmp_path})
-    executor = create_slurm_executor(
-        session, worker=TaskWorker(), n_workers=4, max_pending=1
-    )
     job = SlurmJob(Mock(), 2, tmp_path)
-    assert isinstance(executor.backend, slurm.SlurmBackend)
-    job.running_ids = executor.backend.running_ids
-    try:
-        assert executor.capacity().available.n_workers == 1
-        executor._pending.add(job)  # noqa: SLF001
-        assert executor.capacity().available.n_workers == 0
-        job.update("RUNNING", 10)
-        assert executor.capacity().available.n_workers == 1
-        job.update("PENDING", 10)
-        assert executor.capacity().available.n_workers == 0
-    finally:
-        job.update("FAILED", 10)
-        executor.shutdown()
-        session.config["_remote_runner"].shutdown()
+    job.running_ids = set()
+    policy = slurm.SlurmCapacity(4, 1, job.running_ids)
+    assert policy.capacity(0).available.n_workers == 1
+    assert policy.capacity(1).available.n_workers == 0
+    job.update("RUNNING", 10)
+    assert policy.capacity(1).available.n_workers == 1
+    job.update("PENDING", 10)
+    assert policy.capacity(1).available.n_workers == 0
+
+
+@pytest.mark.parametrize(
+    ("running", "pending", "free"),
+    [(0, 0, 10), (6, 4, 6), (50, 10, 0), (95, 3, 2), (100, 0, 0), (80, 15, 0)],
+)
+def test_slurm_capacity_limits(running, pending, free):
+    policy = slurm.SlurmCapacity(100, 10, set(range(running)))
+    capacity = policy.capacity(running + pending)
+    assert capacity.total.n_workers == 100
+    assert capacity.available.n_workers == free
 
 
 def test_recycled_controller_id_is_not_cancelled(tmp_path):

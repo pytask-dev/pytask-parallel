@@ -9,7 +9,8 @@ from pytask import TaskResult
 from pytask import TaskWorker
 
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.remote import DirectExecutor
+from pytask_parallel.remote import Executor
+from pytask_parallel.remote import FixedCapacity
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,10 +26,10 @@ def create_asyncio_executor(
     worker: TaskWorker | None = None,
     n_workers: int = 100,
     notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
-) -> DirectExecutor:
+) -> Executor[AsyncioBackend]:
     """Bind the asynchronous entry point to a dedicated loop."""
     worker = worker or TaskWorker(shared_memory=True, exclusive_process=False)
-    return DirectExecutor(AsyncioBackend(worker), n_workers)
+    return Executor(AsyncioBackend(worker), FixedCapacity(n_workers))
 
 
 class AsyncioBackend:
@@ -38,7 +39,7 @@ class AsyncioBackend:
         self.func = worker.run_async
         self.runner = EventLoopRunner("pytask-asyncio")
 
-    def submit(self, task: PTask, argument: PTask) -> Future[TaskResult]:
+    def submit(self, task: PTask) -> Future[TaskResult]:
         """Check compatibility before starting a dedicated loop thread."""
         if not inspect.iscoroutinefunction(task.function):
             msg = (
@@ -46,7 +47,7 @@ class AsyncioBackend:
                 "only async functions. Choose a threads or processes executor."
             )
             raise TypeError(msg)
-        return self.runner.submit(self.func(argument))
+        return self.runner.submit(self.func(task))
 
     def shutdown(self) -> None:
         """Close the loop after all submitted coroutines settle."""

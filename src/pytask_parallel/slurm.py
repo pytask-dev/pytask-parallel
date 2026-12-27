@@ -30,7 +30,6 @@ from pytask import TaskProgress
 from pytask import TaskResult
 from pytask import console
 
-from pytask_parallel.remote import OrchestratedExecutor
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
@@ -529,22 +528,17 @@ class SlurmBackend:
         self.monitor.release()
 
 
-@dataclass
-class SlurmExecutor(OrchestratedExecutor):
-    """Bound the backlog using the latest observation of running jobs."""
+@dataclass(frozen=True)
+class SlurmCapacity:
+    """Count unobserved submissions against both the worker and backlog limits."""
 
-    max_pending: int | None = None
+    n_workers: int
+    max_pending: int
+    running_ids: set[int]
 
-    def capacity(self) -> Capacity:
-        """Count unobserved submissions against both limits."""
-        capacity = super().capacity()
-        total = capacity.total.n_workers
-        available = capacity.available.n_workers
-        if self.max_pending is None or total is None or available is None:
-            return capacity
-        active = total - available
-        if not isinstance(self.backend, SlurmBackend):
-            return capacity
-        running = len(self.backend.running_ids)
-        budget = max(0, self.max_pending + running - active)
-        return Capacity(capacity.total, Resources(min(available, budget)))
+    def capacity(self, outstanding: int) -> Capacity:
+        """Release backlog slots for running jobs while retaining their worker slots."""
+        limit = min(self.n_workers, self.max_pending + len(self.running_ids))
+        return Capacity(
+            Resources(self.n_workers), Resources(max(0, limit - outstanding))
+        )

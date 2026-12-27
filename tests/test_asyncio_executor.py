@@ -219,3 +219,39 @@ def test_coroutine_can_finish_after_cancel_request():
         assert not future.cancelled()
     finally:
         executor.shutdown()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_cancel_during_product_write_preserves_outcome(monkeypatch, fail):
+    started = Event()
+    release = Event()
+
+    async def compute():
+        return 42
+
+    def save(_task, value):
+        assert value == 42
+        started.set()
+        assert release.wait(timeout=10)
+        if fail:
+            msg = "write failed"
+            raise OSError(msg)
+
+    monkeypatch.setattr("pytask_parallel.asyncio_executor.collect_task_products", save)
+    executor = AsyncioExecutor(Mock(), n_workers=1)
+    task = Mock(function=compute, execute=compute, depends_on={}, produces={})
+    future = executor.submit(task)
+    try:
+        assert started.wait(timeout=5)
+        future.cancel()
+        # Process the cancellation request while the writer is still blocked.
+        assert executor.loop is not None
+        executor.loop.call_soon_threadsafe(release.set)
+        if fail:
+            with pytest.raises(OSError, match="write failed"):
+                future.result(timeout=5)
+        else:
+            assert future.result(timeout=5).exc_info is None
+    finally:
+        release.set()
+        executor.shutdown()

@@ -101,7 +101,15 @@ class AsyncioExecutor:
             try:
                 out = await invoke_task_async(task, kwargs)
                 # Saving may involve blocking I/O. Keep it off the event loop.
-                await asyncio.to_thread(collect_task_products, task, out)
+                write = asyncio.create_task(
+                    asyncio.to_thread(collect_task_products, task, out)
+                )
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    # Cancelling the coroutine cannot stop a thread writing products.
+                    # Report its actual outcome to the coordinator during shutdown.
+                    await write
             except (SystemExit, KeyboardInterrupt) as error:
                 # A task must not stop the shared event loop.
                 exc_info = (type(error), error, error.__traceback__)

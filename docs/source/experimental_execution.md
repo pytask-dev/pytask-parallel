@@ -71,6 +71,10 @@ when configured. All other tasks use `default_executor`. A regular function retu
 awaitable follows the regular route, where the worker awaits its result. The asyncio
 executor accepts only coroutine functions.
 
+Task generators run on the coordinator even when you select a worker pool. The
+coordinator awaits an async task generator before collecting its tasks. This also
+happens during dry runs and when using `--explain`.
+
 Defining named executors moves the implicit default to a single worker thread even if
 task selection leaves every named destination unused. Workers start only on submission.
 For main-thread-only libraries or interactive debugging, use a standalone sequential
@@ -88,5 +92,6 @@ When a build reaches its failure limit, pytask stops scheduling new tasks. It as
 unfinished futures to cancel before waiting for any executor to shut down. A running
 thread can still finish. A coroutine can clean up or return a result after receiving a
 cancellation request. Pytask processes late results and omits cancelled tasks from the
-reports. A remote cancellation cannot guarantee that work has stopped on the worker or
-roll back external side effects.
+reports. If cancellation arrives while a thread is saving a coroutine's return value,
+pytask waits for the write to finish and reports any write error. Remote cancellation
+cannot guarantee that work has stopped on the worker or roll back external side effects.

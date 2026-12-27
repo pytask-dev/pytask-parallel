@@ -296,14 +296,14 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
         client.Jobs.load.assert_called_once_with()
         assert a.done()
         assert not b.done()
-        cpu.shutdown()
+        cpu.shutdown(())
         assert monitor.thread.is_alive()
         client.Jobs.load.return_value = {2: SimpleNamespace(state="TIMEOUT")}
         monitor.poll()
         assert b.done()
     finally:
-        cpu.shutdown()
-        gpu.shutdown()
+        cpu.shutdown(())
+        gpu.shutdown(())
         session.config["_remote_runner"].shutdown()
     assert not monitor.thread.is_alive()
 
@@ -413,7 +413,7 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
         client.Jobs.load.side_effect = lambda: {
             17: SimpleNamespace(state="CANCELLED", name=details())
         }
-        executor.shutdown()
+        executor.shutdown(())
         session.config["_remote_runner"].shutdown()
 
 

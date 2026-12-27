@@ -114,7 +114,7 @@ def test_cancellation_and_capacity():
         assert executor.capacity().limit.n_workers == 1
     finally:
         future.cancel()
-        executor.shutdown()
+        executor.shutdown(())
     assert stopped.is_set()
     with pytest.raises(CancelledError):
         future.result()
@@ -169,7 +169,7 @@ def test_task_cannot_stop_shared_loop(error):
                 assert result.exc_info is not None
                 assert result.exc_info[0] is error
     finally:
-        executor.shutdown()
+        executor.shutdown(())
 
 
 def test_failure_on_another_route_cancels_coroutine(tmp_path):
@@ -223,7 +223,7 @@ def test_coroutine_can_finish_after_cancel_request():
         assert future.result(timeout=5).exc_info is None
         assert not future.cancelled()
     finally:
-        executor.shutdown()
+        executor.shutdown(())
 
 
 def test_output_isolated_across_routes(tmp_path):
@@ -294,7 +294,7 @@ def test_cancel_waits_for_loading():
         assert not future.done()
     finally:
         release.set()
-        executor.shutdown()
+        executor.shutdown(())
     assert future.cancelled()
 
 

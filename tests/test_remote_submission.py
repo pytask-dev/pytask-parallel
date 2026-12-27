@@ -108,7 +108,7 @@ def test_blocked_io(tmp_path, runner, monkeypatch, phase):
         other = backend(runner, tmp_path)
         task = TaskWithoutPath(name="other", function=lambda: None)
         assert other.submit(task).result(5).exc_info is None
-        other.shutdown()
+        other.shutdown(())
         with pytest.raises(RuntimeError, match="closed"):
             other.submit(task)
     finally:
@@ -121,7 +121,7 @@ def test_blocked_io(tmp_path, runner, monkeypatch, phase):
         assert future.result(5).exc_info is None
         assert output.read_bytes() == b"input"
     assert executor.capacity().limit.n_workers == 1
-    executor.shutdown()
+    executor.shutdown(())
 
 
 @pytest.mark.parametrize("state", ["queued", "running", "cancel_error"])
@@ -306,7 +306,7 @@ def test_staging_overlaps_one_initialization(tmp_path, runner, monkeypatch):
     assert second.result(5).exc_info is None
     assert (tmp_path / "output").read_bytes() == b"input"
     calls.assert_called_once()
-    executor.shutdown()
+    executor.shutdown(())
 
 
 def test_startup_failure_is_cached(tmp_path, runner, monkeypatch):
@@ -323,7 +323,7 @@ def test_startup_failure_is_cached(tmp_path, runner, monkeypatch):
     assert executor.capacity().limit.n_workers == 2
     initialize.assert_called_once()
     submit.assert_not_called()
-    executor.shutdown()
+    executor.shutdown(())
 
 
 def test_direct_cancellation_drains_startup(tmp_path, runner, monkeypatch):
@@ -350,10 +350,10 @@ def test_direct_cancellation_drains_startup(tmp_path, runner, monkeypatch):
             future.cancel()
             with pytest.raises(CancelledError):
                 future.result(5)
-            drain = pool.submit(executor.shutdown)
+            drain = pool.submit(executor.shutdown, ())
             other = backend(runner, tmp_path)
             assert other.submit(task).result(5).exc_info is None
-            other.shutdown()
+            other.shutdown(())
             assert not drain.done()
         finally:
             release.set()

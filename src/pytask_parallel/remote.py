@@ -19,6 +19,7 @@ from pytask_parallel.transport import Payload
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from pathlib import Path
 
     from pytask import PTask
@@ -81,16 +82,14 @@ _B = TypeVar("_B", bound=TaskBackend)
 
 @dataclass
 class Executor(Generic[_B]):
-    """Track unfinished futures for shutdown."""
+    """Adapt a task backend to the scheduler admission and shutdown protocol."""
 
     backend: _B
     admission: Capacity | Callable[[], Capacity]
-    _pending: set[Future[TaskResult]] = field(default_factory=set, init=False)
     _closed: bool = field(default=False, init=False)
 
     def capacity(self) -> Capacity:
         """Report the admission ceiling including outstanding submissions."""
-        self._pending = {f for f in self._pending if not f.done()}
         return (
             self.admission if isinstance(self.admission, Capacity) else self.admission()
         )
@@ -100,17 +99,14 @@ class Executor(Generic[_B]):
         if self._closed:
             msg = "Cannot submit to a closed executor."
             raise RuntimeError(msg)
-        future = self.backend.submit(task)
-        self._pending.add(future)
-        return future
+        return self.backend.submit(task)
 
-    def shutdown(self) -> None:
-        """Drain this backend. The build owner closes the shared runner."""
+    def shutdown(self, pending: Collection[Future[TaskResult]], /) -> None:
+        """Drain this route before releasing its backend."""
         if self._closed:
             return
         self._closed = True
-        wait(f for f in self._pending if not f.done())
-        self._pending.clear()
+        wait(f for f in pending if not f.done())
         self.backend.shutdown()
 
 

@@ -56,7 +56,7 @@ def test_external(tmp_path, cluster, route):
             ).result(15)
             assert result.exc_info is None
         finally:
-            executor.shutdown()
+            executor.shutdown(())
             pytask_unconfigure(session)
         if route == "address":
             assert executor.backend.worker_backend.client.status == "closed"
@@ -98,7 +98,7 @@ def test_no_implicit_discovery(tmp_path, cluster):
         assert executor.backend.transport is None
         assert isinstance(executor.backend.worker_backend, DaskBackend)
         assert executor.backend.worker_backend.client is None
-        executor.shutdown()
+        executor.shutdown(())
         assert Client.current() is existing
 
 
@@ -169,7 +169,7 @@ def test_cancel_direct_without_workers(tmp_path):
         future = executor.submit(TaskWithoutPath(name="compute", function=noop))
         assert executor.capacity().limit.n_workers is None
         future.cancel()
-        executor.shutdown()
+        executor.shutdown(())
         pytask_unconfigure(session)
         assert future.cancelled()
         assert executor.capacity().limit.n_workers is None
@@ -186,7 +186,7 @@ def test_cleanup_after_client_failure(tmp_path, monkeypatch):
         with pytest.raises(ConnectionError):
             executor.submit(TaskWithoutPath(name="compute", function=noop)).result(10)
     finally:
-        executor.shutdown()
+        executor.shutdown(())
         pytask_unconfigure(session)
     cluster.close.assert_called_once()
 

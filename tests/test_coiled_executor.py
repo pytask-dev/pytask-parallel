@@ -44,8 +44,8 @@ def test_capacity(tmp_path, workers, slots, monkeypatch):
     assert executor.backend.runner is other.backend.runner
     assert executor.capacity().limit.n_workers == slots
     assert executor.capacity().total.n_workers == slots
-    executor.shutdown()
-    other.shutdown()
+    executor.shutdown(())
+    other.shutdown(())
     pytask_unconfigure(session)
     factory.assert_not_called()
 
@@ -171,7 +171,7 @@ def test_real_function_with_local_client(tmp_path, monkeypatch, transport):
             assert executor.capacity().limit.n_workers is None
             assert future.result(15).exc_info is None
         finally:
-            executor.shutdown()
+            executor.shutdown(())
             pytask_unconfigure(session)
 
 
@@ -191,8 +191,8 @@ def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
     try:
         with pytest.raises(ConnectionError):
             executor.submit(TaskWithoutPath(name="compute", function=task_a)).result(5)
-        executor.shutdown()
-        executor.shutdown()
+        executor.shutdown(())
+        executor.shutdown(())
         factory.assert_called_once_with(
             name="compute",
             keepalive="10 minutes",
@@ -222,7 +222,7 @@ def test_worker_isolation(tmp_path, options, exclusive):
     worker = executor.backend.worker_backend.func.keywords["worker"]
     assert worker.exclusive_process is exclusive
     assert worker.shared_memory is False
-    executor.shutdown()
+    executor.shutdown(())
     pytask_unconfigure(session)
 
 
@@ -264,7 +264,7 @@ def test_coiled_thread_capture(tmp_path, monkeypatch):
                 assert (result.stdout, result.stderr) == (label, label)
             assert original == (sys.stdout, sys.stderr)
         finally:
-            executor.shutdown()
+            executor.shutdown(())
             pytask_unconfigure(session)
 
 

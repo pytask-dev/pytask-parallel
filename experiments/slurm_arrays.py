@@ -28,10 +28,12 @@ from pytask_parallel.slurm import task_resources
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Sequence
     from types import ModuleType
 
     from pytask import PTask
+    from pytask import TaskResult
     from pytask import TaskWorker
 
 
@@ -117,7 +119,6 @@ class ArrayExecutor:
 
     def capacity(self) -> Capacity:
         """Count buffered elements against the same budget as submitted jobs."""
-        self.pending = {job for job in self.pending if not job.done()}
         return Capacity.fixed(self.size)
 
     def _stage(self, task: PTask) -> Element:
@@ -137,7 +138,7 @@ class ArrayExecutor:
 
     def submit_many(self, tasks: Sequence[PTask]) -> list[Element]:
         """Experimental comparison only. The caller supplies one ready wave."""
-        self.capacity()
+        self.pending = {job for job in self.pending if not job.done()}
         if len(tasks) + len(self.pending) > self.size:
             raise ValueError(len(tasks))
         jobs = [self._stage(task) for task in tasks]
@@ -145,9 +146,9 @@ class ArrayExecutor:
         self.queue.put(jobs)
         return jobs
 
-    def shutdown(self) -> None:
+    def shutdown(self, pending: Collection[Future[TaskResult]] = (), /) -> None:
         """Drain every element, including the last partial batch."""
-        wait(self.pending)
+        wait([*pending, *self.pending])
         self.queue.put(None)
         self.thread.join()
 

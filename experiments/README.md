@@ -148,3 +148,49 @@ build failed before submission and printed the active job ID and record path. On
 worker started during that interval. Once the first job completed, the next build
 submitted a fresh job and succeeded. This experiment covers sequential coordinator
 restarts. It does not test concurrent startup or result recovery.
+
+## Can the executor batch tasks without an engine API change?
+
+On a trusted disposable cluster with a shared checkout, working directory and Python
+environment, run these commands twice each in alternating order from the repo root.
+They submit real jobs and leave the printed directories for inspection.
+
+```sh
+python -m experiments.slurm_array_compare --jobs 6
+python -m experiments.slurm_array_compare --jobs 6 --reverse
+```
+
+All three modes use the same experimental executor. Each task requests one CPU,
+sleeps for 250 ms and writes its Slurm identity. The driver checks each output
+against its own future. The buffered mode collects consecutive compatible tasks
+for up to 50 ms or until full. The explicit mode gives a pre-admitted group to
+an experiment-only `submit_many`. Neither mode changes the installed backend.
+
+Medians over four runs per mode on three CPUs with Slurm 24.11.5, PySlurm 24.11.0
+and Python 3.13, without an array concurrency limit, were as follows.
+
+| Mode | Submissions | Total time inside submit RPCs | Time to all verified outputs |
+| --- | ---: | ---: | ---: |
+| Individual | 6 | 7.78 ms | 5.16 s |
+| Buffered | 1 | 1.70 ms | 6.04 s |
+| Explicit | 1 | 1.69 ms | 6.04 s |
+
+Both array modes reduced controller submissions. Neither showed a wall-time win
+on this small workload. Keep per-task submission in the engine for now. Measure
+larger workloads with staggered readiness before choosing a buffering window.
+The driver starts with all tasks ready. The simulated controller tests in
+`tests/test_slurm_arrays.py` separately exercise engine dispatch, including
+dependencies, generated tasks and boundaries between priorities and resource
+requests. Slurm controls the actual start order.
+
+Use one-based indices because this PySlurm version exposed index zero as
+`None`. Track the array ID and index together. Pending elements can share a
+compressed controller row, and numeric job IDs need not follow index order.
+
+In a live three-element probe, cancelling one running element left its siblings
+free to report a task exception and a success independently. In a separate
+six-element probe a cancelled pending element disappeared without a terminal
+controller or accounting record. Only the other five started. The prototype
+reports `ExecutionStateUnknownError` after the grace period in that case.
+Check the cluster before retrying. Production use would also require integrating
+the backend's pending limits and restart checks for individual elements.

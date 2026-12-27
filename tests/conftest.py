@@ -44,7 +44,10 @@ class SysModulesSnapshot:
 @contextmanager
 def restore_sys_path_and_module_after_test_execution():
     sys_path_snapshot = SysPathsSnapshot()
-    sys_modules_snapshot = SysModulesSnapshot()
+    # Keep lazily imported plugin classes identical to those cached on the package.
+    sys_modules_snapshot = SysModulesSnapshot(
+        preserve=lambda name: name.startswith("pytask_parallel.")
+    )
     yield
     sys_modules_snapshot.restore()
     sys_path_snapshot.restore()

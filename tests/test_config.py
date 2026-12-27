@@ -51,7 +51,7 @@ def test_interplay_between_debugging_and_parallel(tmp_path, pdb, n_workers, expe
     ],
 )
 def test_reading_values_from_config_file(
-    tmp_path, configuration_option, value, exit_code
+    tmp_path, configuration_option, value, exit_code, pytestconfig
 ):
     config_value = value.value if isinstance(value, ParallelBackend) else value
     config = f"""
@@ -60,9 +60,17 @@ def test_reading_values_from_config_file(
     """
     tmp_path.joinpath("pyproject.toml").write_text(textwrap.dedent(config))
 
+    # A lazy executor only looks up the custom pool when work is submitted.
+    if value == ParallelBackend.CUSTOM:
+        (tmp_path / "task_example.py").write_text("def task_example(): pass")
     session = build(paths=tmp_path)
 
     assert session.exit_code == exit_code
+    enabled = pytestconfig.getoption("--experimental-execution")
+    if exit_code == ExitCode.OK:
+        assert ("executors" in session.config) is enabled
+    if enabled:
+        value = config_value
     if value == "auto":
         value = (os.cpu_count() or 1) - 1
     if value != "unknown_backend":

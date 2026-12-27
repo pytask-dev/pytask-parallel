@@ -15,6 +15,8 @@ from pytask import TaskResult
 from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
+from pytask import get_plugin_manager
+from pytask import hookimpl
 from rich.traceback import Trace
 
 from pytask_parallel import ParallelBackend
@@ -167,43 +169,55 @@ def test_failure_limit_cancels_pending_work_and_stops_submission(tmp_path, monke
 
 
 @pytest.mark.parametrize("parallel_backend", _IMPLEMENTED_BACKENDS)
-def test_task_priorities(tmp_path, parallel_backend):
+def test_task_priorities(tmp_path, parallel_backend, monkeypatch):
     source = """
     import pytask
-    import time
 
     @pytask.mark.try_first
     def task_0():
-        time.sleep(0.1)
+        pass
 
     def task_1():
-        time.sleep(0.1)
+        pass
 
     @pytask.mark.try_last
     def task_2():
-        time.sleep(0.1)
+        pass
 
     @pytask.mark.try_first
     def task_3():
-        time.sleep(0.1)
+        pass
 
     def task_4():
-        time.sleep(0.1)
+        pass
 
     @pytask.mark.try_last
     def task_5():
-        time.sleep(0.1)
+        pass
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
+
+    # Record dispatch on the coordinator. Workers may finish in a different
+    # order, and some backends load arguments inside the worker.
+    dispatched = []
+
+    class Recorder:
+        @hookimpl(wrapper=True, tryfirst=True)
+        def pytask_execute_task_log_start(self, task):
+            dispatched.append(task.base_name)
+            return (yield)
+
+    pm = get_plugin_manager()
+    pm.register(Recorder())
+    monkeypatch.setattr("_pytask.build.get_plugin_manager", lambda: pm)
 
     with restore_sys_path_and_module_after_test_execution():
         session = build(paths=tmp_path, parallel_backend=parallel_backend, n_workers=2)
 
     assert session.exit_code == ExitCode.OK
-    first_task_name = session.execution_reports[0].task.name
-    assert first_task_name.endswith(("task_0", "task_3"))
-    last_task_name = session.execution_reports[-1].task.name
-    assert last_task_name.endswith(("task_2", "task_5"))
+    assert len(dispatched) == len(session.execution_reports) == 6
+    assert set(dispatched[:2]) == {"task_0", "task_3"}
+    assert dispatched[-1] in {"task_2", "task_5"}
 
 
 @pytest.mark.parametrize("parallel_backend", _IMPLEMENTED_BACKENDS)

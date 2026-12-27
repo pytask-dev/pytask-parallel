@@ -462,7 +462,7 @@ def create_slurm_executor(  # noqa: PLR0913
     poll_interval: float = 10,
     result_timeout: float = 300,
     work_dir: str = ".pytask/slurm",
-    resources: dict[str, Any] | None = None,
+    slurm_resources: dict[str, Any] | None = None,
     accounting: bool = False,
     max_pending: int | None = None,
     notify_capacity_changed: Callable[[], None] | None = None,
@@ -483,7 +483,7 @@ def create_slurm_executor(  # noqa: PLR0913
     if max_pending is not None and (type(max_pending) is not int or max_pending < 1):
         msg = "Slurm max_pending must be a positive integer."
         raise ValueError(msg)
-    validate_resources(resources)
+    validate_resources(slurm_resources)
     for value in (export, launcher):
         if value is not None and (
             not isinstance(value, list)
@@ -505,7 +505,7 @@ def create_slurm_executor(  # noqa: PLR0913
     backend = SlurmBackend(
         worker,
         directory,
-        resources or {},
+        slurm_resources or {},
         monitors[poll_interval],
         result_timeout,
         accounting=accounting,

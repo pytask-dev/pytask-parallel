@@ -28,7 +28,7 @@ interpreter directly, without activating a shell profile or staging files.
 ## Submit your first task
 
 Save this configuration in `pyproject.toml`. Replace `debug` with a partition you can
-use. Add an `account` under `resources` if your site requires one.
+use. Add an `account` under `slurm_resources` if your site requires one.
 
 ```toml
 [tool.pytask.ini_options.experimental]
@@ -41,7 +41,7 @@ poll_interval = 10
 result_timeout = 300
 work_dir = ".pytask/slurm"
 
-[tool.pytask.ini_options.executors.batch.resources]
+[tool.pytask.ini_options.executors.batch.slurm_resources]
 partitions = "debug"
 time_limit = "00:05:00"
 cpus_per_task = 1
@@ -70,7 +70,7 @@ Run `pytask` from the project directory without `-n` or `--parallel-backend`. Ch
 - `n_workers` limits outstanding jobs on this executor, including queued jobs. The
   default is four. Each job runs one Python task. Requesting multiple CPUs only helps if
   your code can use them.
-- `resources` accepts PySlurm's `partitions`, `account`, `qos`, `time_limit`,
+- `slurm_resources` accepts PySlurm's `partitions`, `account`, `qos`, `time_limit`,
   `cpus_per_task`, `memory_per_node` and `gpus` options. Omit the table to use PySlurm
   and site defaults. Create another named executor for a different profile and select it
   with the task decorator. Limits apply separately to each profile.
@@ -100,7 +100,7 @@ When you specify `cpus_per_task`, the worker receives the effective value in
 `SLURM_CPUS_PER_TASK`, including any task override. For GPU jobs use a suitable
 partition and add `gpus=1`. GPU syntax and availability depend on your site. Configure
 the following optional settings directly in `[tool.pytask.ini_options.executors.batch]`,
-above its resources table.
+above its `slurm_resources` table.
 
 - `max_pending = 2` starts with room for two submissions. At each scheduling decision
   the executor can admit up to two jobs beyond those observed running, still respecting
@@ -210,3 +210,15 @@ sensitive task data. Limit environment export when the submitting process has cr
 The backend removes job files after reading a valid result. Inspect and remove
 leftover directories only after confirming that their jobs have stopped.
 ```
+
+## Request resources for individual jobs
+
+Use `@task(resources={"cpus": 4, "memory": "8GiB", "gpus": 1})` to request
+`cpus_per_task`, `memory_per_node` (rounded up to whole MiB) and `gpus`. Zero requests
+omit the corresponding Slurm option. Use either generic requests (including
+`default_resources`) or native settings for each field. Setting both raises an error
+before job submission.
+
+The executor's `resources` table limits aggregate reservations in pytask. Use
+`slurm_resources` for native job defaults such as partition and time limit. Custom
+resource names stay in pytask.

@@ -17,6 +17,7 @@ import cloudpickle
 import pytest
 from pytask import ExecutionStateUnknownError
 from pytask import ExitCode
+from pytask import Mark
 from pytask import Task
 from pytask import TaskExecutionStatus
 from pytask import TaskProgress
@@ -75,7 +76,7 @@ def test_mixed_slurm(tmp_path, monkeypatch):
                 "type": "slurm",
                 "work_dir": str(tmp_path / "job's space"),
                 "poll_interval": 0.02,
-                "resources": {"partitions": "debug", "cpus_per_task": 2},
+                "slurm_resources": {"partitions": "debug", "cpus_per_task": 2},
             },
         },
     )
@@ -159,7 +160,7 @@ def test_controller_retry(tmp_path, monkeypatch):
         {"poll_interval": 0},
         {"result_timeout": -1},
         {"n_workers": True},
-        {"resources": {"script": "invalid"}},
+        {"slurm_resources": {"script": "invalid"}},
     ],
 )
 def test_invalid_options(options):
@@ -220,7 +221,7 @@ def test_live_slurm():
             executors={
                 "batch": {
                     "type": "slurm",
-                    "resources": {"time_limit": "00:05:00", "cpus_per_task": 1},
+                    "slurm_resources": {"time_limit": "00:05:00", "cpus_per_task": 1},
                 }
             },
         )
@@ -277,8 +278,10 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
     client = Mock()
     monkeypatch.setattr(slurm, "import_module", lambda _name: client)
     session = Mock(config={"root": tmp_path})
-    cpu = create_slurm_executor(session, worker=Mock(), resources={"cpus_per_task": 2})
-    gpu = create_slurm_executor(session, worker=Mock(), resources={"gpus": 1})
+    cpu = create_slurm_executor(
+        session, worker=Mock(), slurm_resources={"cpus_per_task": 2}
+    )
+    gpu = create_slurm_executor(session, worker=Mock(), slurm_resources={"gpus": 1})
     assert isinstance(cpu.backend.worker_backend, slurm.SlurmBackend)
     assert isinstance(gpu.backend.worker_backend, slurm.SlurmBackend)
     monitor = cpu.backend.worker_backend.monitor
@@ -771,3 +774,34 @@ def test_restart_checks_all_matches_when_reply_was_lost(tmp_path, monkeypatch):
     }
     with pytest.raises(ExecutionStateUnknownError, match="43"):
         slurm.check_previous_jobs(tmp_path, accounting=False)
+
+
+def test_job_options(tmp_path):
+    task = Task(base_name="queued", path=tmp_path / "task.py", function=json.dumps)
+    task.attributes["_resources"] = {
+        "cpus": 2,
+        "memory": 2**20 + 1,
+        "gpus": 1,
+        "licenses": 4,
+    }
+    defaults = {"partitions": "debug"}
+    assert slurm.job_options(task, defaults) == {
+        "partitions": "debug",
+        "cpus_per_task": 2,
+        "memory_per_node": "2M",
+        "gpus": 1,
+    }
+    assert defaults == {"partitions": "debug"}
+    task.attributes["_resources"] = {"memory": 0, "gpus": 0}
+    assert slurm.job_options(task, {}) == {}
+
+
+@pytest.mark.parametrize("marker", [True, False])
+def test_conflicting_job_options(tmp_path, marker):
+    task = Task(base_name="queued", path=tmp_path / "task.py", function=json.dumps)
+    task.attributes["_resources"] = {"cpus": 4}
+    options = {"cpus_per_task": 8}
+    if marker:
+        task.markers.append(Mark(name="slurm", args=(), kwargs=options))
+    with pytest.raises(ValueError, match="cpus_per_task"):
+        slurm.job_options(task, {} if marker else options)

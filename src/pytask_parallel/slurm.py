@@ -204,6 +204,32 @@ def task_resources(task: PTask) -> dict[str, Any]:
     return dict(marks[0].kwargs)
 
 
+def job_options(task: PTask, defaults: dict[str, Any]) -> dict[str, Any]:
+    """Translate resolved requests before creating job files or contacting Slurm."""
+    options = defaults | task_resources(task)
+    request = task.attributes.get("_resources", {})
+    for resource, option in (
+        ("cpus", "cpus_per_task"),
+        ("memory", "memory_per_node"),
+        ("gpus", "gpus"),
+    ):
+        if resource not in request:
+            continue
+        if option in options:
+            msg = (
+                f"Task {task.name!r} specifies both resource {resource!r} "
+                f"and Slurm option {option!r}. Choose one."
+            )
+            raise ValueError(msg)
+        amount = request[resource]
+        if amount:
+            # Round up to whole MiB. Slurm interprets zero as all memory.
+            options[option] = (
+                f"{(amount + 2**20 - 1) // 2**20}M" if resource == "memory" else amount
+            )
+    return options
+
+
 def _write_record(directory: Path, fields: dict[str, Any]) -> None:
     temporary = directory / "job.tmp"
     temporary.write_text(json.dumps(fields), encoding="utf-8")
@@ -458,7 +484,7 @@ class SlurmBackend:
         )
         if publish:
             publish(TaskProgress(TaskExecutionStatus.STAGING))
-        options = self.options | task_resources(task)
+        options = job_options(task, self.options)
         environment = (
             dict(os.environ)
             if self.export is None

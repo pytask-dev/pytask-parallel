@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 
 def register_executors(config: dict[str, Any]) -> None:
     """Expose the legacy pool builders under their string names."""
+    # Importing pytask discovers this plugin while the executor may still be loading.
+    from pytask_parallel.asyncio_executor import AsyncioExecutor  # noqa: PLC0415
+
+    config["executors"].register("asyncio", AsyncioExecutor)
     for kind in ParallelBackend:
         if kind != ParallelBackend.NONE:
             config["executors"].register(kind.value, partial(ParallelExecutor, kind))

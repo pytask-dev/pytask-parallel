@@ -667,3 +667,108 @@ def test_progress_from_existing_snapshots(tmp_path):
     assert not job.done()
     job.update("CANCELLED", 10)
     assert job.cancelled()
+
+
+def _prior_job(directory, name, number, state="RUNNING"):
+    folder = directory / name
+    folder.mkdir(parents=True)
+    record = {"name": name, "state": state}
+    if number is not None:
+        record["job_id"] = number
+    path = folder / "job.json"
+    path.write_text(json.dumps(record))
+    return path
+
+
+@pytest.mark.parametrize("number", [None, 42])
+def test_restart_checks_before_local_dispatch(tmp_path, monkeypatch, number, capsys):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _: client)
+    record = _prior_job(tmp_path / "jobs", "old", number, "SUBMITTING")
+    client.Jobs.load.return_value = {42: SimpleNamespace(name="old", state="RUNNING")}
+    (tmp_path / "task_case.py").write_text("""
+from pathlib import Path
+from pytask import task
+
+@task(executor="local")
+def task_prepare(produces=Path("source")):
+    produces.touch()
+
+@task(executor="batch")
+def task_fit(data=Path("source")): pass
+""")
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        executors={
+            "local": {"type": "threads", "n_workers": 1},
+            "batch": {"type": "slurm", "work_dir": str(tmp_path / "jobs")},
+        },
+    )
+    assert session.exit_code == ExitCode.FAILED
+    assert "Earlier Slurm job 42" in capsys.readouterr().out
+    assert not (tmp_path / "source").exists()
+    assert record.exists()
+    client.JobSubmitDescription.assert_not_called()
+    client.Job.assert_not_called()
+
+
+def test_restart_checks_history_in_bulk(tmp_path, monkeypatch):
+    client, db = Mock(), Mock()
+    modules = {"pyslurm": client, "pyslurm.db": db}
+    monkeypatch.setattr(slurm, "import_module", modules.__getitem__)
+    _prior_job(tmp_path, "one", 1)
+    _prior_job(tmp_path, "two", 2)
+    _prior_job(tmp_path, "three", 3)
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="one", state="COMPLETED"),
+        2: SimpleNamespace(name="unrelated", state="RUNNING"),
+    }
+    db.Jobs.load.return_value = {
+        2: SimpleNamespace(name="two", state="FAILED"),
+        3: SimpleNamespace(name="three", state="CANCELLED"),
+    }
+    slurm.check_previous_jobs(tmp_path, accounting=True)
+    client.Jobs.load.assert_called_once_with()
+    assert set(db.JobFilter.call_args.kwargs["ids"]) == {2, 3}
+    db.Jobs.load.assert_called_once()
+    client.Job.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["missing", "recycled", "offline", "corrupt"])
+def test_restart_requires_terminal_evidence(tmp_path, monkeypatch, failure):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _: client)
+    path = _prior_job(tmp_path, "original", 42)
+    client.Jobs.load.return_value = {}
+    if failure == "offline":
+        client.Jobs.load.side_effect = ConnectionError
+    elif failure == "recycled":
+        client.Jobs.load.return_value = {
+            42: SimpleNamespace(name="other", state="COMPLETED")
+        }
+    elif failure == "corrupt":
+        path.write_text("{")
+    with pytest.raises(ExecutionStateUnknownError):
+        slurm.check_previous_jobs(tmp_path, accounting=False)
+    assert path.exists()
+
+
+def test_terminal_records_need_no_controller(tmp_path, monkeypatch):
+    load = Mock()
+    monkeypatch.setattr(slurm, "import_module", load)
+    _prior_job(tmp_path, "old", 3, "TIMEOUT")
+    slurm.check_previous_jobs(tmp_path, accounting=True)
+    load.assert_not_called()
+
+
+def test_restart_checks_all_matches_when_reply_was_lost(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _: client)
+    _prior_job(tmp_path, "same", None, "SUBMITTING")
+    client.Jobs.load.return_value = {
+        42: SimpleNamespace(name="same", state="COMPLETED"),
+        43: SimpleNamespace(name="same", state="PENDING"),
+    }
+    with pytest.raises(ExecutionStateUnknownError, match="43"):
+        slurm.check_previous_jobs(tmp_path, accounting=False)

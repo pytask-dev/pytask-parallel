@@ -162,6 +162,28 @@ Avoid editing inputs or project code while jobs are queued. Workers read shared 
 when they run, possibly long after pytask checked those files. Write job files outside
 directories that your tasks scan for inputs.
 
+## Restart after an interruption
+
+Before dispatching any tasks, including local tasks, pytask checks prior job records in
+each configured Slurm `work_dir`. Give each project a private directory on the same
+cluster and keep that path stable between builds. A job that is still active or whose
+termination cannot be verified blocks the build. The message identifies the first
+conflicting record.
+
+1. Check the job name and ID using the commands above. Wait for active jobs to finish or
+   cancel them after verifying ownership. Allow time for cancellation to complete.
+1. If the controller has purged a record, `accounting = true` lets pytask check
+   historical states for jobs with known IDs. Use the same accounting setting for
+   profiles sharing a directory.
+1. If pytask still cannot verify the job, confirm independently that it has stopped
+   before moving its entire job directory outside `work_dir`. Keep the files private.
+1. Run pytask again. Tasks can run again even if a previous worker wrote outputs. Check
+   for external side effects before restarting.
+
+The check uses existing records. It cannot protect builds that start simultaneously
+before either writes a record, jobs in a different directory, or missing records. Run
+one coordinator at a time. Pytask does not resume or cancel earlier jobs.
+
 ## Diagnose a failed build
 
 Use `squeue -u "$USER"` to check pending jobs and `sacct -j JOB_ID` for historical

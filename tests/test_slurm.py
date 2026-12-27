@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from textwrap import dedent
 from threading import Event
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import cloudpickle
@@ -56,8 +57,8 @@ def test_mixed_slurm(tmp_path, monkeypatch):
         def task_start(produces=Path("source")):
             produces.write_text("start")
 
-        @mark.slurm(cpus_per_task=3)
-        @task(executor="batch")
+        @mark.slurm(time_limit="00:02:00")
+        @task(executor="batch",resources={"cpus":3})
         def task_batch(source=Path("source"), produces=Path("out")):
             print("compute")
             produces.write_text(source.read_text()+" batch")
@@ -76,7 +77,8 @@ def test_mixed_slurm(tmp_path, monkeypatch):
                 "type": "slurm",
                 "work_dir": str(tmp_path / "job's space"),
                 "poll_interval": 0.02,
-                "slurm_resources": {"partitions": "debug", "cpus_per_task": 2},
+                "partitions": "debug",
+                "default_resources": {"cpus": 2},
             },
         },
     )
@@ -221,7 +223,8 @@ def test_live_slurm():
             executors={
                 "batch": {
                     "type": "slurm",
-                    "slurm_resources": {"time_limit": "00:05:00", "cpus_per_task": 1},
+                    "time_limit": "00:05:00",
+                    "default_resources": {"cpus": 1},
                 }
             },
         )
@@ -278,10 +281,8 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
     client = Mock()
     monkeypatch.setattr(slurm, "import_module", lambda _name: client)
     session = Mock(config={"root": tmp_path})
-    cpu = create_slurm_executor(
-        session, worker=Mock(), slurm_resources={"cpus_per_task": 2}
-    )
-    gpu = create_slurm_executor(session, worker=Mock(), slurm_resources={"gpus": 1})
+    cpu = create_slurm_executor(session, worker=Mock(), partitions="cpu")
+    gpu = create_slurm_executor(session, worker=Mock(), partitions="gpu")
     assert isinstance(cpu.backend.worker_backend, slurm.SlurmBackend)
     assert isinstance(gpu.backend.worker_backend, slurm.SlurmBackend)
     monitor = cpu.backend.worker_backend.monitor
@@ -796,12 +797,23 @@ def test_job_options(tmp_path):
     assert slurm.job_options(task, {}) == {}
 
 
-@pytest.mark.parametrize("marker", [True, False])
-def test_conflicting_job_options(tmp_path, marker):
+@pytest.mark.parametrize(
+    "key", ["cpus_per_task", "memory_per_node", "gpus", "cpus", "memory"]
+)
+def test_native_resource_rejected_even_without_generic_request(tmp_path, key):
     task = Task(base_name="queued", path=tmp_path / "task.py", function=json.dumps)
-    task.attributes["_resources"] = {"cpus": 4}
-    options = {"cpus_per_task": 8}
-    if marker:
-        task.markers.append(Mark(name="slurm", args=(), kwargs=options))
-    with pytest.raises(ValueError, match="cpus_per_task"):
-        slurm.job_options(task, {} if marker else options)
+    task.markers.append(Mark(name="slurm", args=(), kwargs={key: 1}))
+    with pytest.raises(ValueError, match="default_resources"):
+        slurm.job_options(task, {})
+    options: dict[str, Any] = {key: 1}
+    with pytest.raises(ValueError, match="default_resources"):
+        create_slurm_executor(Mock(), worker=Mock(), **options)
+
+
+def test_native_override(tmp_path):
+    task = Task(base_name="queued", path=tmp_path / "task.py", function=json.dumps)
+    task.markers.append(Mark(name="slurm", args=(), kwargs={"partitions": "long"}))
+    assert slurm.job_options(task, {"partitions": "short", "account": "research"}) == {
+        "partitions": "long",
+        "account": "research",
+    }

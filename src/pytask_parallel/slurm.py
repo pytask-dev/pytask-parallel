@@ -28,6 +28,7 @@ from pytask import TaskExecutionStatus
 from pytask import TaskProgress
 from pytask import TaskResult
 from pytask import console
+from pytask import get_task_resources
 
 from pytask_parallel.utils import prepare_task_for_serialization
 
@@ -169,27 +170,23 @@ def _history(missing: dict[int, str]) -> dict[int, str]:
         return {}
 
 
-def validate_resources(resources: dict[str, Any] | None) -> None:
-    """Restrict overrides to resource fields owned by the user."""
-    allowed = {
-        "partitions",
-        "account",
-        "qos",
-        "time_limit",
-        "memory_per_node",
-        "cpus_per_task",
-        "gpus",
-    }
-    if resources is not None and (
-        not isinstance(resources, dict) or resources.keys() - allowed
-    ):
-        msg = f"Expected a Slurm resources table with keys from {sorted(allowed)}."
+_FIELDS = {"cpus": "cpus_per_task", "memory": "memory_per_node", "gpus": "gpus"}
+
+
+def validate_job_options(options: dict[str, Any]) -> None:
+    """Keep resource declarations visible to the scheduler."""
+    allowed = {"partitions", "account", "qos", "time_limit"}
+    for resource, field in _FIELDS.items():
+        for key in (resource, field):
+            if key in options:
+                msg = (
+                    f"Slurm option {key!r} bypasses scheduling. "
+                    f"Set {resource!r} in task resources or default_resources."
+                )
+                raise ValueError(msg)
+    if unknown := options.keys() - allowed:
+        msg = f"Unknown Slurm options {sorted(unknown)}. Expected {sorted(allowed)}."
         raise ValueError(msg)
-    if resources and "cpus_per_task" in resources:
-        cpus = resources["cpus_per_task"]
-        if type(cpus) is not int or cpus < 1:
-            msg = "Slurm cpus_per_task must be a positive integer."
-            raise ValueError(msg)
 
 
 def task_resources(task: PTask) -> dict[str, Any]:
@@ -200,29 +197,16 @@ def task_resources(task: PTask) -> dict[str, Any]:
     if len(marks) > 1 or marks[0].args:
         msg = "Use a single Slurm marker with keyword arguments."
         raise ValueError(msg)
-    validate_resources(marks[0].kwargs)
+    validate_job_options(marks[0].kwargs)
     return dict(marks[0].kwargs)
 
 
 def job_options(task: PTask, defaults: dict[str, Any]) -> dict[str, Any]:
     """Translate resolved requests before creating job files or contacting Slurm."""
     options = defaults | task_resources(task)
-    request = task.attributes.get("_resources", {})
-    for resource, option in (
-        ("cpus", "cpus_per_task"),
-        ("memory", "memory_per_node"),
-        ("gpus", "gpus"),
-    ):
-        if resource not in request:
-            continue
-        if option in options:
-            msg = (
-                f"Task {task.name!r} specifies both resource {resource!r} "
-                f"and Slurm option {option!r}. Choose one."
-            )
-            raise ValueError(msg)
-        amount = request[resource]
-        if amount:
+    request = get_task_resources(task)
+    for resource, option in _FIELDS.items():
+        if amount := request.get(resource):
             # Round up to whole MiB. Slurm interprets zero as all memory.
             options[option] = (
                 f"{(amount + 2**20 - 1) // 2**20}M" if resource == "memory" else amount

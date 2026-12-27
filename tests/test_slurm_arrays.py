@@ -59,14 +59,16 @@ def _task(name, *markers):
 def test_compatible_runs_only(tmp_path, controller):
     executor = ArrayExecutor(tmp_path, TaskWorker(), 6)
     first = SimpleNamespace(name="try_first")
-    cpu = SimpleNamespace(name="slurm", args=(), kwargs={"cpus_per_task": 2})
+    d, e = _task("d"), _task("e")
+    for task in (d, e):
+        task.attributes["_resources"] = {"cpus": 2}
     jobs = executor.submit_many(
         [
             _task("a", first),
             _task("b", first),
             _task("c"),
-            _task("d", cpu),
-            _task("e", cpu),
+            d,
+            e,
             _task("f"),
         ]
     )

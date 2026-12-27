@@ -28,7 +28,7 @@ interpreter directly, without activating a shell profile or staging files.
 ## Submit your first task
 
 Save this configuration in `pyproject.toml`. Replace `debug` with a partition you can
-use. Add an `account` under `slurm_resources` if your site requires one.
+use. Add an `account` on the executor if your site requires one.
 
 ```toml
 [tool.pytask.ini_options.experimental]
@@ -40,12 +40,9 @@ n_workers = 2
 poll_interval = 10
 result_timeout = 300
 work_dir = ".pytask/slurm"
-
-[tool.pytask.ini_options.executors.batch.slurm_resources]
 partitions = "debug"
 time_limit = "00:05:00"
-cpus_per_task = 1
-memory_per_node = "256M"
+default_resources = { cpus = 1, memory = "256MiB" }
 ```
 
 Save the following as `task_demo.py`.
@@ -70,10 +67,8 @@ Run `pytask` from the project directory without `-n` or `--parallel-backend`. Ch
 - `n_workers` limits outstanding jobs on this executor, including queued jobs. The
   default is four. Each job runs one Python task. Requesting multiple CPUs only helps if
   your code can use them.
-- `slurm_resources` accepts PySlurm's `partitions`, `account`, `qos`, `time_limit`,
-  `cpus_per_task`, `memory_per_node` and `gpus` options. Omit the table to use PySlurm
-  and site defaults. Create another named executor for a different profile and select it
-  with the task decorator. Limits apply separately to each profile.
+- Set `partitions`, `account`, `qos` and `time_limit` directly on the executor. Use
+  `default_resources` for per-job CPU, GPU and memory defaults.
 - `poll_interval` defaults to ten seconds. Executors with the same interval share one
   controller query per poll within a build. Once Slurm confirms completion, the monitor
   checks only the result file for that job. Respect your site's polling guidelines,
@@ -91,16 +86,14 @@ profile for that submission only. It does not select the executor.
 from pytask import mark, task
 
 
-@task(executor="batch")
-@mark.slurm(cpus_per_task=4, memory_per_node="8G")
+@task(executor="batch", resources={"cpus": 4, "memory": "8GiB"})
+@mark.slurm(time_limit="01:00:00")
 def task_fit(): ...
 ```
 
-When you specify `cpus_per_task`, the worker receives the effective value in
-`SLURM_CPUS_PER_TASK`, including any task override. For GPU jobs use a suitable
-partition and add `gpus=1`. GPU syntax and availability depend on your site. Configure
-the following optional settings directly in `[tool.pytask.ini_options.executors.batch]`,
-above its `slurm_resources` table.
+The worker receives the requested CPU count in `SLURM_CPUS_PER_TASK`. For GPU jobs use a
+suitable partition and add `"gpus": 1` to the task request. Configure the following
+optional settings directly on the executor.
 
 - `max_pending = 2` starts with room for two submissions. At each scheduling decision
   the executor can admit up to two jobs beyond those observed running, still respecting
@@ -211,14 +204,16 @@ The backend removes job files after reading a valid result. Inspect and remove
 leftover directories only after confirming that their jobs have stopped.
 ```
 
-## Request resources for individual jobs
+## Resource accounting and migration
 
-Use `@task(resources={"cpus": 4, "memory": "8GiB", "gpus": 1})` to request
-`cpus_per_task`, `memory_per_node` (rounded up to whole MiB) and `gpus`. Zero requests
-omit the corresponding Slurm option. Use either generic requests (including
-`default_resources`) or native settings for each field. Setting both raises an error
-before job submission.
+The scheduler reserves the requested quantities. Slurm receives `cpus_per_task`,
+`memory_per_node` rounded up to whole MiB, and `gpus`. Rounding only affects the job
+submission. Zero omits the option. Custom resources stay in pytask.
 
-The executor's `resources` table limits aggregate reservations in pytask. Use
-`slurm_resources` for native job defaults such as partition and time limit. Custom
-resource names stay in pytask.
+When upgrading experimental configurations, move job options out of the old `resources`
+or `slurm_resources` table. Move CPU, memory and GPU settings to `default_resources`
+using `cpus`, `memory` and `gpus`. Move partition, account, QoS and time limit to the
+executor itself. Replace resource markers with `@task(resources=...)`. The executor's
+`resources` table now limits aggregate reservations. For example,
+`resources = { gpus = 1 }` limits the total to one GPU. Use
+`default_resources = { gpus = 1 }` to request one GPU per job.

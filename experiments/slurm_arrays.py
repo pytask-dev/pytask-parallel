@@ -24,7 +24,7 @@ from pytask import Capacity
 from pytask import ExecutionStateUnknownError
 
 from pytask_parallel.slurm import SlurmJob
-from pytask_parallel.slurm import task_resources
+from pytask_parallel.slurm import job_options
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
@@ -42,7 +42,7 @@ class Element(SlurmJob):
 
     def __init__(self, client: ModuleType, root: Path, task: PTask) -> None:
         super().__init__(client, 0, Path(mkdtemp(dir=root)))
-        self.options = task_resources(task)
+        self.options = job_options(task, {})
         self.priority = tuple(
             m.name for m in task.markers if m.name in ("try_first", "try_last")
         )

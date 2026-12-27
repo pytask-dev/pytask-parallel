@@ -37,7 +37,7 @@ from pytask_parallel.remote import OrchestratedBackend
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.slurm import check_previous_jobs
-from pytask_parallel.slurm import validate_resources
+from pytask_parallel.slurm import validate_job_options
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
@@ -462,13 +462,13 @@ def create_slurm_executor(  # noqa: PLR0913
     poll_interval: float = 10,
     result_timeout: float = 300,
     work_dir: str = ".pytask/slurm",
-    slurm_resources: dict[str, Any] | None = None,
     accounting: bool = False,
     max_pending: int | None = None,
     notify_capacity_changed: Callable[[], None] | None = None,
     report_progress: Callable[[str, TaskProgress], None] | None = None,
     export: list[str] | None = None,
     launcher: list[str] | None = None,
+    **job_defaults: object,
 ) -> Executor[OrchestratedBackend]:
     """Bind a named Slurm resource profile to a shared-filesystem worker."""
     if type(n_workers) is not int or n_workers <= 0:
@@ -483,7 +483,7 @@ def create_slurm_executor(  # noqa: PLR0913
     if max_pending is not None and (type(max_pending) is not int or max_pending < 1):
         msg = "Slurm max_pending must be a positive integer."
         raise ValueError(msg)
-    validate_resources(slurm_resources)
+    validate_job_options(job_defaults)
     for value in (export, launcher):
         if value is not None and (
             not isinstance(value, list)
@@ -505,7 +505,7 @@ def create_slurm_executor(  # noqa: PLR0913
     backend = SlurmBackend(
         worker,
         directory,
-        slurm_resources or {},
+        job_defaults,
         monitors[poll_interval],
         result_timeout,
         accounting=accounting,

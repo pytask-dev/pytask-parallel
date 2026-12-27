@@ -6,16 +6,13 @@ import asyncio
 import inspect
 from concurrent.futures import Future
 from concurrent.futures import wait
-from contextvars import copy_context
 from threading import Thread
 from typing import TYPE_CHECKING
 
 from pytask import Capacity
 from pytask import Resources
 from pytask import TaskResult
-from pytask import collect_task_products
-from pytask import invoke_task_async
-from pytask import load_task_arguments
+from pytask import TaskWorker
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -69,7 +66,14 @@ class _AsyncFuture(Future[TaskResult]):
 class AsyncioExecutor:
     """The coordinator owns submissions. Only task bodies run on the loop."""
 
-    def __init__(self, _session: Session, *, n_workers: int = 100) -> None:
+    def __init__(
+        self,
+        _session: Session,
+        *,
+        worker: TaskWorker | None = None,
+        n_workers: int = 100,
+    ) -> None:
+        self.worker = worker or TaskWorker(shared_memory=True, exclusive_process=False)
         self.limit = n_workers
         self.pending: set[Future[TaskResult]] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -90,7 +94,6 @@ class AsyncioExecutor:
                 "only async functions. Choose a threads or processes executor."
             )
             raise TypeError(msg)
-        kwargs = load_task_arguments(task)
         if self.loop is None:
             self.loop = asyncio.new_event_loop()
             self.thread = Thread(
@@ -98,34 +101,7 @@ class AsyncioExecutor:
             )
             self.thread.start()
 
-        async def run() -> TaskResult:
-            try:
-                out = await invoke_task_async(task, kwargs)
-                # Await a Future directly. A child Task would re-raise SystemExit
-                # or KeyboardInterrupt on the loop before this handler can catch it.
-                write = asyncio.get_running_loop().run_in_executor(
-                    None, copy_context().run, collect_task_products, task, out
-                )
-                try:
-                    await asyncio.shield(write)
-                except asyncio.CancelledError:
-                    # Cancelling the coroutine cannot stop a thread writing products.
-                    # Report its actual outcome to the coordinator during shutdown.
-                    await write
-            except (SystemExit, KeyboardInterrupt) as error:
-                # A task must not stop the shared event loop.
-                exc_info = (type(error), error, error.__traceback__)
-            else:
-                exc_info = None
-            return TaskResult(
-                carry_over_products=None,
-                warning_reports=[],
-                exc_info=exc_info,
-                stdout="",
-                stderr="",
-            )
-
-        future = _AsyncFuture(self.loop, run())
+        future = _AsyncFuture(self.loop, self.worker.run_async(task))
         self.pending.add(future)
         return future
 

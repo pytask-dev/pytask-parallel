@@ -108,7 +108,7 @@ def test_cancellation_and_capacity():
     executor = AsyncioExecutor(Mock(), n_workers=1)
     assert executor.capacity().total.n_workers == 1
     assert executor.thread is None
-    task = Mock(function=hold, execute=hold, depends_on={}, produces={})
+    task = Mock(markers=[], function=hold, execute=hold, depends_on={}, produces={})
     future = executor.submit(task)
     try:
         assert started.wait(timeout=10)
@@ -155,7 +155,7 @@ def test_task_cannot_stop_shared_loop(error):
         raise error
 
     executor = AsyncioExecutor(Mock(), n_workers=1)
-    task = Mock(function=fail, execute=fail, depends_on={}, produces={})
+    task = Mock(markers=[], function=fail, execute=fail, depends_on={}, produces={})
     try:
         for _ in range(2):
             assert executor.capacity().available.n_workers == 1
@@ -214,7 +214,7 @@ def test_coroutine_can_finish_after_cancel_request():
             await asyncio.sleep(0)
 
     executor = AsyncioExecutor(Mock(), n_workers=1)
-    task = Mock(function=finish, execute=finish, depends_on={}, produces={})
+    task = Mock(markers=[], function=finish, execute=finish, depends_on={}, produces={})
     future = executor.submit(task)
     try:
         assert started.wait(timeout=5)
@@ -226,24 +226,27 @@ def test_coroutine_can_finish_after_cancel_request():
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_cancel_during_product_write_preserves_outcome(monkeypatch, fail):
+def test_cancel_during_product_write_preserves_outcome(fail):
     started = Event()
     release = Event()
 
     async def compute():
         return 42
 
-    def save(_task, value):
-        assert value == 42
-        started.set()
-        assert release.wait(timeout=10)
-        if fail:
-            msg = "write failed"
-            raise OSError(msg)
+    class BlockingProduct(PythonNode):
+        def save(self, value):
+            started.set()
+            assert release.wait(timeout=10)
+            if fail:
+                msg = "write failed"
+                raise OSError(msg)
+            super().save(value)
 
-    monkeypatch.setattr("pytask_parallel.asyncio_executor.collect_task_products", save)
+    output = BlockingProduct()
     executor = AsyncioExecutor(Mock(), n_workers=1)
-    task = Mock(function=compute, execute=compute, depends_on={}, produces={})
+    task = TaskWithoutPath(
+        name="compute", function=compute, produces={"return": output}
+    )
     future = executor.submit(task)
     try:
         assert started.wait(timeout=5)
@@ -251,11 +254,14 @@ def test_cancel_during_product_write_preserves_outcome(monkeypatch, fail):
         # Process the cancellation request while the writer is still blocked.
         assert executor.loop is not None
         executor.loop.call_soon_threadsafe(release.set)
+        result = future.result(timeout=5)
         if fail:
-            with pytest.raises(OSError, match="write failed"):
-                future.result(timeout=5)
+            assert result.exc_info is not None
+            assert isinstance(result.exc_info[1], OSError)
+            assert str(result.exc_info[1]) == "write failed"
         else:
-            assert future.result(timeout=5).exc_info is None
+            assert result.exc_info is None
+            assert output.load() == 42
     finally:
         release.set()
         executor.shutdown()
@@ -305,3 +311,39 @@ def _check_product_error(error):
         executor.shutdown()
     assert executor.thread is not None
     assert not executor.thread.is_alive()
+
+
+def test_output_isolated_across_routes(tmp_path):
+    (tmp_path / "task_mix.py").write_text("""
+import asyncio
+import sys
+from threading import Barrier
+
+barrier = Barrier(3, timeout=10)
+
+async def task_a():
+    print("first")
+    await asyncio.to_thread(barrier.wait)
+    print("error", file=sys.stderr)
+    raise ValueError
+
+async def task_b():
+    print("second")
+    await asyncio.to_thread(barrier.wait)
+
+def task_c():
+    print("thread")
+    barrier.wait()
+""")
+    session = build(
+        paths=tmp_path, experimental=OPT, parallel_backend="asyncio", n_workers=2
+    )
+    assert session.exit_code == ExitCode.FAILED
+    sections = {
+        task.name.split("::")[-1]: task.report_sections for task in session.tasks
+    }
+    assert sections == {
+        "task_a": [("call", "stdout", "first\n"), ("call", "stderr", "error\n")],
+        "task_b": [("call", "stdout", "second\n")],
+        "task_c": [("call", "stdout", "thread\n")],
+    }

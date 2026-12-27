@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from concurrent.futures import Future
 from textwrap import dedent
 from unittest.mock import Mock
@@ -167,3 +168,47 @@ def test_cancel_distributed_job():
         assert future.cancel()
         assert source.cancelled()
         assert future.cancelled()
+
+
+@pytest.mark.parametrize("backend", ["threads", "asyncio"])
+def test_shared_warning_filters(tmp_path, backend):
+    keyword = "async " if backend == "asyncio" else ""
+    (tmp_path / "task_warning.py").write_text(f"""
+from pytask import mark
+import warnings
+
+@mark.filterwarnings("always::UserWarning")
+{keyword}def task_warn():
+    warnings.warn("individual")
+""")
+    session = build(
+        paths=tmp_path, experimental=OPT_IN, parallel_backend=backend, n_workers=2
+    )
+    if getattr(sys.flags, "context_aware_warnings", False):
+        assert session.exit_code == ExitCode.OK
+        assert any("individual" in w.message for w in session.warnings)
+    else:
+        assert session.exit_code == ExitCode.FAILED
+        info = session.execution_reports[0].exc_info
+        assert info is not None
+        assert "context_aware_warnings=1" in str(info[1])
+
+
+def test_shared_global_filter(tmp_path):
+    (tmp_path / "task_warning.py").write_text("""
+import warnings
+
+def task_warn():
+    warnings.warn("global")
+""")
+    session = build(
+        paths=tmp_path,
+        experimental=OPT_IN,
+        parallel_backend="threads",
+        n_workers=2,
+        filterwarnings=["error:global"],
+    )
+    assert session.exit_code == ExitCode.FAILED
+    info = session.execution_reports[0].exc_info
+    assert info is not None
+    assert info[0] is UserWarning

@@ -21,13 +21,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from pytask import Capacity
     from pytask import PTask
     from pytask import TaskResult
 
     from pytask_parallel.event_loop import EventLoopRunner
     from pytask_parallel.transport import Restoration
     from pytask_parallel.transport import Transport
+
+from pytask import Capacity
 
 from pytask_parallel.transport import stage_task
 
@@ -90,7 +91,9 @@ class Executor(Generic[_B]):
     def capacity(self) -> Capacity:
         """Report the admission ceiling including outstanding submissions."""
         self._pending = {f for f in self._pending if not f.done()}
-        return self.admission() if callable(self.admission) else self.admission
+        return (
+            self.admission if isinstance(self.admission, Capacity) else self.admission()
+        )
 
     def submit(self, task: PTask) -> Future[TaskResult]:
         """Track the whole submission against this route."""

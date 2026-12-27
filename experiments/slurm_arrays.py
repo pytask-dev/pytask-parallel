@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING
 import cloudpickle
 from pytask import Capacity
 from pytask import ExecutionStateUnknownError
-from pytask import Resources
 
 from pytask_parallel.slurm import SlurmJob
 from pytask_parallel.slurm import task_resources
@@ -119,7 +118,7 @@ class ArrayExecutor:
     def capacity(self) -> Capacity:
         """Count buffered elements against the same budget as submitted jobs."""
         self.pending = {job for job in self.pending if not job.done()}
-        return Capacity(Resources(self.size), Resources(self.size - len(self.pending)))
+        return Capacity.fixed(self.size)
 
     def _stage(self, task: PTask) -> Element:
         job = Element(self.client, self.root, task)

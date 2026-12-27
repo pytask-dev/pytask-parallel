@@ -122,6 +122,17 @@ above its resources table.
 
 ## Monitor jobs
 
+Use `pytask` in an interactive terminal to see the latest observed state and Slurm
+job ID. Use `pytask -v 2` to include pending reasons such as `Resources` or `Priority`
+when Slurm supplies them. A queued job is waiting for Slurm. A job marked
+`retrieving` has completed and pytask is collecting its result.
+
+The display uses the existing polling interval. Brief states can pass between polls.
+Changing state keeps the elapsed timer running, so the time includes queueing.
+When using `pytask.build()`, read `report.progress.external_id` from a task's
+execution report if `report.progress` is available. Use `report.outcome` for the
+final result.
+
 Look for `job.json` in each job directory under `work_dir`. For example, from the
 project root with the default configuration, run
 

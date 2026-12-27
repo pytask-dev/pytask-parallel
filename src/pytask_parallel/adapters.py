@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from distributed import Client
     from pytask import PTask
     from pytask import Session
+    from pytask import TaskProgress
     from pytask import TaskResult
     from pytask import TaskWorker
 
@@ -70,6 +71,7 @@ def register_executors(config: dict[str, Any]) -> None:
     config["executors"].register(
         "slurm",
         create_slurm_executor,
+        progress_notifications=True,
         shared_memory=False,
         exclusive_process=True,
     )
@@ -446,6 +448,7 @@ def create_slurm_executor(  # noqa: PLR0913
     accounting: bool = False,
     max_pending: int | None = None,
     notify_capacity_changed: Callable[[], None] | None = None,
+    report_progress: Callable[[str, TaskProgress], None] | None = None,
     export: list[str] | None = None,
     launcher: list[str] | None = None,
 ) -> OrchestratedExecutor:
@@ -484,6 +487,7 @@ def create_slurm_executor(  # noqa: PLR0913
         monitors[poll_interval],
         result_timeout,
         accounting=accounting,
+        report_progress=report_progress,
         notify_capacity_changed=notify_capacity_changed
         if max_pending is not None and max_pending < n_workers
         else None,

@@ -10,6 +10,7 @@ import shutil
 import sys
 from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from tempfile import mkdtemp
@@ -24,6 +25,8 @@ import cloudpickle
 from pytask import Capacity
 from pytask import ExecutionStateUnknownError
 from pytask import Resources
+from pytask import TaskExecutionStatus
+from pytask import TaskProgress
 from pytask import TaskResult
 
 from pytask_parallel.remote import OrchestratedExecutor
@@ -38,6 +41,12 @@ if TYPE_CHECKING:
 
 # Serialize native calls even across multiple named executors.
 _RPC = Lock()
+_PROGRESS = {
+    "SUBMITTED": TaskExecutionStatus.SUBMITTED,
+    "PENDING": TaskExecutionStatus.QUEUED,
+    "RUNNING": TaskExecutionStatus.RUNNING,
+    "COMPLETED": TaskExecutionStatus.RETRIEVING,
+}
 _FAILURES = {
     "BOOT_FAIL",
     "DEADLINE",
@@ -102,12 +111,24 @@ class SlurmJob(Future[TaskResult]):
         self.running_ids: set[int] | None = None
         self.notify_capacity_changed: Callable[[], None] | None = None
         self.record: dict[str, Any] = {}
+        self.publish: Callable[[TaskProgress], None] | None = None
         self.requested = False
         self.completed = False
         self.outage_since: float | None = None
         self.number = number
         self.directory = directory
         self.missing_since: float | None = None
+
+    def report_state(self, state: str, reason: str | None = None) -> None:
+        """Publish the latest observation without querying the controller."""
+        if self.publish is None or state in _FAILURES:
+            return
+        status = _PROGRESS.get(state, TaskExecutionStatus.PENDING)
+        if self.requested and state != "COMPLETED":
+            status = TaskExecutionStatus.CANCELLING
+        elif state not in _PROGRESS:
+            reason = state
+        self.publish(TaskProgress(status, str(self.number), reason))
 
     def record_state(self, **fields: object) -> None:
         """Publish changes without depending on the diagnostic file for scheduling."""
@@ -132,6 +153,7 @@ class SlurmJob(Future[TaskResult]):
                     raise RuntimeError(msg)
                 self.client.Job(self.number).cancel()
                 self.requested = True
+                self.report_state("CANCELLING")
         return self.cancelled()
 
     def observe(self, state: str | None) -> None:
@@ -148,6 +170,8 @@ class SlurmJob(Future[TaskResult]):
     def update(self, state: str | None, grace: float) -> None:
         """Allow for delayed result visibility and purged controller records."""
         self.observe(state)
+        reason = self.record.get("reason") if state == "PENDING" else None
+        self.report_state(state or "UNKNOWN", str(reason) if reason else None)
         self.outage_since = None
         if state == "CANCELLED" and self.requested:
             super().cancel()
@@ -184,6 +208,7 @@ class SlurmJob(Future[TaskResult]):
     def unavailable(self, error: Exception, grace: float) -> None:
         """Retry transient controller failures without losing ownership."""
         self.observe(None)
+        self.report_state("Controller unavailable")
         now = monotonic()
         if self.outage_since is None:
             self.outage_since = now
@@ -311,10 +336,12 @@ class SlurmBackend:
         *,
         accounting: bool = False,
         notify_capacity_changed: Callable[[], None] | None = None,
+        report_progress: Callable[[str, TaskProgress], None] | None = None,
         export: list[str] | None = None,
         launcher: list[str] | None = None,
     ) -> None:
         self.accounting = accounting
+        self.report_progress = report_progress
         self.notify_capacity_changed = notify_capacity_changed
         self.export = export
         self.launcher = launcher or []
@@ -333,6 +360,13 @@ class SlurmBackend:
 
     def submit(self, task: PTask, argument: PTask) -> Future[TaskResult]:
         """Serialize before submission so compute nodes never read partial input."""
+        publish = (
+            partial(self.report_progress, task.signature)
+            if self.report_progress
+            else None
+        )
+        if publish:
+            publish(TaskProgress(TaskExecutionStatus.STAGING))
         options = self.options | task_resources(task)
         environment = (
             dict(os.environ)
@@ -386,6 +420,8 @@ class SlurmBackend:
                 )
                 raise ExecutionStateUnknownError(msg) from error
         job = SlurmJob(self.monitor.client, number, directory)
+        job.publish = publish
+        job.report_state("SUBMITTED")
         job.running_ids = self.running_ids
         job.notify_capacity_changed = self.notify_capacity_changed
         job.accounting = self.accounting

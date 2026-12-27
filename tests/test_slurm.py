@@ -18,6 +18,8 @@ import pytest
 from pytask import ExecutionStateUnknownError
 from pytask import ExitCode
 from pytask import Task
+from pytask import TaskExecutionStatus
+from pytask import TaskProgress
 from pytask import TaskResult
 from pytask import TaskWorker
 from pytask import build
@@ -79,6 +81,10 @@ def test_mixed_slurm(tmp_path, monkeypatch):
     )
     assert session.exit_code == ExitCode.OK
     assert (tmp_path / "final").read_text() == "start batch end"
+    first, batch, last = session.execution_reports
+    assert first.progress is last.progress is None
+    assert batch.progress == TaskProgress(TaskExecutionStatus.RETRIEVING, "7")
+    client.Jobs.load.assert_called_once_with()
     assert options["partitions"] == "debug"
     assert options["environment"]["PATH"] == os.environ["PATH"]
     assert options["cpus_per_task"] == 3
@@ -221,6 +227,9 @@ def test_live_slurm():
         assert session.exit_code == ExitCode.OK
         number, name = (root / "job.txt").read_text().split(" ", 1)
         assert number.isdigit()
+        progress = session.execution_reports[0].progress
+        assert progress is not None
+        assert progress.external_id == number
         assert name.startswith("pytask-")
         if os.environ.get("PYTASK_SLURM_TEST_ACCOUNTING") == "1":
             _check_accounting(root, int(number), name)
@@ -631,3 +640,30 @@ def task_b(): pass
     error = session.execution_reports[0].exc_info
     assert error is not None
     assert isinstance(error[1], ExecutionStateUnknownError) == (scenario != "failed")
+
+
+def test_progress_from_existing_snapshots(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    job = SlurmJob(client, 731, tmp_path)
+    job.record = {"name": "fit"}
+    observations = []
+    job.publish = observations.append
+    monitor.jobs[731] = (job, 10)
+    for state in ("PENDING", "RUNNING"):
+        client.Jobs.load.return_value = {
+            731: SimpleNamespace(name="fit", state=state, state_reason="Resources")
+        }
+        monitor.poll()
+    assert client.Jobs.load.call_count == 2
+    assert observations == [
+        TaskProgress(TaskExecutionStatus.QUEUED, "731", "Resources"),
+        TaskProgress(TaskExecutionStatus.RUNNING, "731"),
+    ]
+    assert not job.done()
+    client.Job.load.return_value.name = "fit"
+    job.cancel()
+    assert observations[-1] == TaskProgress(TaskExecutionStatus.CANCELLING, "731")
+    assert not job.done()
+    job.update("CANCELLED", 10)
+    assert job.cancelled()

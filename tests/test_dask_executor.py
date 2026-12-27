@@ -49,7 +49,7 @@ def test_external(tmp_path, cluster, route):
             )
         assert (executor.backend.transport is None) == (route == "direct")
         assert isinstance(executor.backend.worker_backend, DaskBackend)
-        assert executor.capacity().available.n_workers is None
+        assert executor.capacity().limit.n_workers is None
         try:
             result = executor.submit(
                 TaskWithoutPath(name="compute", function=noop)
@@ -167,12 +167,12 @@ def test_cancel_direct_without_workers(tmp_path):
             transport="direct",
         )
         future = executor.submit(TaskWithoutPath(name="compute", function=noop))
-        assert executor.capacity().available.n_workers is None
+        assert executor.capacity().limit.n_workers is None
         future.cancel()
         executor.shutdown()
         pytask_unconfigure(session)
         assert future.cancelled()
-        assert executor.capacity().available.n_workers is None
+        assert executor.capacity().limit.n_workers is None
         assert client.status == "running"
 
 

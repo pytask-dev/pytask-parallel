@@ -111,7 +111,7 @@ def test_cancellation_and_capacity():
     future = executor.submit(task)
     try:
         assert started.wait(timeout=10)
-        assert executor.capacity().available.n_workers == 0
+        assert executor.capacity().limit.n_workers == 1
     finally:
         future.cancel()
         executor.shutdown()
@@ -158,7 +158,7 @@ def test_task_cannot_stop_shared_loop(error):
     task = Mock(markers=[], function=fail, execute=fail, depends_on={}, produces={})
     try:
         for _ in range(2):
-            assert executor.capacity().available.n_workers == 1
+            assert executor.capacity().limit.n_workers == 1
             future = executor.submit(task)
             if error is asyncio.CancelledError:
                 with pytest.raises(asyncio.CancelledError):

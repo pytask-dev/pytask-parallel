@@ -42,7 +42,7 @@ def test_capacity(tmp_path, workers, slots, monkeypatch):
     assert isinstance(executor.backend, OrchestratedBackend)
     assert isinstance(other.backend, OrchestratedBackend)
     assert executor.backend.runner is other.backend.runner
-    assert executor.capacity().available.n_workers == slots
+    assert executor.capacity().limit.n_workers == slots
     assert executor.capacity().total.n_workers == slots
     executor.shutdown()
     other.shutdown()
@@ -168,7 +168,7 @@ def test_real_function_with_local_client(tmp_path, monkeypatch, transport):
             task = TaskWithoutPath(name="compute", function=task_a)
             future = executor.submit(task)
             assert (executor.backend.transport is None) == (transport == "direct")
-            assert executor.capacity().available.n_workers is None
+            assert executor.capacity().limit.n_workers is None
             assert future.result(15).exc_info is None
         finally:
             executor.shutdown()

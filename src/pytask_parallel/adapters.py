@@ -21,6 +21,7 @@ from uuid import uuid4
 from uuid import uuid5
 
 import cloudpickle
+from pytask import Capacity
 from pytask import hookimpl
 
 from pytask_parallel.asyncio_executor import create_asyncio_executor
@@ -32,11 +33,8 @@ from pytask_parallel.backends import set_worker_root
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import Executor
-from pytask_parallel.remote import FixedCapacity
 from pytask_parallel.remote import OrchestratedBackend
-from pytask_parallel.remote import worker_capacity
 from pytask_parallel.slurm import SlurmBackend
-from pytask_parallel.slurm import SlurmCapacity
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.slurm import check_previous_jobs
 from pytask_parallel.slurm import validate_resources
@@ -175,7 +173,9 @@ def create_pool_executor(
     if spec is not None:
         shared = spec.worker_type == WorkerType.THREADS
         worker = replace(worker, shared_memory=shared, exclusive_process=not shared)
-    return Executor(PoolBackend(kind, session, limit, worker.run), FixedCapacity(limit))
+    return Executor(
+        PoolBackend(kind, session, limit, worker.run), Capacity.fixed(limit)
+    )
 
 
 class _PoolBackend(Generic[_Arg, _T]):
@@ -354,7 +354,7 @@ def _orchestrated(
         OrchestratedBackend(
             backend, _remote_runner(session), session.config["root"], resolved
         ),
-        worker_capacity(limit),
+        Capacity.unlimited() if limit is None else Capacity.fixed(limit),
     )
 
 
@@ -516,14 +516,9 @@ def create_slurm_executor(  # noqa: PLR0913
         export=export,
         launcher=launcher,
     )
-    policy = (
-        FixedCapacity(n_workers)
-        if max_pending is None
-        else SlurmCapacity(n_workers, max_pending, backend.running_ids)
-    )
     return Executor(
         OrchestratedBackend(
             backend, _remote_runner(session), session.config["root"], None
         ),
-        policy,
+        partial(backend.capacity, n_workers, max_pending),
     )

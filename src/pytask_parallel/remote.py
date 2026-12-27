@@ -15,15 +15,15 @@ from typing import Generic
 from typing import Protocol
 from typing import TypeVar
 
-from pytask import Capacity
-from pytask import PTask
-from pytask import Resources
-from pytask import TaskResult
-
 from pytask_parallel.transport import Payload
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+    from pytask import Capacity
+    from pytask import PTask
+    from pytask import TaskResult
 
     from pytask_parallel.event_loop import EventLoopRunner
     from pytask_parallel.transport import Restoration
@@ -58,39 +58,6 @@ class WorkerBackend(Protocol[_In_contra, _Out]):
         """Release owned resources."""
 
 
-class CapacityPolicy(Protocol):
-    """Translate outstanding tasks into a scheduler capacity snapshot."""
-
-    def capacity(self, outstanding: int, /) -> Capacity:
-        """Report total and currently available capacity."""
-
-
-@dataclass(frozen=True)
-class FixedCapacity:
-    """Reserve one slot per outstanding task."""
-
-    n_workers: int
-
-    def capacity(self, outstanding: int, /) -> Capacity:
-        """Subtract outstanding tasks from the configured limit."""
-        return Capacity(
-            Resources(self.n_workers), Resources(max(0, self.n_workers - outstanding))
-        )
-
-
-class UnlimitedCapacity:
-    """Let the external scheduler manage concurrency."""
-
-    def capacity(self, _outstanding: int, /) -> Capacity:
-        """Accept work independently of the current backlog."""
-        return Capacity(Resources(None), Resources(None))
-
-
-def worker_capacity(limit: int | None) -> CapacityPolicy:
-    """Choose the default policy for a worker limit."""
-    return UnlimitedCapacity() if limit is None else FixedCapacity(limit)
-
-
 class _Cancellation:
     """Interrupt local waits only. Active I/O drains cooperatively."""
 
@@ -113,17 +80,17 @@ _B = TypeVar("_B", bound=TaskBackend)
 
 @dataclass
 class Executor(Generic[_B]):
-    """Count outer futures until the result is ready for the coordinator."""
+    """Track unfinished futures for shutdown."""
 
     backend: _B
-    policy: CapacityPolicy
+    admission: Capacity | Callable[[], Capacity]
     _pending: set[Future[TaskResult]] = field(default_factory=set, init=False)
     _closed: bool = field(default=False, init=False)
 
     def capacity(self) -> Capacity:
-        """Count each task until its outer future settles."""
+        """Report the admission ceiling including outstanding submissions."""
         self._pending = {f for f in self._pending if not f.done()}
-        return self.policy.capacity(len(self._pending))
+        return self.admission() if callable(self.admission) else self.admission
 
     def submit(self, task: PTask) -> Future[TaskResult]:
         """Track the whole submission against this route."""

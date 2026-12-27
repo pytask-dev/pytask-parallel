@@ -400,13 +400,13 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
         assert not future.cancel()
         release.set()
         assert requested.wait(5)
-        assert executor.capacity().available.n_workers == 0
+        assert executor.capacity().limit.n_workers == 1
         client.Jobs.load.side_effect = lambda: {
             17: SimpleNamespace(state="CANCELLED", name=details())
         }
         with pytest.raises(CancelledError):
             future.result(timeout=5)
-        assert executor.capacity().available.n_workers == 1
+        assert executor.capacity().limit.n_workers == 1
         client.Job.assert_called_once_with(17)
     finally:
         release.set()
@@ -445,24 +445,22 @@ def test_accounting_rejects_reused_ids(tmp_path, monkeypatch):
 def test_pending_budget(tmp_path):
     job = SlurmJob(Mock(), 2, tmp_path)
     job.running_ids = set()
-    policy = slurm.SlurmCapacity(4, 1, job.running_ids)
-    assert policy.capacity(0).available.n_workers == 1
-    assert policy.capacity(1).available.n_workers == 0
+    backend = Mock(running_ids=job.running_ids)
+    assert slurm.SlurmBackend.capacity(backend, 4, 1).limit.n_workers == 1
     job.update("RUNNING", 10)
-    assert policy.capacity(1).available.n_workers == 1
+    assert slurm.SlurmBackend.capacity(backend, 4, 1).limit.n_workers == 2
     job.update("PENDING", 10)
-    assert policy.capacity(1).available.n_workers == 0
+    assert slurm.SlurmBackend.capacity(backend, 4, 1).limit.n_workers == 1
 
 
 @pytest.mark.parametrize(
-    ("running", "pending", "free"),
-    [(0, 0, 10), (6, 4, 6), (50, 10, 0), (95, 3, 2), (100, 0, 0), (80, 15, 0)],
+    ("running", "limit"), [(0, 10), (6, 16), (50, 60), (95, 100), (100, 100)]
 )
-def test_slurm_capacity_limits(running, pending, free):
-    policy = slurm.SlurmCapacity(100, 10, set(range(running)))
-    capacity = policy.capacity(running + pending)
+def test_slurm_capacity_limits(running, limit):
+    backend = Mock(running_ids=set(range(running)))
+    capacity = slurm.SlurmBackend.capacity(backend, 100, 10)
     assert capacity.total.n_workers == 100
-    assert capacity.available.n_workers == free
+    assert capacity.limit.n_workers == limit
 
 
 def test_recycled_controller_id_is_not_cancelled(tmp_path):

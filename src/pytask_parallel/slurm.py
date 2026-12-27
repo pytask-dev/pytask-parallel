@@ -9,7 +9,6 @@ import shlex
 import shutil
 import sys
 from concurrent.futures import Future
-from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
 from pathlib import Path
@@ -527,18 +526,9 @@ class SlurmBackend:
         """Release this route's interest in the monitor."""
         self.monitor.release()
 
-
-@dataclass(frozen=True)
-class SlurmCapacity:
-    """Count unobserved submissions against both the worker and backlog limits."""
-
-    n_workers: int
-    max_pending: int
-    running_ids: set[int]
-
-    def capacity(self, outstanding: int) -> Capacity:
-        """Release backlog slots for running jobs while retaining their worker slots."""
-        limit = min(self.n_workers, self.max_pending + len(self.running_ids))
-        return Capacity(
-            Resources(self.n_workers), Resources(max(0, limit - outstanding))
-        )
+    def capacity(self, n_workers: int, max_pending: int | None) -> Capacity:
+        """Free pending slots for running jobs while retaining their worker slots."""
+        if max_pending is None:
+            return Capacity.fixed(n_workers)
+        limit = min(n_workers, max_pending + len(self.running_ids))
+        return Capacity(Resources(n_workers), Resources(limit))

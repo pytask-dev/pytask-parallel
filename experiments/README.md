@@ -134,3 +134,18 @@ For early stops, pair a slow task with one that raises a Python exception and ru
 cancelled. The Python exception reached the task report, while the abrupt exit produced
 a FAILED record and retained job files. In a separate run both jobs exceeded their
 one-minute limit and both TIMEOUT records were preserved.
+
+
+## Restart while a worker is still running
+
+Use an isolated test cluster and a fresh project with one Slurm task. Have it append
+`SLURM_JOB_ID` to a separate log on entry, sleep for eight seconds and then write its
+product. After the first entry appears, terminate only the submitting pytask process.
+Run the same build immediately, using the same work directory. Check the log, the
+second build's exit code and the controller before running again after completion.
+
+The original backend admitted two jobs for that task. With the restart check the
+second build failed before submission and printed the active job ID and record path.
+Only one worker started during that interval. Once the first job completed, the next
+build submitted a fresh job and succeeded. This experiment covers sequential
+coordinator restarts. It does not test concurrent startup or result recovery.

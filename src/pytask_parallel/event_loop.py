@@ -75,9 +75,18 @@ class EventLoopRunner:
             msg = "Cannot submit to a closed event loop runner."
             raise RuntimeError(msg)
         if self.loop is None:
-            self.loop = asyncio.new_event_loop()
-            self.thread = Thread(target=self._run, args=(self.loop,), name=self.name)
-            self.thread.start()
+            loop = None
+            try:
+                loop = asyncio.new_event_loop()
+                thread = Thread(target=self._run, args=(loop,), name=self.name)
+                thread.start()
+            except BaseException:
+                coro.close()
+                if loop is not None:
+                    loop.close()
+                raise
+            self.loop = loop
+            self.thread = thread
         future = _AsyncFuture(self.loop, coro)
         with self._lock:
             self._pending.add(future)

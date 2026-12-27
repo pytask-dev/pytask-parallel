@@ -6,6 +6,7 @@ import asyncio
 import inspect
 from concurrent.futures import Future
 from concurrent.futures import wait
+from contextvars import copy_context
 from threading import Thread
 from typing import TYPE_CHECKING
 
@@ -100,9 +101,10 @@ class AsyncioExecutor:
         async def run() -> TaskResult:
             try:
                 out = await invoke_task_async(task, kwargs)
-                # Saving may involve blocking I/O. Keep it off the event loop.
-                write = asyncio.create_task(
-                    asyncio.to_thread(collect_task_products, task, out)
+                # Await a Future directly. A child Task would re-raise SystemExit
+                # or KeyboardInterrupt on the loop before this handler can catch it.
+                write = asyncio.get_running_loop().run_in_executor(
+                    None, copy_context().run, collect_task_products, task, out
                 )
                 try:
                     await asyncio.shield(write)

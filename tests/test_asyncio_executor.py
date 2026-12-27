@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 from concurrent.futures import CancelledError
 from threading import Event
 from threading import enumerate as threads
@@ -8,6 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 from pytask import ExitCode
+from pytask import PythonNode
+from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
 
@@ -255,3 +259,49 @@ def test_cancel_during_product_write_preserves_outcome(monkeypatch, fail):
     finally:
         release.set()
         executor.shutdown()
+
+
+def test_import_and_product_errors_in_fresh_process():
+    # Bound the test even if a broken event loop leaves a future unresolved.
+    # Import the executor first to exercise plugin discovery in this order.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pytask_parallel.asyncio_executor import AsyncioExecutor\n"
+                "from tests.test_asyncio_executor import _check_product_error\n"
+                "_check_product_error(SystemExit)\n"
+                "_check_product_error(KeyboardInterrupt)"
+            ),
+        ],
+        check=True,
+        timeout=30,
+    )
+
+
+def _check_product_error(error):
+    class BrokenProduct(PythonNode):
+        def save(self, value):
+            assert value == 42
+            raise error
+
+    async def compute():
+        return 42
+
+    executor = AsyncioExecutor(Mock(), n_workers=1)
+    broken = TaskWithoutPath(
+        name="broken", function=compute, produces={"return": BrokenProduct()}
+    )
+    output = PythonNode()
+    good = TaskWithoutPath(name="good", function=compute, produces={"return": output})
+    try:
+        result = executor.submit(broken).result(timeout=5)
+        assert result.exc_info is not None
+        assert result.exc_info[0] is error
+        assert executor.submit(good).result(timeout=5).exc_info is None
+        assert output.load() == 42
+    finally:
+        executor.shutdown()
+    assert executor.thread is not None
+    assert not executor.thread.is_alive()

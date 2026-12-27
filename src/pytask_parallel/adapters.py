@@ -14,7 +14,6 @@ from pytask import Resources
 from pytask import TaskResult
 from pytask import hookimpl
 
-from pytask_parallel.asyncio_executor import AsyncioExecutor
 from pytask_parallel.backends import ParallelBackend
 from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
@@ -29,6 +28,9 @@ if TYPE_CHECKING:
 
 def register_executors(config: dict[str, Any]) -> None:
     """Expose the legacy pool builders under their string names."""
+    # Importing pytask discovers this plugin while the executor may still be loading.
+    from pytask_parallel.asyncio_executor import AsyncioExecutor  # noqa: PLC0415
+
     config["executors"].register("asyncio", AsyncioExecutor)
     for kind in ParallelBackend:
         if kind != ParallelBackend.NONE:

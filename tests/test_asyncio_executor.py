@@ -226,24 +226,27 @@ def test_coroutine_can_finish_after_cancel_request():
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_cancel_during_product_write_preserves_outcome(monkeypatch, fail):
+def test_cancel_during_product_write_preserves_outcome(fail):
     started = Event()
     release = Event()
 
     async def compute():
         return 42
 
-    def save(_task, value):
-        assert value == 42
-        started.set()
-        assert release.wait(timeout=10)
-        if fail:
-            msg = "write failed"
-            raise OSError(msg)
+    class BlockingProduct(PythonNode):
+        def save(self, value):
+            started.set()
+            assert release.wait(timeout=10)
+            if fail:
+                msg = "write failed"
+                raise OSError(msg)
+            super().save(value)
 
-    monkeypatch.setattr("_pytask.task_worker.collect_task_products", save)
+    output = BlockingProduct()
     executor = AsyncioExecutor(Mock(), n_workers=1)
-    task = Mock(function=compute, execute=compute, depends_on={}, produces={})
+    task = TaskWithoutPath(
+        name="compute", function=compute, produces={"return": output}
+    )
     future = executor.submit(task)
     try:
         assert started.wait(timeout=5)
@@ -258,6 +261,7 @@ def test_cancel_during_product_write_preserves_outcome(monkeypatch, fail):
             assert str(result.exc_info[1]) == "write failed"
         else:
             assert result.exc_info is None
+            assert output.load() == 42
     finally:
         release.set()
         executor.shutdown()

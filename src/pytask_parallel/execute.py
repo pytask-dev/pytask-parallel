@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import sys
 import time
+from dataclasses import dataclass
+from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
 import cloudpickle
 from _pytask.node_protocols import PPathNode
-from attrs import define
-from attrs import field
 from pytask import ExecutionReport
 from pytask import PNode
 from pytask import PTask
@@ -350,7 +350,7 @@ def _update_carry_over_products(
         )
 
 
-@define(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class _Sleeper:
     """A sleeper that always sleeps a bit and up to 1 second if you don't wake it up.
 
@@ -359,7 +359,9 @@ class _Sleeper:
 
     """
 
-    timings: list[float] = field(default=[(i / 10) ** 2 for i in range(1, 11)])
+    timings: list[float] = field(
+        default_factory=lambda: [(i / 10) ** 2 for i in range(1, 11)]
+    )
     timing_idx: int = 0
 
     def reset(self) -> None:

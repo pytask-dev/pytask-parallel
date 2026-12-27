@@ -9,13 +9,13 @@ from concurrent.futures import Executor
 from concurrent.futures import Future
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import ClassVar
 
 import cloudpickle
-from attrs import define
 from loky import get_reusable_executor
 
 if TYPE_CHECKING:
@@ -181,14 +181,14 @@ class WorkerType(Enum):
     PROCESSES = "processes"
 
 
-@define
+@dataclass(slots=True)
 class _ParallelBackend:
     builder: Callable[..., Executor]
     worker_type: WorkerType
     remote: bool
 
 
-@define
+@dataclass(slots=True)
 class ParallelBackendRegistry:
     """Registry for parallel backends."""
 

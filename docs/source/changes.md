@@ -5,6 +5,11 @@ chronological order. Releases follow [semantic versioning](https://semver.org/) 
 releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 [Anaconda.org](https://anaconda.org/conda-forge/pytask-parallel).
 
+## Unreleased
+
+- {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
+  dependency on attrs.
+
 ## 0.6.0 - 2026-12-26
 
 - {pull}`207` shows remote file paths, line numbers and source excerpts in worker

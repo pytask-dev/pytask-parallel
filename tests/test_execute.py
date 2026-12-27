@@ -7,16 +7,20 @@ from time import time
 from unittest.mock import Mock
 
 import pytest
+from pytask import CarryOverPath
 from pytask import DirectoryNode
 from pytask import ExitCode
 from pytask import TaskOutcome
+from pytask import TaskResult
 from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
 from rich.traceback import Trace
 
 from pytask_parallel import ParallelBackend
+from pytask_parallel import typing as parallel_typing
 from pytask_parallel.execute import _Sleeper
+from pytask_parallel.wrappers import WrapperResult
 from pytask_parallel.wrappers import _handle_function_products
 from tests.conftest import restore_sys_path_and_module_after_test_execution
 from tests.conftest import skip_if_deadlock
@@ -32,6 +36,11 @@ _IMPLEMENTED_BACKENDS = [
     ParallelBackend.PROCESSES,
     ParallelBackend.THREADS,
 ]
+
+
+def test_worker_result_imports():
+    assert issubclass(WrapperResult, TaskResult)
+    assert parallel_typing.CarryOverPath is CarryOverPath
 
 
 def test_provisional_return_product_is_not_saved() -> None:

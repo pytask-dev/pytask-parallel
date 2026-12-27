@@ -15,10 +15,11 @@ from pytask import TaskResult
 from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
+from pytask import get_plugin_manager
+from pytask import hookimpl
 from rich.traceback import Trace
 
 from pytask_parallel import ParallelBackend
-from pytask_parallel import execute
 from pytask_parallel import typing as parallel_typing
 from pytask_parallel.execute import _Sleeper
 from pytask_parallel.wrappers import WrapperResult
@@ -196,19 +197,27 @@ def test_task_priorities(tmp_path, parallel_backend, monkeypatch):
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
 
-    # Both engines prepare arguments on the coordinator before submission.
-    # Workers may finish in a different order, especially during pool startup.
-    prepare = Mock(wraps=execute.create_kwargs_for_task)
-    monkeypatch.setattr(execute, "create_kwargs_for_task", prepare)
+    # Record dispatch on the coordinator. Workers may finish in a different
+    # order, and some backends load arguments inside the worker.
+    dispatched = []
+
+    class Recorder:
+        @hookimpl(wrapper=True, tryfirst=True)
+        def pytask_execute_task_log_start(self, task):
+            dispatched.append(task.base_name)
+            return (yield)
+
+    pm = get_plugin_manager()
+    pm.register(Recorder())
+    monkeypatch.setattr("_pytask.build.get_plugin_manager", lambda: pm)
 
     with restore_sys_path_and_module_after_test_execution():
         session = build(paths=tmp_path, parallel_backend=parallel_backend, n_workers=2)
 
     assert session.exit_code == ExitCode.OK
-    submitted = [call.args[0].base_name for call in prepare.call_args_list]
-    assert len(submitted) == len(session.execution_reports) == 6
-    assert set(submitted[:2]) == {"task_0", "task_3"}
-    assert submitted[-1] in {"task_2", "task_5"}
+    assert len(dispatched) == len(session.execution_reports) == 6
+    assert set(dispatched[:2]) == {"task_0", "task_3"}
+    assert dispatched[-1] in {"task_2", "task_5"}
 
 
 @pytest.mark.parametrize("parallel_backend", _IMPLEMENTED_BACKENDS)

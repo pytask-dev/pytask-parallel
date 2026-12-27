@@ -153,14 +153,14 @@ restarts. It does not test concurrent startup or result recovery.
 
 **Decision.** Use opt-in buffering inside the Slurm executor. The engine keeps
 `submit(task)` and handles dependencies, scheduling and admission. Executor buffering
-achieved the same reduction in submissions as explicit batching, so `submit_many`
-stays private to the experiment.
+achieved the same reduction in submissions as explicit batching, so `submit_many` stays
+private to the experiment.
 
-Buffer consecutive admitted tasks with matching priorities and resource requests for
-up to 50 ms from the first task. Flush earlier when full. Submit a single remaining
-task as an ordinary job. Each task keeps its own future, result, cancellation and
-capacity accounting, including while buffered. The installed backend currently
-submits individual jobs only.
+Buffer consecutive admitted tasks with matching priorities and resource requests for up
+to 50 ms from the first task. Flush earlier when full. Submit a single remaining task as
+an ordinary job. Each task keeps its own future, result, cancellation and capacity
+accounting, including while buffered. The installed backend currently submits individual
+jobs only.
 
 ### Experiment
 
@@ -191,8 +191,8 @@ Python 3.13, without an array concurrency limit, were as follows.
 Both array modes reduced controller submissions. Neither showed a wall-time win on this
 small workload. The driver starts with all tasks ready.
 
-The simulated controller tests in `tests/test_slurm_arrays.py` separately
-exercise engine dispatch, including dependencies, generated tasks and boundaries between
+The simulated controller tests in `tests/test_slurm_arrays.py` separately exercise
+engine dispatch, including dependencies, generated tasks and boundaries between
 priorities and resource requests. Slurm controls the actual start order.
 
 Use one-based indices because this PySlurm version exposed index zero as `None`. Track

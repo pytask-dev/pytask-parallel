@@ -151,6 +151,19 @@ restarts. It does not test concurrent startup or result recovery.
 
 ## Can the executor batch tasks without an engine API change?
 
+**Decision.** Use opt-in buffering inside the Slurm executor. The engine keeps
+`submit(task)` and handles dependencies, scheduling and admission. Executor buffering
+achieved the same reduction in submissions as explicit batching, so `submit_many`
+stays private to the experiment.
+
+Buffer consecutive admitted tasks with matching priorities and resource requests for
+up to 50 ms from the first task. Flush earlier when full. Submit a single remaining
+task as an ordinary job. Each task keeps its own future, result, cancellation and
+capacity accounting, including while buffered. The installed backend currently
+submits individual jobs only.
+
+### Experiment
+
 On a trusted disposable cluster with a shared checkout, working directory and Python
 environment, run these commands twice each in alternating order from the repo root. They
 submit real jobs and leave the printed directories for inspection.
@@ -176,9 +189,9 @@ Python 3.13, without an array concurrency limit, were as follows.
 | Explicit   |           1 |                       1.69 ms |                       6.04 s |
 
 Both array modes reduced controller submissions. Neither showed a wall-time win on this
-small workload. Keep per-task submission in the engine for now. Measure larger workloads
-with staggered readiness before choosing a buffering window. The driver starts with all
-tasks ready. The simulated controller tests in `tests/test_slurm_arrays.py` separately
+small workload. The driver starts with all tasks ready.
+
+The simulated controller tests in `tests/test_slurm_arrays.py` separately
 exercise engine dispatch, including dependencies, generated tasks and boundaries between
 priorities and resource requests. Slurm controls the actual start order.
 

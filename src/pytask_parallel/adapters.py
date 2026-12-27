@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Executor
 from concurrent.futures import Future
+from concurrent.futures import wait
 from functools import partial
 from typing import TYPE_CHECKING
 from typing import Any
 
 from pytask import Capacity
 from pytask import Resources
+from pytask import TaskResult
 from pytask import hookimpl
 
 from pytask_parallel.backends import ParallelBackend
+from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.execute import submit_task
@@ -20,7 +24,6 @@ from pytask_parallel.typing import is_coiled_function
 if TYPE_CHECKING:
     from pytask import PTask
     from pytask import Session
-    from pytask import TaskResult
 
 
 def register_executors(config: dict[str, Any]) -> None:
@@ -36,44 +39,61 @@ def pytask_unconfigure() -> None:
     registry.reset()
 
 
-def _as_future(source: Any) -> Future[TaskResult]:  # noqa: ANN401
-    """Bridge Coiled's distributed futures to concurrent.futures.wait."""
-    if isinstance(source, Future):
-        return source
+class _DistributedFuture(Future[TaskResult]):
+    """Bridge a distributed job without discarding results on a failed cancel."""
 
-    future: Future[TaskResult] = Future()
+    def __init__(self, source: Any) -> None:  # noqa: ANN401
+        super().__init__()
+        self._source = source
+        source.add_done_callback(self._complete)
 
-    def complete(done: Any) -> None:  # noqa: ANN401
-        if not future.set_running_or_notify_cancel():
+    def cancel(self) -> bool:
+        """Forward a request and only mark cancellation confirmed by the source."""
+        if not self.done() and not self._source.done():
+            self._source.cancel()
+        if self._source.cancelled():
+            return super().cancel()
+        return self.cancelled()
+
+    def _complete(self, done: Any) -> None:  # noqa: ANN401
+        if done.cancelled():
+            super().cancel()
+        # Notify concurrent.futures.wait even for a remote cancellation.
+        if not self.set_running_or_notify_cancel():
             return
         try:
             result = done.result()
         except BaseException as error:  # noqa: BLE001
-            future.set_exception(error)
+            self.set_exception(error)
         else:
-            future.set_result(result)
+            self.set_result(result)
 
-    source.add_done_callback(complete)
-    return future
+
+def _as_future(source: Any) -> Future[TaskResult]:  # noqa: ANN401
+    """Keep native futures and their cancellation semantics intact."""
+    return source if isinstance(source, Future) else _DistributedFuture(source)
 
 
 class ParallelExecutor:
     """Let core drive the build while this adapter manages the worker pool."""
 
-    def __init__(self, kind: ParallelBackend, session: Session) -> None:
+    def __init__(
+        self, kind: ParallelBackend, session: Session, *, n_workers: int | None = None
+    ) -> None:
         self.session = session
         self.kind = kind
-        self.pending: dict[Future[TaskResult], Any] = {}
-        workers = session.config["n_workers"]
+        self.pending: set[Future[TaskResult]] = set()
+        workers = n_workers if n_workers is not None else session.config["n_workers"]
         # Preserve adaptive submission for Coiled functions.
-        self.adaptive = any(is_coiled_function(task) for task in session.tasks)
+        self.adaptive = not session.config["_named_executors"] and any(
+            is_coiled_function(task) for task in session.tasks
+        )
         self.workers = workers
-        set_worker_root(session.config["root"])
-        self.pool = registry.get_parallel_backend(kind, n_workers=workers)
+        self.pool: Executor | None = None
 
     def capacity(self) -> Capacity:
         """Report free slots including reservations for outstanding jobs."""
-        self.pending = {f: job for f, job in self.pending.items() if not f.done()}
+        self.pending = {f for f in self.pending if not f.done()}
         limit = len(self.session.tasks) if self.adaptive else self.workers
         return Capacity(
             total=Resources(None if self.adaptive else self.workers),
@@ -82,18 +102,30 @@ class ParallelExecutor:
 
     def submit(self, task: PTask) -> Future[TaskResult]:
         """Submit with the same argument staging and capture as the legacy engine."""
+        if self.session.config["_named_executors"] and is_coiled_function(task):
+            msg = "Coiled functions cannot override a named executor."
+            raise ValueError(msg)
+        if self.pool is None:
+            set_worker_root(self.session.config["root"])
+            if (
+                self.kind == ParallelBackend.LOKY
+                and self.session.config["_named_executors"]
+            ):
+                self.pool = independent_loky_executor(self.workers)
+            else:
+                self.pool = registry.get_parallel_backend(
+                    self.kind, n_workers=self.workers
+                )
         job = submit_task(self.session, task, self.kind, self.pool)
         future = _as_future(job)
-        self.pending[future] = job
+        self.pending.add(future)
         return future
 
-    def shutdown(self, *, cancel: bool) -> None:
-        """Cancel outstanding jobs on early stop and drain owned workers."""
+    def shutdown(self) -> None:
+        """Drain outstanding workers, including remote jobs outside the pool."""
         try:
-            if cancel:
-                for future, job in self.pending.items():
-                    if not future.done():
-                        job.cancel()
+            if self.pool is not None:
+                self.pool.shutdown(wait=True)
+            wait(future for future in self.pending if not future.done())
         finally:
-            self.pool.shutdown(wait=True)
             self.pending.clear()

@@ -8,13 +8,13 @@ import warnings
 from contextlib import redirect_stderr
 from contextlib import redirect_stdout
 from contextlib import suppress
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
-from attrs import define
 from pytask import PNode
 from pytask import PPathNode
 from pytask import PProvisionalNode
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 __all__ = ["wrap_task_in_process", "wrap_task_in_thread"]
 
 
-@define(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class WrapperResult:
     carry_over_products: PyTree[CarryOverPath | PythonNode | None]
     warning_reports: list[WarningReport]

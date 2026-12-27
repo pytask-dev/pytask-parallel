@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from _pytask.node_protocols import PNode
 from _pytask.node_protocols import PPathNode
-from attrs import define
 
 from pytask_parallel.typing import is_local_path
 
 
-@define(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class RemotePathNode(PNode):
     """A class to handle path nodes with local paths in remote environments.
 

@@ -28,6 +28,7 @@ from pytask import Resources
 from pytask import TaskExecutionStatus
 from pytask import TaskProgress
 from pytask import TaskResult
+from pytask import console
 
 from pytask_parallel.remote import OrchestratedExecutor
 from pytask_parallel.utils import prepare_task_for_serialization
@@ -58,6 +59,116 @@ _FAILURES = {
     "TIMEOUT",
     "CANCELLED",
 }
+
+
+_TERMINAL = _FAILURES | {"COMPLETED"}
+
+
+def _unfinished_records(directory: Path) -> dict[str, tuple[int | None, Path]]:
+    """Read only diagnostic JSON. An interrupted submit may have no numeric ID."""
+    records = {}
+    try:
+        children = list(directory.iterdir())
+    except FileNotFoundError:
+        return records
+    for child in children:
+        if not child.is_dir():
+            continue
+        path = child / "job.json"
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except ValueError as error:
+            msg = f"Unreadable Slurm job record {path}."
+            raise ExecutionStateUnknownError(msg) from error
+        name = record.get("name") if isinstance(record, dict) else None
+        number = record.get("job_id") if isinstance(record, dict) else None
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in records
+            or (number is not None and type(number) is not int)
+        ):
+            msg = f"Invalid Slurm job identity in {path}."
+            raise ExecutionStateUnknownError(msg)
+        if record.get("state") not in _TERMINAL:
+            records[name] = (number, path)
+    return records
+
+
+def check_previous_jobs(directory: Path, *, accounting: bool) -> None:
+    """Check prior submissions before the coordinator dispatches any task."""
+    try:
+        records = _unfinished_records(directory)
+        if records:
+            with _RPC:
+                _check_records(records, accounting=accounting)
+    except ExecutionStateUnknownError as error:
+        # The build catches execution errors after their diagnostics are emitted.
+        console.print(str(error), markup=False, style="red")
+        raise
+
+
+def _check_records(
+    records: dict[str, tuple[int | None, Path]], *, accounting: bool
+) -> None:
+    try:
+        rows = import_module("pyslurm").Jobs.load()
+    except Exception as error:
+        name, (_, path) = next(iter(records.items()))
+        msg = f"Cannot verify earlier Slurm job {name} in {path}: {error}"
+        raise ExecutionStateUnknownError(msg) from error
+
+    terminal = set()
+    for number, row in rows.items():
+        name = row.name
+        if name not in records:
+            continue
+        expected, path = records[name]
+        if expected is not None and number != expected:
+            continue
+        if row.state not in _TERMINAL:
+            msg = (
+                f"Earlier Slurm job {number} ({name}) is {row.state}. "
+                f"Check {path} before restarting."
+            )
+            raise ExecutionStateUnknownError(msg)
+        terminal.add(name)
+
+    for name in terminal:
+        del records[name]
+    if accounting:
+        missing = {n: name for name, (n, _) in records.items() if n is not None}
+        for number in _history(missing):
+            del records[missing[number]]
+    if records:
+        name, (number, path) = next(iter(records.items()))
+        identity = f"{number} ({name})" if number is not None else name
+        msg = (
+            f"Cannot confirm earlier Slurm job {identity} stopped. "
+            f"Verify {path} before restarting."
+        )
+        raise ExecutionStateUnknownError(msg)
+
+
+def _history(missing: dict[int, str]) -> dict[int, str]:
+    """Match both ID and unique name to avoid stale accounting records."""
+    if not missing:
+        return {}
+    try:
+        db = import_module("pyslurm.db")
+        rows = db.Jobs.load(db.JobFilter(ids=list(missing)))
+        return {
+            n: row.state
+            for n, name in missing.items()
+            if (row := rows.get(n)) is not None
+            and row.name == name
+            and row.state in _TERMINAL
+        }
+    except Exception as error:  # noqa: BLE001
+        logging.getLogger(__name__).debug("Slurm accounting unavailable: %s", error)
+        return {}
 
 
 def validate_resources(resources: dict[str, Any] | None) -> None:
@@ -246,24 +357,6 @@ class SlurmMonitor:
         while not self.stop.wait(self.interval):
             self.poll()
 
-    def _history(self, missing: dict[int, SlurmJob]) -> dict[int, str]:
-        """Match both ID and unique name to avoid stale accounting records."""
-        if not missing:
-            return {}
-        try:
-            db = import_module("pyslurm.db")
-            rows = db.Jobs.load(db.JobFilter(ids=list(missing)))
-            return {
-                n: row.state
-                for n, job in missing.items()
-                if (row := rows.get(n)) is not None
-                and row.name == job.record["name"]
-                and row.state in _FAILURES | {"COMPLETED"}
-            }
-        except Exception as error:  # noqa: BLE001
-            logging.getLogger(__name__).debug("Slurm accounting unavailable: %s", error)
-            return {}
-
     def poll(self) -> None:
         """Read native state under the RPC lock, then handle files outside it."""
         with _RPC:
@@ -289,11 +382,11 @@ class SlurmMonitor:
                         if states[n] == "PENDING"
                     }
                     missing = {
-                        n: pending[n][0]
+                        n: pending[n][0].record["name"]
                         for n in active
                         if states[n] is None and pending[n][0].accounting
                     }
-                    states.update(self._history(missing))
+                    states.update(_history(missing))
                 except Exception as error:  # noqa: BLE001
                     failure = error
 

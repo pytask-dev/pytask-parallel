@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
-from concurrent.futures import Future
-from concurrent.futures import wait
-from threading import Thread
 from typing import TYPE_CHECKING
 
 from pytask import Capacity
@@ -14,53 +10,13 @@ from pytask import Resources
 from pytask import TaskResult
 from pytask import TaskWorker
 
+from pytask_parallel.event_loop import EventLoopRunner
+
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
-    from typing import Any
+    from concurrent.futures import Future
 
     from pytask import PTask
     from pytask import Session
-
-
-class _AsyncFuture(Future[TaskResult]):
-    """Request cancellation on the loop, preserving a coroutine's late result."""
-
-    def __init__(
-        self, loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, TaskResult]
-    ) -> None:
-        super().__init__()
-        self._loop = loop
-        self._requested = False
-        self._task: asyncio.Task[TaskResult]
-        loop.call_soon_threadsafe(self._start, coro)
-
-    def _start(self, coro: Coroutine[Any, Any, TaskResult]) -> None:
-        self._task = self._loop.create_task(coro)
-        self._task.add_done_callback(self._complete)
-
-    def cancel(self) -> bool:
-        """Return true only once the coroutine has actually cancelled."""
-        if not self.done():
-            # The loop processes _start before this callback, even on an
-            # immediate stop. Only the loop thread accesses the asyncio task.
-            self._loop.call_soon_threadsafe(self._request_cancel)
-        return self.cancelled()
-
-    def _request_cancel(self) -> None:
-        if not self._requested:
-            self._requested = self._task.cancel()
-
-    def _complete(self, task: asyncio.Task[TaskResult]) -> None:
-        if task.cancelled() and self._requested:
-            super().cancel()
-            self.set_running_or_notify_cancel()
-            return
-        try:
-            result = task.result()
-        except BaseException as error:  # noqa: BLE001
-            self.set_exception(error)
-        else:
-            self.set_result(result)
 
 
 class AsyncioExecutor:
@@ -76,8 +32,7 @@ class AsyncioExecutor:
         self.worker = worker or TaskWorker(shared_memory=True, exclusive_process=False)
         self.limit = n_workers
         self.pending: set[Future[TaskResult]] = set()
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.thread: Thread | None = None
+        self.runner = EventLoopRunner("pytask-asyncio")
 
     def capacity(self) -> Capacity:
         """Count accepted coroutines against the configured limit."""
@@ -94,30 +49,11 @@ class AsyncioExecutor:
                 "only async functions. Choose a threads or processes executor."
             )
             raise TypeError(msg)
-        if self.loop is None:
-            self.loop = asyncio.new_event_loop()
-            self.thread = Thread(
-                target=self._run, args=(self.loop,), name="pytask-asyncio"
-            )
-            self.thread.start()
-
-        future = _AsyncFuture(self.loop, self.worker.run_async(task))
+        future = self.runner.submit(self.worker.run_async(task))
         self.pending.add(future)
         return future
 
-    @staticmethod
-    def _run(loop: asyncio.AbstractEventLoop) -> None:
-        # Runner closes outstanding coroutines, async generators and I/O threads.
-        with asyncio.Runner(loop_factory=lambda: loop):
-            loop.run_forever()
-
     def shutdown(self) -> None:
-        """Drain remaining submissions and close the loop after cancellation."""
-        if self.loop is None or self.thread is None:
-            return
-        try:
-            wait(future for future in self.pending if not future.done())
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self.thread.join()
-            self.pending.clear()
+        """Drain remaining submissions and close the dedicated loop."""
+        self.runner.shutdown()
+        self.pending.clear()

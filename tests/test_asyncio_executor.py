@@ -16,6 +16,7 @@ from pytask import build
 from pytask import cli
 
 from pytask_parallel.asyncio_executor import AsyncioExecutor
+from pytask_parallel.event_loop import EventLoopRunner
 
 OPT = {"execution-engine": True}
 
@@ -107,7 +108,7 @@ def test_cancellation_and_capacity():
 
     executor = AsyncioExecutor(Mock(), n_workers=1)
     assert executor.capacity().total.n_workers == 1
-    assert executor.thread is None
+    assert executor.runner.thread is None
     task = Mock(markers=[], function=hold, execute=hold, depends_on={}, produces={})
     future = executor.submit(task)
     try:
@@ -119,10 +120,10 @@ def test_cancellation_and_capacity():
     assert stopped.is_set()
     with pytest.raises(CancelledError):
         future.result()
-    assert executor.loop is not None
-    assert executor.loop.is_closed()
-    assert executor.thread is not None
-    assert not executor.thread.is_alive()
+    assert executor.runner.loop is not None
+    assert executor.runner.loop.is_closed()
+    assert executor.runner.thread is not None
+    assert not executor.runner.thread.is_alive()
 
 
 def test_asyncio_failure_does_not_stop_independent_work(tmp_path):
@@ -252,8 +253,8 @@ def test_cancel_during_product_write_preserves_outcome(fail):
         assert started.wait(timeout=5)
         future.cancel()
         # Process the cancellation request while the writer is still blocked.
-        assert executor.loop is not None
-        executor.loop.call_soon_threadsafe(release.set)
+        assert executor.runner.loop is not None
+        executor.runner.loop.call_soon_threadsafe(release.set)
         result = future.result(timeout=5)
         if fail:
             assert result.exc_info is not None
@@ -309,8 +310,8 @@ def _check_product_error(error):
         assert output.load() == 42
     finally:
         executor.shutdown()
-    assert executor.thread is not None
-    assert not executor.thread.is_alive()
+    assert executor.runner.thread is not None
+    assert not executor.runner.thread.is_alive()
 
 
 def test_output_isolated_across_routes(tmp_path):
@@ -374,11 +375,57 @@ def test_cancel_waits_for_loading():
     try:
         assert started.wait(timeout=5)
         future.cancel()
-        assert executor.loop is not None
-        executor.loop.call_soon_threadsafe(processed.set)
+        assert executor.runner.loop is not None
+        executor.runner.loop.call_soon_threadsafe(processed.set)
         assert processed.wait(timeout=5)
         assert not future.done()
     finally:
         release.set()
         executor.shutdown()
     assert future.cancelled()
+
+
+def test_runner_lifetime():
+    runner = EventLoopRunner("test-runner")
+    assert runner.loop is None
+    finished = Event()
+
+    async def work():
+        await asyncio.to_thread(finished.set)
+        return Mock()
+
+    first = runner.submit(work())
+    thread = runner.thread
+    second = runner.submit(work())
+    runner.shutdown()
+    runner.shutdown()
+    assert first.done()
+    assert second.done()
+    assert finished.is_set()
+    assert thread is runner.thread
+    assert thread is not None
+    assert not thread.is_alive()
+    with pytest.raises(RuntimeError, match="closed"):
+        runner.submit(work())
+
+
+def test_runner_retries_after_thread_start_failure(monkeypatch):
+    runner = EventLoopRunner("test-retry")
+    loop = asyncio.new_event_loop()
+    coro = asyncio.sleep(0, result=Mock())
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "new_event_loop", lambda: loop)
+        patch.setattr("threading.Thread.start", Mock(side_effect=RuntimeError("start")))
+        with pytest.raises(RuntimeError, match="start"):
+            runner.submit(coro)
+    assert loop.is_closed()
+    assert coro.cr_frame is None
+    assert runner.loop is None
+    assert runner.thread is None
+
+    result = Mock()
+    try:
+        future = runner.submit(asyncio.sleep(0, result=result))
+        assert future.result(timeout=5) is result
+    finally:
+        runner.shutdown()

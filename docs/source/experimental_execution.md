@@ -224,3 +224,40 @@ cancellation request. Pytask processes late results and omits cancelled tasks fr
 reports. If cancellation arrives while a thread is saving a coroutine's return value,
 pytask waits for the write to finish and reports any write error. Remote cancellation
 cannot guarantee that work has stopped on the worker or roll back external side effects.
+
+## Budget resources on each executor
+
+Suppose four threads share eight CPU cores and two software licenses.
+
+```toml
+[tool.pytask.ini_options.experimental]
+execution-engine = true
+
+[tool.pytask.ini_options.executors.local]
+type = "threads"
+n_workers = 4
+resources = { cpus = 8, licenses = 2, memory = "16GiB" }
+default_resources = { cpus = 1, memory = "1GiB" }
+```
+
+```python
+from pytask import task
+
+
+@task(executor="local", resources={"licenses": 1, "memory": "8GiB"})
+def task_fit(): ...
+```
+
+Each fit reserves one worker slot, one CPU, one license and 8 GiB. Two fits can run
+together. An explicit zero overrides a default. Omitted limits leave requests
+unconstrained. Each named executor tracks its own reservations, even when two routes use
+the same machine.
+
+The scheduler holds reservations from dispatch through staging, remote execution and
+result handling. An external Dask cluster or adaptive Coiled route can have unlimited
+worker slots and still use a finite license budget. Neither backend receives these names
+as Dask worker restrictions.
+
+These budgets control admission. They cannot pin CPU threads, restrict memory usage or
+select GPU devices. Tasks at the highest ready priority can pass peers that do not fit.
+Lower priorities wait, and a steady stream of small tasks can delay a large one.

@@ -10,6 +10,9 @@ from threading import Event
 from unittest.mock import Mock
 
 import pytest
+from _pytask.dag_graph import DAG
+from _pytask.execution import ExecutionLoop
+from _pytask.scheduler import SimpleScheduler
 from pytask import Capacity
 from pytask import PathNode
 from pytask import PythonNode
@@ -28,6 +31,29 @@ def runner():
     loop = EventLoopRunner("remote")
     yield loop
     loop.shutdown()
+
+
+def resource_loop(task, *, licenses=1):
+    graph = DAG()
+    for item in (
+        task,
+        TaskWithoutPath(name="next", function=lambda: None),
+        TaskWithoutPath(name="last", function=lambda: None),
+    ):
+        item.attributes["_resources"] = {"licenses": 1}
+        graph.add_node(item.signature, item)
+    scheduler = SimpleScheduler.from_dag(
+        graph, resource_limits={"default": {"licenses": licenses}}
+    )
+    return ExecutionLoop(Mock(scheduler=scheduler, execution_reports=[], warnings=[]))
+
+
+def check_release(loop, future, capacities):
+    # A settled future retains its reservation until the coordinator records it.
+    assert future.done()
+    assert not list(loop.queue.get_ready(capacities))
+    loop._finish(future)  # noqa: SLF001
+    assert len(list(loop.queue.get_ready(capacities))) == 1
 
 
 def make_task(root):
@@ -99,12 +125,18 @@ def test_blocked_io(tmp_path, runner, monkeypatch, phase):
         return execute(payload, worker)
 
     executor = backend(runner, tmp_path, submit)
-    future = executor.submit(make_task(tmp_path))
+    task = make_task(tmp_path)
+    loop = resource_loop(task)
+    executor.admission = Capacity.unlimited()
+    capacities = {"default": executor.capacity()}
+    assert list(loop.queue.get_ready(capacities)) == [task.signature]
+    future = executor.submit(task)
+    loop.pending[future] = (task, 0)
     try:
         assert started.wait(5)
         request_cancel(runner, future)
         assert not future.done()
-        assert executor.capacity().limit.n_workers == 1
+        assert not list(loop.queue.get_ready(capacities))
         other = backend(runner, tmp_path)
         task = TaskWithoutPath(name="other", function=lambda: None)
         assert other.submit(task).result(5).exc_info is None
@@ -120,7 +152,7 @@ def test_blocked_io(tmp_path, runner, monkeypatch, phase):
     else:
         assert future.result(5).exc_info is None
         assert output.read_bytes() == b"input"
-    assert executor.capacity().limit.n_workers == 1
+    check_release(loop, future, capacities)
     executor.shutdown(())
 
 
@@ -152,7 +184,13 @@ def test_cancel_job(tmp_path, runner, state, during_submit):
 
     (tmp_path / "input").write_bytes(b"data")
     executor = backend(runner, tmp_path, submit)
-    future = executor.submit(make_task(tmp_path))
+    task = make_task(tmp_path)
+    loop = resource_loop(task)
+    executor.admission = Capacity.unlimited()
+    capacities = {"default": executor.capacity()}
+    assert list(loop.queue.get_ready(capacities)) == [task.signature]
+    future = executor.submit(task)
+    loop.pending[future] = (task, 0)
     try:
         assert started.wait(5)
         request_cancel(runner, future)
@@ -161,7 +199,7 @@ def test_cancel_job(tmp_path, runner, state, during_submit):
     try:
         assert requested.wait(5)
         if running:
-            assert executor.capacity().limit.n_workers == 1
+            assert not list(loop.queue.get_ready(capacities))
     finally:
         if running:
             job.set_result(responses[0])
@@ -172,15 +210,20 @@ def test_cancel_job(tmp_path, runner, state, during_submit):
         with pytest.raises(CancelledError):
             future.result(5)
         assert not (tmp_path / "output").exists()
-    assert executor.capacity().limit.n_workers == 1
+    check_release(loop, future, capacities)
 
 
 def test_failures_release_capacity(tmp_path, runner):
     executor = backend(runner, tmp_path)
     task = make_task(tmp_path)
+    loop = resource_loop(task)
+    capacities = {"default": Capacity.unlimited()}
+    assert list(loop.queue.get_ready(capacities)) == [task.signature]
+    failed = executor.submit(task)
+    loop.pending[failed] = (task, 0)
     with pytest.raises(FileNotFoundError):
-        executor.submit(task).result(5)
-    assert executor.capacity().limit.n_workers == 1
+        failed.result(5)
+    check_release(loop, failed, capacities)
     (tmp_path / "input").touch()
     (tmp_path / "output").mkdir()
     result = executor.submit(task).result(5)

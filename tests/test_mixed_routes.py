@@ -7,11 +7,14 @@ from unittest.mock import Mock
 from distributed import Client
 from distributed import LocalCluster
 from pytask import ExitCode
+from pytask import Task
 from pytask import build
+from pytask import get_task_resources
 
 from pytask_parallel import ParallelBackend
 from pytask_parallel import execute
 from pytask_parallel import registry
+from pytask_parallel.remote import Executor
 
 OPT = {"execution-engine": True}
 
@@ -32,7 +35,7 @@ def test_mixed_routes(tmp_path, monkeypatch):
         def task_start(produces=Path("source")):
             produces.write_text("start")
 
-        @task(executor="remote")
+        @task(executor="remote", resources={"licenses": 1})
         def task_copy(source=Path("source"),produces=Path("output")):
             sys.stdout.write("remote")
             produces.write_text(source.read_text()+" staged")
@@ -59,7 +62,11 @@ def test_mixed_routes(tmp_path, monkeypatch):
             executors={
                 "local": {"type": "threads", "n_workers": 1},
                 "async": {"type": "asyncio"},
-                "remote": {"type": "dask", "client": client},
+                "remote": {
+                    "type": "dask",
+                    "client": client,
+                    "resources": {"licenses": 1},
+                },
                 "direct": {"type": "dask", "client": client, "transport": "direct"},
             },
         )
@@ -162,3 +169,106 @@ async def task_generate():
     )
     assert session.exit_code == ExitCode.OK
     assert (tmp_path / "child.txt").read_text() == "done"
+
+
+def test_route_budgets_are_independent(tmp_path):
+    (tmp_path / "task_budgets.py").write_text(
+        dedent("""
+        import asyncio
+        import threading
+        from pytask import task
+
+        started = threading.Event()
+        peer = threading.Event()
+        license = threading.Lock()
+
+        def run():
+            assert license.acquire(blocking=False)
+            try:
+                started.set()
+                assert peer.wait(10)
+            finally:
+                license.release()
+
+        @task(executor="local")
+        def task_a():
+            run()
+
+        @task(executor="local",resources={"memory":"2GiB"})
+        def task_b():
+            run()
+
+        @task(executor="downloads")
+        async def task_peer():
+            assert await asyncio.to_thread(started.wait,10)
+            peer.set()
+        """)
+    )
+    session = build(
+        paths=tmp_path,
+        experimental=OPT,
+        executors={
+            "local": {
+                "type": "threads",
+                "n_workers": 2,
+                "resources": {"licenses": 1, "memory": "4GiB"},
+                "default_resources": {"licenses": 1, "memory": "1GiB"},
+            },
+            "downloads": {
+                "type": "asyncio",
+                "n_workers": 1,
+                "resources": {"licenses": 1},
+                "default_resources": {"licenses": 1},
+            },
+        },
+    )
+    assert session.exit_code == ExitCode.OK
+    requests = {}
+    for task in session.tasks:
+        assert isinstance(task, Task)
+        requests[task.base_name] = get_task_resources(task)
+    assert requests == {
+        "task_a": {"licenses": 1, "memory": 2**30},
+        "task_b": {"licenses": 1, "memory": 2**31},
+        "task_peer": {"licenses": 1},
+    }
+
+
+def test_submit_error_releases_license(tmp_path, monkeypatch):
+    (tmp_path / "task_submit.py").write_text("""
+from pathlib import Path
+from pytask import mark
+
+@mark.try_first
+def task_first(): pass
+
+def task_next(produces=Path("out")):
+    produces.write_text("finished")
+""")
+    submit = Executor.submit
+    calls = []
+
+    def fail_first(self, task):
+        calls.append(task.base_name)
+        if task.base_name == "task_first":
+            msg = "Submission failed"
+            raise RuntimeError(msg)
+        return submit(self, task)
+
+    monkeypatch.setattr(Executor, "submit", fail_first)
+    session = build(
+        paths=tmp_path,
+        experimental=OPT,
+        default_executor="local",
+        executors={
+            "local": {
+                "type": "threads",
+                "n_workers": 2,
+                "resources": {"licenses": 1},
+                "default_resources": {"licenses": 1},
+            }
+        },
+    )
+    assert session.exit_code == ExitCode.FAILED
+    assert calls == ["task_first", "task_next"]
+    assert (tmp_path / "out").read_text() == "finished"

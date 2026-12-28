@@ -270,9 +270,24 @@ class SlurmJob(Future[TaskResult]):
             if not self.done() and not self.requested and not self.completed:
                 # A long outage can outlive a controller record and its numeric ID.
                 expected = self.record.get("name")
-                if expected and self.client.Job.load(self.number).name != expected:
-                    msg = f"Slurm job {self.number} no longer matches {expected!r}."
-                    raise RuntimeError(msg)
+                if expected:
+                    try:
+                        current = self.client.Job.load(self.number)
+                    except Exception as error:
+                        msg = (
+                            f"Cannot verify Slurm job {self.number} before "
+                            f"cancellation: {error}"
+                        )
+                        raise ExecutionStateUnknownError(msg) from error
+                    if current is None:
+                        msg = (
+                            f"Slurm job {self.number} is no longer present to verify "
+                            f"cancellation."
+                        )
+                        raise ExecutionStateUnknownError(msg)
+                    if current.name != expected:
+                        msg = f"Slurm job {self.number} no longer matches {expected!r}."
+                        raise RuntimeError(msg)
                 self.client.Job(self.number).cancel()
                 self.requested = True
                 self.report_state("CANCELLING")

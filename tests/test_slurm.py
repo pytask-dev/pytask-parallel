@@ -144,6 +144,26 @@ def test_cancel_rpc_failure(tmp_path):
         job.result(timeout=0)
 
 
+def test_cancel_missing_controller_record(tmp_path):
+    client = Mock()
+    client.Job.load.return_value = None
+    job = SlurmJob(client, 9, tmp_path)
+    job.record = {"name": "ours"}
+    with pytest.raises(ExecutionStateUnknownError, match="no longer present"):
+        job.cancel()
+    client.Job.assert_not_called()
+
+
+def test_cancel_controller_load_failure(tmp_path):
+    client = Mock()
+    client.Job.load.side_effect = RuntimeError("offline")
+    job = SlurmJob(client, 9, tmp_path)
+    job.record = {"name": "ours"}
+    with pytest.raises(ExecutionStateUnknownError, match="Cannot verify"):
+        job.cancel()
+    client.Job.assert_not_called()
+
+
 def test_controller_retry(tmp_path, monkeypatch):
     job = SlurmJob(Mock(), 5, tmp_path)
     monkeypatch.setattr(slurm, "monotonic", Mock(side_effect=[1, 7, 13]))

@@ -59,8 +59,9 @@ def task_job(produces=Path("job.txt")):
     produces.write_text(os.environ["SLURM_JOB_ID"])
 ```
 
-Run `pytask` from the project directory without `-n` or `--parallel-backend`. Check
-`job.txt` for the job ID. A second run should skip the unchanged task.
+Run `pytask` from the project directory without `-n` or `--parallel-backend`. Batch
+jobs start in the project root. Check `job.txt` for the job ID. A second run should skip
+the unchanged task.
 
 ## Choose resources
 
@@ -69,13 +70,16 @@ Run `pytask` from the project directory without `-n` or `--parallel-backend`. Ch
   your code can use them.
 - Set `partitions`, `account`, `qos` and `time_limit` directly on the executor. Use
   `default_resources` for per-job CPU, GPU and memory defaults.
-- `poll_interval` defaults to ten seconds. Executors with the same interval share one
-  controller query per poll within a build. Once Slurm confirms completion, the monitor
-  checks only the result file for that job. Respect your site's polling guidelines,
-  especially on large clusters.
+- `poll_interval` defaults to ten seconds and must be at least 0.001 seconds. Executors
+  with the same interval share one controller query per poll within a build. That query
+  is a cluster-wide `pyslurm.Jobs.load()` snapshot of visible jobs, so respect your
+  site's polling guidelines and use a larger interval on shared clusters. Once Slurm
+  confirms completion, the monitor checks only the result file for that job.
 - `result_timeout` allows 300 seconds by default for a completed or missing job's result
-  to appear, or for controller access to recover. It does not limit queue time or
-  runtime. Use `time_limit` to bound runtime.
+  to appear, or for controller access to recover. After that grace period a job without
+  a result fails as unknown instead of being checked indefinitely. It does not limit
+  queue time, runtime, or a hung synchronous PySlurm call; RPC calls have no per-call
+  timeout. Use `time_limit` to bound runtime.
 
 ## Customize a batch job
 
@@ -101,13 +105,14 @@ task request. Configure the following optional settings directly on the executor
   waiting for that job to finish. This estimate can lag by a polling interval. Omit it
   to use the full admission limit immediately.
 - `accounting = true` looks up missing controller records in Slurm's accounting database
-  in batches. The job name and ID must both match. If accounting is unavailable the
+  in batches. Known IDs are matched by ID and unique job name. Records without an ID are
+  looked up by unique job name and creation time. If accounting is unavailable the
   executor continues checking result files. Leave it off on sites without slurmdbd.
 - `export = ["PATH", "HOME", "LD_LIBRARY_PATH"]` forwards only the listed submission
-  variables. Each must exist. Inherited `SLURM_*` variables are excluded unless listed,
-  while PySlurm and Slurm can add scheduler variables for the new job. The backend sets
-  `PYTASK_SLURM_WORKER=1` and `SLURM_CPUS_PER_TASK`. Without `export` it passes the full
-  environment.
+  variables. Each must exist when a task is submitted. Inherited `SLURM_*` variables are
+  excluded unless listed, while PySlurm and Slurm can add scheduler variables for the
+  new job. The backend sets `PYTASK_SLURM_WORKER=1` and `SLURM_CPUS_PER_TASK`. Without
+  `export` it passes the full environment.
 - `launcher = ["/shared/bin/start-worker"]` prefixes the Python command with a site
   wrapper. For example, a wrapper can load modules and then run `exec "$@"`.
   Alternatively use `launcher = ["apptainer", "exec", "/shared/worker.sif"]` when the
@@ -133,10 +138,11 @@ project root with the default configuration, run
 cat .pytask/slurm/*/job.json
 ```
 
-Before calling Slurm, pytask writes the task name, a unique job name and the state
-`SUBMITTING`. After Slurm replies, pytask adds the job ID and updates the state and
-pending reason as it polls. A failure to create the initial record prevents submission.
-If a later update fails, pytask logs the ID and continues tracking the job in memory.
+Before calling Slurm, pytask writes the task name, a unique job name, a creation time
+and the state `SUBMITTING`. After Slurm replies, pytask adds the job ID and updates the
+state and pending reason as it polls. A failure to create the initial record prevents
+submission. If a later update fails, pytask logs the ID and continues tracking the job in
+memory.
 
 If a record stays at `SUBMITTING` after a crash or network error, the job may already be
 running. Search for the exact name from the record before retrying.
@@ -159,16 +165,18 @@ directories that your tasks scan for inputs.
 ## Restart after an interruption
 
 Before dispatching any tasks, including local tasks, pytask checks prior job records in
-each configured Slurm `work_dir`. Give each project a private directory on the same
-cluster and keep that path stable between builds. A job that is still active or whose
-termination cannot be verified blocks the build. The message identifies the first
+each configured Slurm `work_dir`. This check runs for every configured Slurm executor,
+even when no task routes to that profile. Give each project a private directory on the
+same cluster and keep that path stable between builds. A job that is still active or
+whose termination cannot be verified blocks the build. The message identifies the first
 conflicting record.
 
 1. Check the job name and ID using the commands above. Wait for active jobs to finish or
    cancel them after verifying ownership. Allow time for cancellation to complete.
 1. If the controller has purged a record, `accounting = true` lets pytask check
-   historical states for jobs with known IDs. Use the same accounting setting for
-   profiles sharing a directory.
+   historical states by known ID and name, or by unique name and creation time for
+   records without an ID. Use the same accounting setting for profiles sharing a
+   directory.
 1. If pytask still cannot verify the job, confirm independently that it has stopped
    before moving its entire job directory outside `work_dir`. Keep the files private.
 1. Run pytask again. Tasks can run again even if a previous worker wrote outputs. Check
@@ -192,7 +200,9 @@ be queued. If controller access or a missing job's status remains unresolved pas
 `result_timeout` and no result is available, a worker may still be writing files. In
 either uncertain case pytask stops submitting tasks across all executors, even below
 `--max-failures`. Check the recorded name or job ID before retrying. A confirmed terminal
-failure follows the ordinary failure limit.
+failure follows the ordinary failure limit. Because PySlurm calls are synchronous,
+`result_timeout` only advances after a native call returns and cannot interrupt a hung
+controller or accounting request.
 
 The backend requests cancellation when pytask cancels a submitted future. If the
 coordinator dies or loses controller access, check for surviving jobs before restarting

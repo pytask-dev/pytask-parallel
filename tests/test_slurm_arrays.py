@@ -81,7 +81,7 @@ def test_compatible_runs_only(tmp_path, controller):
 
 
 def test_partial_flush_and_buffered_cancel(tmp_path, controller):
-    executor = ArrayExecutor(tmp_path, TaskWorker(), 3, window=0.5)
+    executor = ArrayExecutor(tmp_path, TaskWorker(), 2, window=5.0)
     job = executor.submit(_task("a"))
     job.cancel()
     other = executor.submit(_task("b"))

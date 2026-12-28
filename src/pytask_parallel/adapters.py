@@ -19,6 +19,7 @@ from uuid import uuid4
 from uuid import uuid5
 
 import cloudpickle
+from pytask import Capacity
 from pytask import hookimpl
 
 from pytask_parallel.backends import ParallelBackend
@@ -29,9 +30,7 @@ from pytask_parallel.backends import set_worker_root
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import Executor
-from pytask_parallel.remote import FixedCapacity
 from pytask_parallel.remote import OrchestratedBackend
-from pytask_parallel.remote import worker_capacity
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
@@ -160,7 +159,9 @@ def create_pool_executor(
     if spec is not None:
         shared = spec.worker_type == WorkerType.THREADS
         worker = replace(worker, shared_memory=shared, exclusive_process=not shared)
-    return Executor(PoolBackend(kind, session, limit, worker.run), FixedCapacity(limit))
+    return Executor(
+        PoolBackend(kind, session, limit, worker.run), Capacity.fixed(limit)
+    )
 
 
 class _PoolBackend(Generic[_Arg, _T]):
@@ -339,7 +340,7 @@ def _orchestrated(
         OrchestratedBackend(
             backend, _remote_runner(session), session.config["root"], resolved
         ),
-        worker_capacity(limit),
+        Capacity.unlimited() if limit is None else Capacity.fixed(limit),
     )
 
 

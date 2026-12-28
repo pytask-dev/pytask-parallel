@@ -96,8 +96,11 @@ def test_partial_flush_and_buffered_cancel(tmp_path, controller):
 def test_engine_dispatch(tmp_path, controller, monkeypatch):
     # Execute each script locally, just as a Slurm array element would.
     rows = controller.Jobs.load.return_value
+    submissions = []
 
     def description(**options):
+        submissions.append(options)
+
         def submit():
             number = 100 + 10 * len(rows)
             array = options["array"]
@@ -173,6 +176,13 @@ def task_join(child=Path("child"),a=Path("a"),b=Path("b"),produces=Path("out")):
     assert (tmp_path / "out").read_text() == "generated"
     assert len(session.execution_reports) == 7
     assert (tmp_path / "left").read_text() != (tmp_path / "right").read_text()
+    calls = [
+        (options["array"] is not None, options["script"].count("dir="))
+        for options in submissions
+    ]
+    assert calls.count((True, 3)) == 1
+    assert calls.count((False, 1)) == 3
+    assert sum(count for _, count in calls) == 6
 
 
 @pytest.mark.parametrize("terminal", ["CANCELLED", None])
@@ -215,6 +225,67 @@ def test_grouped_row_cannot_confirm_missing_element(tmp_path, controller, monkey
     assert missing.missing_since is not None
     assert queued.missing_since is None
     cancel.assert_called_once_with(["scancel", "71_4"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("indices", "index", "expected"),
+    [
+        ("2", 2, True),
+        ("2", 1, False),
+        ("1,3", 3, True),
+        ("3-5", 4, True),
+        ("3-5", 2, False),
+        ("1,3-5%2", 5, True),
+        ("1,3-5%2", 2, False),
+        ("", 1, False),
+        ("abc", 1, False),
+        ("1-2-3", 1, False),
+    ],
+)
+def test_waiting_matches_index(indices, index, expected):
+    assert slurm_arrays._waiting(indices, index) is expected  # noqa: SLF001
+
+
+def test_poll_matches_compressed_rows_and_nonnumeric_order(tmp_path, controller):
+    executor = ArrayExecutor(tmp_path, TaskWorker(), 4)
+    executor.shutdown()
+    shared = set()
+    jobs = []
+    for index in range(1, 5):
+        job = Element(controller, tmp_path, _task(f"case_{index}"))
+        job.name, job.number, job.index = "wave", 50, index
+        job.running_ids = shared
+        jobs.append(job)
+        executor.active.append(job)
+    controller.Jobs.load.return_value = {
+        90: SimpleNamespace(
+            name="wave",
+            array_id=50,
+            array_task_id=2,
+            array_tasks_waiting=None,
+            state="RUNNING",
+        ),
+        12: SimpleNamespace(
+            name="wave",
+            array_id=50,
+            array_task_id=1,
+            array_tasks_waiting=None,
+            state="COMPLETED",
+        ),
+        99: SimpleNamespace(
+            name="wave",
+            array_id=50,
+            array_task_id=None,
+            array_tasks_waiting="3-4%2",
+            state="PENDING",
+        ),
+    }
+    executor._poll()  # noqa: SLF001
+    assert jobs[0].completed
+    assert "50_1" not in shared
+    assert "50_2" in shared
+    assert "50_3" not in shared
+    assert "50_4" not in shared
 
 
 def test_lost_reply_stops_remaining_groups(tmp_path, controller):

@@ -487,31 +487,35 @@ class SlurmBackend:
                 # Restore package imports resolved during collection.
                 cloudpickle.dump(list(sys.path), stream)
                 cloudpickle.dump((self.worker, argument), stream)
-            # If the reply is lost, the unique name is the only way to find the job.
-            _write_record(directory, record)
+            command = shlex.join(
+                [
+                    *self.launcher,
+                    sys.executable,
+                    "-m",
+                    "pytask_parallel.slurm_worker",
+                    str(directory),
+                ]
+            )
         except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
             raise
-        command = shlex.join(
-            [
-                *self.launcher,
-                sys.executable,
-                "-m",
-                "pytask_parallel.slurm_worker",
-                str(directory),
-            ]
-        )
         with _RPC:
-            description = self.monitor.client.JobSubmitDescription(
-                name=name,
-                script=f"#!/bin/sh\nexec {command}\n",
-                working_directory=str(Path.cwd()),
-                standard_output=str(directory / "job.log"),
-                # PySlurm can see an empty native environment.
-                environment=environment,
-                is_requeueable=False,
-                **options,
-            )
+            try:
+                description = self.monitor.client.JobSubmitDescription(
+                    name=name,
+                    script=f"#!/bin/sh\nexec {command}\n",
+                    working_directory=str(Path.cwd()),
+                    standard_output=str(directory / "job.log"),
+                    # PySlurm can see an empty native environment.
+                    environment=environment,
+                    is_requeueable=False,
+                    **options,
+                )
+                # If the reply is lost, the unique name is the only way to find it.
+                _write_record(directory, record)
+            except BaseException:
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
             try:
                 number = description.submit()
             except Exception as error:

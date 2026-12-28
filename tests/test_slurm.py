@@ -500,6 +500,22 @@ def test_pickle_error_removes_partial_payload(tmp_path, monkeypatch):
     backend.shutdown()
 
 
+def test_submission_description_error_removes_payload(tmp_path, monkeypatch):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    client.JobSubmitDescription.side_effect = ValueError("invalid option")
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    with pytest.raises(ValueError, match="invalid option"):
+        backend.submit(task, task)
+    assert not list(tmp_path.iterdir())
+    fake = Mock()
+    fake.Jobs.load.return_value = {}
+    monkeypatch.setattr(slurm, "import_module", lambda _name: fake)
+    slurm.check_previous_jobs(tmp_path, accounting=False)
+    backend.shutdown()
+
+
 def test_lost_submission_reply_preserves_identity(tmp_path):
     monitor = slurm.SlurmMonitor(1)
     client = monitor.client = Mock()

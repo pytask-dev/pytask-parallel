@@ -5,12 +5,11 @@ from __future__ import annotations
 import inspect
 from typing import TYPE_CHECKING
 
-from pytask import Capacity
-from pytask import Resources
 from pytask import TaskResult
 from pytask import TaskWorker
 
 from pytask_parallel.event_loop import EventLoopRunner
+from pytask_parallel.remote import DirectExecutor
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -19,29 +18,22 @@ if TYPE_CHECKING:
     from pytask import Session
 
 
-class AsyncioExecutor:
-    """The coordinator owns submissions. Only task bodies run on the loop."""
+def create_asyncio_executor(
+    _session: Session, *, worker: TaskWorker | None = None, n_workers: int = 100
+) -> DirectExecutor:
+    """Bind the asynchronous entry point to a dedicated loop."""
+    worker = worker or TaskWorker(shared_memory=True, exclusive_process=False)
+    return DirectExecutor(AsyncioBackend(worker), n_workers)
 
-    def __init__(
-        self,
-        _session: Session,
-        *,
-        worker: TaskWorker | None = None,
-        n_workers: int = 100,
-    ) -> None:
-        self.worker = worker or TaskWorker(shared_memory=True, exclusive_process=False)
-        self.limit = n_workers
-        self.pending: set[Future[TaskResult]] = set()
+
+class AsyncioBackend:
+    """Run user coroutines independently of the staging loop."""
+
+    def __init__(self, worker: TaskWorker) -> None:
+        self.func = worker.run_async
         self.runner = EventLoopRunner("pytask-asyncio")
 
-    def capacity(self) -> Capacity:
-        """Count accepted coroutines against the configured limit."""
-        self.pending = {future for future in self.pending if not future.done()}
-        return Capacity(
-            Resources(self.limit), Resources(self.limit - len(self.pending))
-        )
-
-    def submit(self, task: PTask) -> Future[TaskResult]:
+    def submit(self, task: PTask, argument: PTask) -> Future[TaskResult]:
         """Check compatibility before starting a dedicated loop thread."""
         if not inspect.iscoroutinefunction(task.function):
             msg = (
@@ -49,11 +41,8 @@ class AsyncioExecutor:
                 "only async functions. Choose a threads or processes executor."
             )
             raise TypeError(msg)
-        future = self.runner.submit(self.worker.run_async(task))
-        self.pending.add(future)
-        return future
+        return self.runner.submit(self.func(argument))
 
     def shutdown(self) -> None:
-        """Drain remaining submissions and close the dedicated loop."""
+        """Close the loop after all submitted coroutines settle."""
         self.runner.shutdown()
-        self.pending.clear()

@@ -752,6 +752,22 @@ def _prior_job(directory, name, number, state="RUNNING"):
     return path
 
 
+@pytest.mark.parametrize(("first", "second"), [(False, True), (True, False)])
+def test_profiles_reject_inconsistent_accounting(tmp_path, first, second):
+    session = Mock(config={"root": tmp_path})
+    executor = create_slurm_executor(
+        session, worker=Mock(), work_dir="jobs", accounting=first
+    )
+    try:
+        with pytest.raises(ValueError, match="same accounting"):
+            create_slurm_executor(
+                session, worker=Mock(), work_dir="jobs", accounting=second
+            )
+    finally:
+        executor.backend.worker_backend.shutdown()
+        session.config["_remote_runner"].shutdown()
+
+
 @pytest.mark.parametrize("number", [None, 42])
 def test_restart_checks_before_local_dispatch(tmp_path, monkeypatch, number, capsys):
     client = Mock()

@@ -511,10 +511,17 @@ def create_slurm_executor(  # noqa: PLR0913
         msg = "Slurm accounting must be a boolean."
         raise ValueError(msg)
     directory = (session.config["root"] / Path(work_dir).expanduser()).resolve()
-    checked = session.config.setdefault("_slurm_checked", set())
-    if directory not in checked:
+    checked = session.config.setdefault("_slurm_checked", {})
+    if directory in checked:
+        if checked[directory] != accounting:
+            msg = (
+                f"Slurm profiles sharing work_dir {directory!s} must use the same "
+                f"accounting setting: {checked[directory]} != {accounting}."
+            )
+            raise ValueError(msg)
+    else:
         check_previous_jobs(directory, accounting=accounting)
-        checked.add(directory)
+        checked[directory] = accounting
     monitors = session.config.setdefault("_slurm_monitors", {})
     if poll_interval not in monitors:
         monitors[poll_interval] = SlurmMonitor(poll_interval)

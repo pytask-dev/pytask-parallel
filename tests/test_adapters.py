@@ -92,7 +92,7 @@ def test_experimental_plugin_name_on_cli(tmp_path, runner):
                     exc_info=None, stdout="", stderr=""))
                 return f
 
-            def shutdown(self): pass
+            def shutdown(self, pending): pass
     """)
     )
     (tmp_path / "task_example.py").write_text("def task_example(): pass")

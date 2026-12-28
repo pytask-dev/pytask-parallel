@@ -91,7 +91,7 @@ def test_reuse(tmp_path):
     assert isinstance(executors[1].backend, OrchestratedBackend)
     assert executors[0].backend.transport is executors[1].backend.transport
     for executor in executors:
-        executor.shutdown()
+        executor.shutdown(())
     pytask_unconfigure(session)
 
 

@@ -249,7 +249,7 @@ def _check_accounting(root, number, name):
     job = SlurmJob(monitor.client, number, directory)
     job.accounting = True
     job.record = {"task": "example", "name": name}
-    monitor.jobs[number] = (job, 90)
+    monitor.jobs[name] = (job, 90)
     for _ in range(12):
         monitor.poll()
         if job.completed:
@@ -430,7 +430,7 @@ def test_accounting_rejects_reused_ids(tmp_path, monkeypatch):
     job = SlurmJob(monitor.client, 9, tmp_path)
     job.accounting = True
     job.record = {"name": "current", "task": "example"}
-    monitor.jobs[9] = (job, 30)
+    monitor.jobs["current"] = (job, 30)
     db.Jobs.load.return_value = {9: SimpleNamespace(name="old", state="FAILED")}
     monitor.poll()
     assert not job.done()
@@ -476,13 +476,46 @@ def test_recycled_controller_id_is_not_cancelled(tmp_path):
     monitor.client = client
     job = SlurmJob(client, 51, tmp_path)
     job.record = {"task": "example", "name": "ours"}
-    monitor.jobs[51] = (job, 20)
+    monitor.jobs["ours"] = (job, 20)
     monitor.poll()
     assert job.record["state"] == "UNKNOWN"
     assert not job.done()
     with pytest.raises(RuntimeError, match="no longer matches"):
         job.cancel()
     client.Job.return_value.cancel.assert_not_called()
+
+
+def test_recycled_id_keeps_old_job_tracked(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    old_directory = tmp_path / "old"
+    old_directory.mkdir()
+    old = SlurmJob(client, 42, old_directory)
+    old.completed = True
+    old.record = {"name": "old"}
+    monitor.jobs["old"] = (old, 30)
+    client.JobSubmitDescription.return_value.submit.return_value = 42
+    client.Jobs.load.return_value = {}
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    try:
+        new = backend.submit(
+            Task(base_name="example", path=tmp_path / "task.py", function=json.dumps),
+            Task(base_name="example", path=tmp_path / "task.py", function=json.dumps),
+        )
+        assert set(monitor.jobs) == {"old", new.record["name"]}
+        result = TaskResult(
+            carry_over_products={},
+            warning_reports=[],
+            exc_info=None,
+            stdout="ok",
+            stderr="",
+        )
+        (old_directory / "result").write_bytes(cloudpickle.dumps(result))
+        monitor.poll()
+        assert old.result(timeout=0).stdout == "ok"
+        assert monitor.jobs[new.record["name"]][0] is new
+    finally:
+        backend.shutdown()
 
 
 def test_pickle_error_removes_partial_payload(tmp_path, monkeypatch):
@@ -668,7 +701,7 @@ def test_progress_from_existing_snapshots(tmp_path):
     job.record = {"name": "fit"}
     observations = []
     job.publish = observations.append
-    monitor.jobs[731] = (job, 10)
+    monitor.jobs["fit"] = (job, 10)
     for state in ("PENDING", "RUNNING"):
         client.Jobs.load.return_value = {
             731: SimpleNamespace(name="fit", state=state, state_reason="Resources")

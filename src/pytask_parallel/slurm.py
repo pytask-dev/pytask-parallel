@@ -138,9 +138,9 @@ def _check_records(
     for name in terminal:
         del records[name]
     if accounting:
-        missing = {n: name for name, (n, _) in records.items() if n is not None}
-        for number in _history(missing):
-            del records[missing[number]]
+        missing = [(n, name) for name, (n, _) in records.items() if n is not None]
+        for _, name in _history(missing):
+            del records[name]
     if records:
         name, (number, path) = next(iter(records.items()))
         identity = f"{number} ({name})" if number is not None else name
@@ -151,16 +151,19 @@ def _check_records(
         raise ExecutionStateUnknownError(msg)
 
 
-def _history(missing: dict[int, str]) -> dict[int, str]:
+def _history(
+    records: list[tuple[int, str]],
+) -> dict[tuple[int, str], str]:
     """Match both ID and unique name to avoid stale accounting records."""
-    if not missing:
+    if not records:
         return {}
+    pairs = set(records)
     try:
         db = import_module("pyslurm.db")
-        rows = db.Jobs.load(db.JobFilter(ids=list(missing)))
+        rows = db.Jobs.load(db.JobFilter(ids=sorted({n for n, _ in pairs})))
         return {
-            n: row.state
-            for n, name in missing.items()
+            (n, name): row.state
+            for n, name in pairs
             if (row := rows.get(n)) is not None
             and row.name == name
             and row.state in _TERMINAL
@@ -227,7 +230,7 @@ class SlurmJob(Future[TaskResult]):
         super().__init__()
         self.client = client
         self.accounting = False
-        self.running_ids: set[int] | None = None
+        self.running_ids: set[int | str] | None = None
         self.notify_capacity_changed: Callable[[], None] | None = None
         self.record: dict[str, Any] = {}
         self.publish: Callable[[TaskProgress], None] | None = None
@@ -275,14 +278,20 @@ class SlurmJob(Future[TaskResult]):
                 self.report_state("CANCELLING")
         return self.cancelled()
 
+    @property
+    def identity(self) -> int | str:
+        """Keep jobs distinct when Slurm recycles numeric IDs."""
+        return self.record.get("name", self.number)
+
     def observe(self, state: str | None) -> None:
         """Keep the per-profile running count current."""
         if self.running_ids is None:
             return
+        identity = self.identity
         if state != "RUNNING":
-            self.running_ids.discard(self.number)
-        elif self.number not in self.running_ids:
-            self.running_ids.add(self.number)
+            self.running_ids.discard(identity)
+        elif identity not in self.running_ids:
+            self.running_ids.add(identity)
             if self.notify_capacity_changed is not None:
                 self.notify_capacity_changed()
 
@@ -349,7 +358,7 @@ class SlurmMonitor:
 
     def __init__(self, interval: float) -> None:
         self.interval = interval
-        self.jobs: dict[int, tuple[SlurmJob, float]] = {}
+        self.jobs: dict[int | str, tuple[SlurmJob, float]] = {}
         self.stop = Event()
         self.thread = Thread(target=self._monitor, name="pytask-slurm", daemon=True)
         self.owners = 0
@@ -365,40 +374,54 @@ class SlurmMonitor:
         while not self.stop.wait(self.interval):
             self.poll()
 
+    def _controller_states(
+        self,
+        pending: dict[int | str, tuple[SlurmJob, float]],
+        active: list[int | str],
+    ) -> tuple[
+        dict[int | str, str | None],
+        dict[int | str, str | None],
+        Exception | None,
+    ]:
+        states: dict[int | str, str | None] = {}
+        reasons: dict[int | str, str | None] = {}
+        try:
+            snapshot = self.client.Jobs.load()
+            for key in active:
+                job = pending[key][0]
+                row = snapshot.get(job.number)
+                expected = job.record.get("name")
+                if row is not None and (not expected or row.name == expected):
+                    states[key] = row.state
+                    if row.state == "PENDING":
+                        reasons[key] = getattr(row, "state_reason", None)
+                else:
+                    states[key] = None
+            missing = [
+                (pending[key][0].number, pending[key][0].record["name"])
+                for key in active
+                if states[key] is None and pending[key][0].accounting
+            ]
+            history = _history(missing)
+            for key in active:
+                job = pending[key][0]
+                expected = job.record.get("name")
+                if states[key] is None and (job.number, expected) in history:
+                    states[key] = history[(job.number, expected)]
+        except Exception as error:  # noqa: BLE001
+            return {}, {}, error
+        return states, reasons, None
+
     def poll(self) -> None:
         """Read native state under the RPC lock, then handle files outside it."""
         with _RPC:
             pending = self.jobs.copy()
-            active = [n for n, (job, _) in pending.items() if not job.completed]
-            states: dict[int, str | None] = {}
-            reasons = {}
-            failure = None
-            if active:
-                try:
-                    snapshot = self.client.Jobs.load()
-                    states = {}
-                    for n in active:
-                        row = snapshot.get(n)
-                        expected = pending[n][0].record.get("name")
-                        if row is not None and (not expected or row.name == expected):
-                            states[n] = row.state
-                        else:
-                            states[n] = None
-                    reasons = {
-                        n: getattr(snapshot.get(n), "state_reason", None)
-                        for n in active
-                        if states[n] == "PENDING"
-                    }
-                    missing = {
-                        n: pending[n][0].record["name"]
-                        for n in active
-                        if states[n] is None and pending[n][0].accounting
-                    }
-                    states.update(_history(missing))
-                except Exception as error:  # noqa: BLE001
-                    failure = error
+            active = [key for key, (job, _) in pending.items() if not job.completed]
+            states, reasons, failure = (
+                self._controller_states(pending, active) if active else ({}, {}, None)
+            )
 
-        for number, (job, grace) in pending.items():
+        for key, (job, grace) in pending.items():
             try:
                 if job.completed:
                     job.update("COMPLETED", grace)
@@ -406,14 +429,15 @@ class SlurmMonitor:
                     job.unavailable(failure, grace)
                 else:
                     job.record_state(
-                        state=states[number] or "UNKNOWN", reason=reasons.get(number)
+                        state=states[key] or "UNKNOWN", reason=reasons.get(key)
                     )
-                    job.update(states[number], grace)
+                    job.update(states[key], grace)
             except Exception as error:  # noqa: BLE001
                 job.fail(f"cannot read result ({error})", unknown=not job.completed)
             if job.done():
                 with _RPC:
-                    self.jobs.pop(number)
+                    if self.jobs.get(key, (None,))[0] is job:
+                        del self.jobs[key]
 
     def release(self) -> None:
         """Keep polling until the last route has drained."""
@@ -450,7 +474,7 @@ class SlurmBackend:
         self.directory = directory
         self.options = options
         self.grace = grace
-        self.running_ids: set[int] = set()
+        self.running_ids: set[int | str] = set()
         self.monitor = monitor
         monitor.owners += 1
 
@@ -533,7 +557,7 @@ class SlurmBackend:
         job.record = record
         job.record_state(job_id=number, state="SUBMITTED")
         with _RPC:
-            self.monitor.jobs[number] = (job, self.grace)
+            self.monitor.jobs[job.identity] = (job, self.grace)
         return job
 
     def shutdown(self) -> None:

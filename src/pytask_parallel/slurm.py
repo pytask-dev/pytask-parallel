@@ -16,6 +16,7 @@ from tempfile import mkdtemp
 from threading import Event
 from threading import Lock
 from threading import Thread
+from threading import current_thread
 from time import monotonic
 from typing import TYPE_CHECKING
 from typing import Any
@@ -454,13 +455,17 @@ class SlurmMonitor:
                     if self.jobs.get(key, (None,))[0] is job:
                         del self.jobs[key]
 
+    def close(self) -> None:
+        """Stop polling even when backend shutdown did not release the monitor."""
+        self.stop.set()
+        if self.thread.ident is not None and self.thread is not current_thread():
+            self.thread.join()
+
     def release(self) -> None:
         """Keep polling until the last route has drained."""
         self.owners -= 1
         if not self.owners:
-            self.stop.set()
-            if self.thread.ident is not None:
-                self.thread.join()
+            self.close()
 
 
 class SlurmBackend:

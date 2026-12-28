@@ -105,7 +105,9 @@ def pytask_unconfigure(session: Session) -> None:
         close = getattr(manager, "close", None)
         if callable(close):
             close()
-    session.config.pop("_slurm_monitors", None)
+    monitors = session.config.pop("_slurm_monitors", {})
+    for monitor in monitors.values():
+        monitor.close()
     session.config.pop("_slurm_checked", None)
     runner = session.config.pop("_remote_runner", None)
     if runner is not None:

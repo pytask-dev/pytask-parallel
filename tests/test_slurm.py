@@ -26,6 +26,7 @@ from pytask import TaskResult
 from pytask import TaskWorker
 from pytask import build
 
+from pytask_parallel import adapters
 from pytask_parallel import slurm
 from pytask_parallel.adapters import create_slurm_executor
 from pytask_parallel.slurm import SlurmJob
@@ -329,6 +330,19 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
         cpu.shutdown(())
         gpu.shutdown(())
         session.config["_remote_runner"].shutdown()
+    assert not monitor.thread.is_alive()
+
+
+def test_unconfigure_stops_monitor_threads(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _: client)
+    session = Mock(config={"root": tmp_path})
+    executor = create_slurm_executor(session, worker=Mock(), poll_interval=0.02)
+    backend = executor.backend.worker_backend
+    backend.initialize()
+    monitor = backend.monitor
+    assert monitor.thread.is_alive()
+    adapters.pytask_unconfigure(session)
     assert not monitor.thread.is_alive()
 
 

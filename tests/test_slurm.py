@@ -104,7 +104,9 @@ def test_mixed_slurm(tmp_path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("state", ["TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "FAILED"])
+@pytest.mark.parametrize(
+    "state", ["TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "FAILED", "SPECIAL_EXIT"]
+)
 def test_failed_job(tmp_path, state):
     job = SlurmJob(Mock(), 5, tmp_path)
     job.update(state, 1)
@@ -214,13 +216,20 @@ def test_controller_retry(tmp_path, monkeypatch):
     "options",
     [
         {"poll_interval": 0},
+        {"poll_interval": 0.0001},
         {"result_timeout": -1},
         {"n_workers": True},
+        {"work_dir": ""},
+        {"work_dir": 1},
+        {"max_pending": 0},
+        {"export": "PATH"},
+        {"launcher": [""]},
+        {"accounting": 1},
+        {"partitions": 1},
         {"slurm_resources": {"script": "invalid"}},
     ],
 )
 def test_invalid_options(options):
-
     with pytest.raises(ValueError, match="Slurm"):
         create_slurm_executor(Mock(), worker=Mock(), **options)
 
@@ -780,6 +789,22 @@ def test_export_strips_inherited_slurm_environment(tmp_path, monkeypatch):
     }
 
 
+def test_missing_export_variable_fails_before_submission(tmp_path, monkeypatch):
+    key = "PYTASK_SLURM_MISSING_EXPORT"
+    monkeypatch.delenv(key, raising=False)
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = Mock()
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30, export=[key])
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    try:
+        with pytest.raises(ValueError, match=key):
+            backend.submit(task, task)
+    finally:
+        backend.shutdown()
+    assert not list(tmp_path.iterdir())
+    monitor.client.JobSubmitDescription.assert_not_called()
+
+
 def test_local_submission_error_removes_payload(tmp_path, monkeypatch):
     monitor = slurm.SlurmMonitor(1)
     client = monitor.client = Mock()
@@ -1097,6 +1122,17 @@ def test_restart_rejects_wrong_name_for_idless_record(tmp_path, monkeypatch):
         slurm.check_previous_jobs(tmp_path, accounting=True)
 
 
+@pytest.mark.parametrize(
+    "record", [{"name": "bad", "state": ["invalid"]}, {"name": "bad"}]
+)
+def test_restart_rejects_malformed_record(tmp_path, record):
+    folder = tmp_path / "bad"
+    folder.mkdir()
+    (folder / "job.json").write_text(json.dumps(record))
+    with pytest.raises(ExecutionStateUnknownError, match="Invalid Slurm"):
+        slurm.check_previous_jobs(tmp_path, accounting=False)
+
+
 @pytest.mark.parametrize("failure", ["missing", "recycled", "offline", "corrupt"])
 def test_restart_requires_terminal_evidence(tmp_path, monkeypatch, failure):
     client = Mock()
@@ -1167,6 +1203,16 @@ def test_native_resource_rejected_even_without_generic_request(tmp_path, key):
     options: dict[str, Any] = {key: 1}
     with pytest.raises(ValueError, match="default_resources"):
         create_slurm_executor(Mock(), worker=Mock(), **options)
+
+
+@pytest.mark.parametrize("key", ["partitions", "account", "qos", "time_limit"])
+def test_invalid_native_option_value(tmp_path, key):
+    task = Task(base_name="queued", path=tmp_path / "task.py", function=json.dumps)
+    task.markers.append(Mark(name="slurm", args=(), kwargs={key: 1}))
+    with pytest.raises(ValueError, match="nonempty string"):
+        slurm.job_options(task, {})
+    with pytest.raises(ValueError, match="nonempty string"):
+        create_slurm_executor(Mock(), worker=Mock(), **{key: 1})
 
 
 def test_native_override(tmp_path):

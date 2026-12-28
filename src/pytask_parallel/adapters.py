@@ -47,6 +47,8 @@ from pytask_parallel.utils import prepare_task_for_serialization
 from pytask_parallel.workers.invocation import invoke_distributed
 from pytask_parallel.workers.serialization import serialize_argument
 
+_MIN_SLURM_POLL_INTERVAL = 0.001
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -474,7 +476,7 @@ def create_dask_executor(  # noqa: PLR0913
     )
 
 
-def create_slurm_executor(  # noqa: PLR0913
+def create_slurm_executor(  # noqa: C901, PLR0913
     session: Session,
     *,
     worker: TaskWorker,
@@ -499,6 +501,14 @@ def create_slurm_executor(  # noqa: PLR0913
         for v in (poll_interval, result_timeout)
     ):
         msg = "Slurm poll_interval and result_timeout must be positive finite seconds."
+        raise ValueError(msg)
+    if poll_interval < _MIN_SLURM_POLL_INTERVAL:
+        msg = (
+            f"Slurm poll_interval must be at least {_MIN_SLURM_POLL_INTERVAL} seconds."
+        )
+        raise ValueError(msg)
+    if not isinstance(work_dir, str) or not work_dir.strip():
+        msg = "Slurm work_dir must be a nonempty string."
         raise ValueError(msg)
     if max_pending is not None and (type(max_pending) is not int or max_pending < 1):
         msg = "Slurm max_pending must be a positive integer."

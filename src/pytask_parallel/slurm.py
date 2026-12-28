@@ -62,6 +62,7 @@ _FAILURES = {
     "OUT_OF_MEMORY",
     "PREEMPTED",
     "REVOKED",
+    "SPECIAL_EXIT",
     "TIMEOUT",
     "CANCELLED",
 }
@@ -85,6 +86,30 @@ def _filter_slurm_environment(export: list[str] | None) -> Iterator[None]:
         os.environ.update(saved)
 
 
+def _read_job_record(path: Path) -> dict[str, Any] | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        msg = f"Unreadable Slurm job record {path}."
+        raise ExecutionStateUnknownError(msg) from error
+    if not isinstance(record, dict):
+        msg = f"Invalid Slurm job record in {path}."
+        raise ExecutionStateUnknownError(msg)
+    return record
+
+
+def _record_created_at(record: dict[str, Any], path: Path) -> float:
+    created = record.get("created_at")
+    if type(created) in (int, float):
+        return float(created)
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _unfinished_records(
     directory: Path,
 ) -> dict[str, tuple[int | None, Path, float]]:
@@ -94,35 +119,34 @@ def _unfinished_records(
         children = list(directory.iterdir())
     except FileNotFoundError:
         return records
+    except OSError as error:
+        msg = f"Unreadable Slurm job directory {directory}: {error}"
+        raise ExecutionStateUnknownError(msg) from error
     for child in children:
+        if child.is_symlink():
+            msg = f"Invalid symlinked Slurm job directory {child}."
+            raise ExecutionStateUnknownError(msg)
         if not child.is_dir():
             continue
         path = child / "job.json"
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        record = _read_job_record(path)
+        if record is None:
             continue
-        except ValueError as error:
-            msg = f"Unreadable Slurm job record {path}."
-            raise ExecutionStateUnknownError(msg) from error
-        name = record.get("name") if isinstance(record, dict) else None
-        number = record.get("job_id") if isinstance(record, dict) else None
+        name = record.get("name")
+        number = record.get("job_id")
+        state = record.get("state")
         if (
             not isinstance(name, str)
             or not name
             or name in records
             or (number is not None and type(number) is not int)
+            or not isinstance(state, str)
         ):
-            msg = f"Invalid Slurm job identity in {path}."
+            msg = f"Invalid Slurm job record in {path}."
             raise ExecutionStateUnknownError(msg)
-        if record.get("state") not in _TERMINAL:
-            created = record.get("created_at")
-            if type(created) not in (int, float):
-                try:
-                    created = path.stat().st_mtime
-                except OSError:
-                    created = 0.0
-            records[name] = (number, path, float(created))
+        if state not in _TERMINAL:
+            created = _record_created_at(record, path)
+            records[name] = (number, path, created)
     return records
 
 
@@ -266,6 +290,11 @@ def validate_job_options(options: dict[str, Any]) -> None:
     if unknown := options.keys() - allowed:
         msg = f"Unknown Slurm options {sorted(unknown)}. Expected {sorted(allowed)}."
         raise ValueError(msg)
+    for key in allowed & options.keys():
+        value = options[key]
+        if not isinstance(value, str) or not value.strip():
+            msg = f"Slurm option {key!r} must be a nonempty string."
+            raise ValueError(msg)
 
 
 def task_resources(task: PTask) -> dict[str, Any]:
@@ -696,8 +725,18 @@ class SlurmBackend:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.monitor.initialize()
 
+    def _environment(self) -> dict[str, str]:
+        if self.export is None:
+            return dict(os.environ)
+        missing = [key for key in self.export if key not in os.environ]
+        if missing:
+            msg = f"Slurm export variables are not set: {', '.join(missing)}."
+            raise ValueError(msg)
+        return {key: os.environ[key] for key in self.export}
+
     def submit(self, task: PTask, argument: PTask) -> Future[TaskResult]:
         """Serialize before submission so compute nodes never read partial input."""
+        environment = self._environment()
         publish = (
             partial(self.report_progress, task.signature)
             if self.report_progress
@@ -706,11 +745,6 @@ class SlurmBackend:
         if publish:
             publish(TaskProgress(TaskExecutionStatus.STAGING))
         options = job_options(task, self.options)
-        environment = (
-            dict(os.environ)
-            if self.export is None
-            else {key: os.environ[key] for key in self.export}
-        )
         environment["PYTASK_SLURM_WORKER"] = "1"
         # PySlurm requests the CPUs but does not set the sbatch worker variable.
         environment["SLURM_CPUS_PER_TASK"] = str(options.get("cpus_per_task", 1))

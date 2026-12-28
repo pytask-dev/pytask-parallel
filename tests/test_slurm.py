@@ -789,6 +789,30 @@ def test_export_strips_inherited_slurm_environment(tmp_path, monkeypatch):
     }
 
 
+def test_submit_uses_project_root_as_working_directory(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    session = Mock(config={"root": root})
+    executor = create_slurm_executor(session, worker=TaskWorker(), work_dir="jobs")
+    backend = executor.backend.worker_backend
+    backend.directory.mkdir(parents=True)
+    seen = {}
+    client = backend.monitor.client = Mock()
+
+    def description(**kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(submit=lambda: 7)
+
+    client.JobSubmitDescription.side_effect = description
+    task = Task(base_name="example", path=root / "task.py", function=json.dumps)
+    try:
+        backend.submit(task, task)
+    finally:
+        backend.shutdown()
+        session.config["_remote_runner"].shutdown()
+    assert seen["working_directory"] == str(root.resolve())
+
+
 def test_missing_export_variable_fails_before_submission(tmp_path, monkeypatch):
     key = "PYTASK_SLURM_MISSING_EXPORT"
     monkeypatch.delenv(key, raising=False)

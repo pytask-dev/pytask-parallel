@@ -706,6 +706,7 @@ class SlurmBackend:
         report_progress: Callable[[str, TaskProgress], None] | None = None,
         export: list[str] | None = None,
         launcher: list[str] | None = None,
+        working_directory: Path | None = None,
     ) -> None:
         self.accounting = accounting
         self.report_progress = report_progress
@@ -716,6 +717,9 @@ class SlurmBackend:
         self.directory = directory
         self.options = options
         self.grace = grace
+        self.working_directory = Path(
+            working_directory if working_directory is not None else Path.cwd()
+        ).resolve()
         self.running_ids: set[int | str] = set()
         self.monitor = monitor
         monitor.owners += 1
@@ -779,7 +783,7 @@ class SlurmBackend:
                 description = self.monitor.client.JobSubmitDescription(
                     name=name,
                     script=f"#!/bin/sh\nexec {command}\n",
-                    working_directory=str(Path.cwd()),
+                    working_directory=str(self.working_directory),
                     standard_output=str(directory / "job.log"),
                     # PySlurm can see an empty native environment.
                     environment=environment,

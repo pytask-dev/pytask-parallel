@@ -552,6 +552,7 @@ def create_slurm_executor(  # noqa: C901, PLR0913
         else None,
         export=export,
         launcher=launcher,
+        working_directory=session.config["root"],
     )
     return Executor(
         OrchestratedBackend(

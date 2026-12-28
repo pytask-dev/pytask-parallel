@@ -148,4 +148,4 @@ exclude_also = [
 # Development only. After pytask 0.8 is released, raise the dependency minimum to
 # ``pytask>=0.8.0`` and remove this local source override before publishing.
 [tool.uv.sources]
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "3bede44cf2eb9ef76ac48be04263a9c2a269c1db" }
+pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "6c34e9529ac71e6d6a37b7c24d2e6debf01f9256" }

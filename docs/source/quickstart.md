@@ -49,9 +49,10 @@ n_workers = "auto"
 
 ```{note}
 The legacy flat `n_workers` and `parallel_backend` options in
-`[tool.pytask.ini_options]` or `[tool.pytask]` still work, but emit a deprecation
-warning. Run `pytask config migrate` to move them into
-`[tool.pytask.plugins.parallel]`.
+`[tool.pytask.ini_options]` or `[tool.pytask]` still work in pytask 0.8, but emit a
+deprecation warning and will be removed in pytask 0.9. Run `pytask config migrate` to
+move them into `[tool.pytask.plugins.parallel]`; the migration command remains
+available through pytask 0.10 (or longer if needed).
 ```
 
 To specify the parallel backend, pass the `--parallel-backend` option. The following

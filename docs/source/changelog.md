@@ -7,6 +7,7 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 ## Unreleased
 
+- {pull}`238` adds an experimental [Slurm executor](slurm.md) for shared filesystems.
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
 - Add lazy [environment provisioning](environment_provisioning.md) for opt-in executors

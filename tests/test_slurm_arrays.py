@@ -1,0 +1,229 @@
+"""Contract checks for the experiment. No Slurm commands run here."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from pytask import ExecutionStateUnknownError
+from pytask import ExecutorRegistry
+from pytask import ExitCode
+from pytask import Task
+from pytask import TaskWorker
+from pytask import build
+
+from experiments import slurm_arrays
+from experiments.slurm_arrays import ArrayExecutor
+from experiments.slurm_arrays import Element
+
+
+@pytest.fixture
+def controller(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm_arrays, "import_module", lambda _: client)
+    rows = {}
+    client.Jobs.load.return_value = rows
+
+    def description(**options):
+        def submit():
+            number = 100 + 10 * len(rows)
+            array = options["array"]
+            indices = range(1, int(array.split("-")[1]) + 1) if array else [None]
+            for i in indices:
+                rows[number + (i or 0)] = SimpleNamespace(
+                    name=options["name"],
+                    array_id=number if array else None,
+                    array_task_id=i,
+                    array_tasks_waiting=None,
+                    state="FAILED",
+                )
+            return number
+
+        return SimpleNamespace(submit=submit)
+
+    client.JobSubmitDescription.side_effect = description
+    return client
+
+
+def _task(name, *markers):
+    return Task(
+        base_name=name, path=Path(__file__), function=json.dumps, markers=list(markers)
+    )
+
+
+def test_compatible_runs_only(tmp_path, controller):
+    executor = ArrayExecutor(tmp_path, TaskWorker(), 6)
+    first = SimpleNamespace(name="try_first")
+    d, e = _task("d"), _task("e")
+    for task in (d, e):
+        task.attributes["_resources"] = {"cpus": 2}
+    jobs = executor.submit_many(
+        [
+            _task("a", first),
+            _task("b", first),
+            _task("c"),
+            d,
+            e,
+            _task("f"),
+        ]
+    )
+    executor.shutdown()
+    calls = controller.JobSubmitDescription.call_args_list
+    assert [c.kwargs["array"] for c in calls] == ["1-2", None, "1-2", None]
+    assert [c.kwargs["cpus_per_task"] for c in calls] == [1, 1, 2, 1]
+    assert len({j.identity for j in jobs}) == 6
+    assert all(isinstance(j.exception(), RuntimeError) for j in jobs)
+
+
+def test_partial_flush_and_buffered_cancel(tmp_path, controller):
+    executor = ArrayExecutor(tmp_path, TaskWorker(), 3, window=0.5)
+    job = executor.submit(_task("a"))
+    job.cancel()
+    other = executor.submit(_task("b"))
+    executor.shutdown()
+    assert job.cancelled()
+    assert isinstance(other.exception(), RuntimeError)
+    controller.JobSubmitDescription.assert_called_once()
+    assert controller.JobSubmitDescription.call_args.kwargs["array"] is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Batch scripts require POSIX")
+def test_engine_dispatch(tmp_path, controller, monkeypatch):
+    # Execute each script locally, just as a Slurm array element would.
+    rows = controller.Jobs.load.return_value
+
+    def description(**options):
+        def submit():
+            number = 100 + 10 * len(rows)
+            array = options["array"]
+            indices = range(1, int(array.split("-")[1]) + 1) if array else [None]
+            for i in indices:
+                env = options["environment"].copy()
+                env["SLURM_JOB_ID"] = str(number)
+                if i:
+                    env["SLURM_ARRAY_TASK_ID"] = str(i)
+                proc = subprocess.run(  # noqa: S603
+                    ["/bin/sh", "-c", options["script"]], env=env, check=False
+                )
+                rows[number + (i or 0)] = SimpleNamespace(
+                    name=options["name"],
+                    array_id=number if array else None,
+                    array_task_id=i,
+                    array_tasks_waiting=None,
+                    state="FAILED" if proc.returncode else "COMPLETED",
+                )
+            return number
+
+        return SimpleNamespace(submit=submit)
+
+    controller.JobSubmitDescription.side_effect = description
+    init = ExecutorRegistry.__init__
+
+    def register(registry):
+        init(registry)
+
+        def factory(_session, *, worker, **_kwargs):
+            return ArrayExecutor(tmp_path, worker, 4, window=0.2)
+
+        registry.register(
+            "arrays", factory, shared_memory=False, exclusive_process=True
+        )
+
+    monkeypatch.setattr(ExecutorRegistry, "__init__", register)
+    (tmp_path / "task_arrays.py").write_text("""
+import os
+from pathlib import Path
+from pytask import mark, task
+
+@task(is_generator=True)
+def task_make():
+    @task
+    def task_child(produces=Path("child")):
+        produces.write_text("generated")
+
+@mark.try_first
+@mark.exclusive_group("fit")
+def task_a(produces=Path("a")):
+    produces.write_text(os.environ["SLURM_JOB_ID"])
+
+@mark.try_first
+@mark.exclusive_group("fit")
+def task_b(produces=Path("b")):
+    produces.write_text(os.environ["SLURM_JOB_ID"])
+
+def task_left(produces=Path("left")):
+    produces.write_text(os.environ["SLURM_ARRAY_TASK_ID"])
+
+def task_right(produces=Path("right")):
+    produces.write_text(os.environ["SLURM_ARRAY_TASK_ID"])
+
+def task_join(child=Path("child"),a=Path("a"),b=Path("b"),produces=Path("out")):
+    assert a.read_text()!=b.read_text()
+    produces.write_text(child.read_text())
+""")
+    session = build(
+        paths=tmp_path, executor="arrays", experimental={"execution-engine": True}
+    )
+    assert session.exit_code == ExitCode.OK
+    assert (tmp_path / "out").read_text() == "generated"
+    assert len(session.execution_reports) == 7
+    assert (tmp_path / "left").read_text() != (tmp_path / "right").read_text()
+
+
+@pytest.mark.parametrize("terminal", ["CANCELLED", None])
+def test_element_cancel_requires_confirmation(
+    tmp_path, monkeypatch, controller, terminal
+):
+    cancel = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(slurm_arrays.subprocess, "run", cancel)
+    job = Element(controller, tmp_path, _task("queued"))
+    job.number = 71
+    job.index = 4
+    job.cancel()
+    job.request_stop()
+    job.request_stop()
+    cancel.assert_called_once_with(["scancel", "71_4"], check=True, timeout=10)
+    assert not job.done()
+    job.update(terminal, 0)
+    if terminal:
+        assert job.cancelled()
+    else:
+        with pytest.raises(ExecutionStateUnknownError, match="71_4"):
+            job.result(timeout=0)
+
+
+def test_grouped_row_cannot_confirm_missing_element(tmp_path, controller, monkeypatch):
+    cancel = Mock()
+    monkeypatch.setattr(slurm_arrays.subprocess, "run", cancel)
+    controller.Jobs.load.return_value = {
+        71: SimpleNamespace(name="wave", array_id=71, array_tasks_waiting="1,3-5%2")
+    }
+    executor = ArrayExecutor(tmp_path, TaskWorker(), 2)
+    executor.shutdown()
+    for index in (2, 4):
+        job = Element(controller, tmp_path, _task(f"case_{index}"))
+        job.name, job.number, job.index = "wave", 71, index
+        job.cancel()
+        executor.active.append(job)
+    executor._poll()  # noqa: SLF001
+    missing, queued = executor.active
+    assert missing.missing_since is not None
+    assert queued.missing_since is None
+    cancel.assert_called_once_with(["scancel", "71_4"], check=True, timeout=10)
+
+
+def test_lost_reply_stops_remaining_groups(tmp_path, controller):
+    controller.JobSubmitDescription.return_value.submit.side_effect = TimeoutError
+    controller.JobSubmitDescription.side_effect = None
+    executor = ArrayExecutor(tmp_path, TaskWorker(), 3)
+    jobs = executor.submit_many(
+        [_task("a"), _task("b"), _task("c", SimpleNamespace(name="try_last"))]
+    )
+    executor.shutdown()
+    controller.JobSubmitDescription.return_value.submit.assert_called_once()
+    assert all(isinstance(j.exception(), ExecutionStateUnknownError) for j in jobs)

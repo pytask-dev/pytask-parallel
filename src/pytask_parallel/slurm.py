@@ -463,13 +463,21 @@ class SlurmMonitor:
         self.stop = Event()
         self.thread = Thread(target=self._monitor, name="pytask-slurm", daemon=True)
         self.owners = 0
+        self._state_lock = Lock()
 
     def initialize(self) -> None:
         """Provision once even when several routes start concurrently."""
-        with _RPC:
-            if self.thread.ident is None:
+        with self._state_lock:
+            if self.thread.is_alive():
+                return
+            if self.thread.ident is not None or self.stop.is_set():
+                self.stop = Event()
+                self.thread = Thread(
+                    target=self._monitor, name="pytask-slurm", daemon=True
+                )
+            with _RPC:
                 self.client = import_module("pyslurm")
-                self.thread.start()
+            self.thread.start()
 
     def _monitor(self) -> None:
         while not self.stop.wait(self.interval):
@@ -574,9 +582,11 @@ class SlurmMonitor:
 
     def close(self) -> None:
         """Stop polling even when backend shutdown did not release the monitor."""
-        self.stop.set()
-        if self.thread.ident is not None and self.thread is not current_thread():
-            self.thread.join()
+        with self._state_lock:
+            self.stop.set()
+            thread = self.thread
+        if thread.ident is not None and thread is not current_thread():
+            thread.join()
 
     def fail_pending(self, reason: str) -> None:
         """Settle remaining futures while retaining files for restart checks."""

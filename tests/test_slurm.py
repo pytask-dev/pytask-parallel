@@ -461,6 +461,27 @@ def test_poll_failure_releases_running_identity(tmp_path):
         job.result(timeout=0)
 
 
+def test_monitor_restarts_after_close(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "import_module", lambda _: client)
+    monitor = slurm.SlurmMonitor(0.01)
+    monitor.close()
+    assert not monitor.thread.is_alive()
+    monitor.initialize()
+    first = monitor.thread
+    assert first.is_alive()
+    monitor.close()
+    assert not first.is_alive()
+    monitor.initialize()
+    second = monitor.thread
+    try:
+        assert second is not first
+        assert second.is_alive()
+    finally:
+        monitor.close()
+    assert not second.is_alive()
+
+
 def test_completed_job_survives_controller_outage(tmp_path):
     monitor = slurm.SlurmMonitor(1)
     monitor.client = Mock()

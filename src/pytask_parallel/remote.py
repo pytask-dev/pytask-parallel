@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from abc import ABC
-from abc import abstractmethod
 from concurrent.futures import Future
 from concurrent.futures import wait
 from dataclasses import dataclass
@@ -37,21 +35,60 @@ _In_contra = TypeVar("_In_contra", contravariant=True)
 _Out = TypeVar("_Out")
 
 
-class Backend(Protocol[_In_contra, _Out]):
-    """Submit to a bound callable. Only the argument crosses the worker boundary."""
+class TaskBackend(Protocol):
+    """Run a complete task, including any staging and restoration."""
 
-    def submit(self, task: PTask, argument: _In_contra) -> Future[_Out]:
-        """Use task metadata locally when scheduling the argument."""
+    def submit(self, task: PTask) -> Future[TaskResult]:
+        """Return a future covering the whole task."""
 
     def shutdown(self) -> None:
         """Release owned resources."""
 
 
-class OrchestratedBackend(Backend[_In_contra, _Out], Protocol[_In_contra, _Out]):
-    """Provision once before the first backend submission."""
+class WorkerBackend(Protocol[_In_contra, _Out]):
+    """Use task metadata locally and send only the argument to the worker."""
 
     def initialize(self) -> None:
-        """Establish the connection without blocking the coordinator."""
+        """Prepare the worker backend before concurrent submissions."""
+
+    def submit(self, task: PTask, argument: _In_contra) -> Future[_Out]:
+        """Submit one worker argument using local task metadata."""
+
+    def shutdown(self) -> None:
+        """Release owned resources."""
+
+
+class CapacityPolicy(Protocol):
+    """Translate outstanding tasks into a scheduler capacity snapshot."""
+
+    def capacity(self, outstanding: int, /) -> Capacity:
+        """Report total and currently available capacity."""
+
+
+@dataclass(frozen=True)
+class FixedCapacity:
+    """Reserve one slot per outstanding task."""
+
+    n_workers: int
+
+    def capacity(self, outstanding: int, /) -> Capacity:
+        """Subtract outstanding tasks from the configured limit."""
+        return Capacity(
+            Resources(self.n_workers), Resources(max(0, self.n_workers - outstanding))
+        )
+
+
+class UnlimitedCapacity:
+    """Let the external scheduler manage concurrency."""
+
+    def capacity(self, _outstanding: int, /) -> Capacity:
+        """Accept work independently of the current backlog."""
+        return Capacity(Resources(None), Resources(None))
+
+
+def worker_capacity(limit: int | None) -> CapacityPolicy:
+    """Choose the default policy for a worker limit."""
+    return UnlimitedCapacity() if limit is None else FixedCapacity(limit)
 
 
 class _Cancellation:
@@ -71,37 +108,29 @@ class _Cancellation:
             raise asyncio.CancelledError
 
 
-_B = TypeVar("_B", bound=Backend[Any, Any])
+_B = TypeVar("_B", bound=TaskBackend)
 
 
 @dataclass
-class _Executor(ABC, Generic[_B]):
+class Executor(Generic[_B]):
     """Count outer futures until the result is ready for the coordinator."""
 
     backend: _B
-    n_workers: int | None
+    policy: CapacityPolicy
     _pending: set[Future[TaskResult]] = field(default_factory=set, init=False)
     _closed: bool = field(default=False, init=False)
 
-    @abstractmethod
-    def _submit(self, task: PTask) -> Future[TaskResult]: ...
-
     def capacity(self) -> Capacity:
-        """Release slots only once the coordinator can consume the result."""
+        """Count each task until its outer future settles."""
         self._pending = {f for f in self._pending if not f.done()}
-        return Capacity(
-            Resources(self.n_workers),
-            Resources(
-                None if self.n_workers is None else self.n_workers - len(self._pending)
-            ),
-        )
+        return self.policy.capacity(len(self._pending))
 
     def submit(self, task: PTask) -> Future[TaskResult]:
         """Track the whole submission against this route."""
         if self._closed:
             msg = "Cannot submit to a closed executor."
             raise RuntimeError(msg)
-        future = self._submit(task)
+        future = self.backend.submit(task)
         self._pending.add(future)
         return future
 
@@ -112,23 +141,14 @@ class _Executor(ABC, Generic[_B]):
         self._closed = True
         wait(f for f in self._pending if not f.done())
         self._pending.clear()
-        self._drain_backend()
-
-    def _drain_backend(self) -> None:
         self.backend.shutdown()
 
 
-class DirectExecutor(_Executor[Backend[PTask, TaskResult]]):
-    """Send tasks directly to workers with access to the same paths."""
-
-    def _submit(self, task: PTask) -> Future[TaskResult]:
-        return self.backend.submit(task, task)
-
-
 @dataclass
-class OrchestratedExecutor(_Executor[OrchestratedBackend[Any, Any]]):
+class OrchestratedBackend:
     """Overlap backend initialization with optional bounded staging."""
 
+    worker_backend: WorkerBackend[Any, Any]
     runner: EventLoopRunner
     root: Path
     transport: Transport | None
@@ -138,18 +158,20 @@ class OrchestratedExecutor(_Executor[OrchestratedBackend[Any, Any]]):
         default_factory=lambda: asyncio.Semaphore(8), init=False
     )
 
-    def _submit(self, task: PTask) -> Future[TaskResult]:
+    def submit(self, task: PTask) -> Future[TaskResult]:
+        """Return a future that includes product restoration."""
         cancellation = _Cancellation()
         return self.runner.submit(
             self._run(task, cancellation), on_cancel=cancellation.request
         )
 
-    def _drain_backend(self) -> None:
+    def shutdown(self) -> None:
+        """Wait for provisioning before releasing backend resources."""
         # Even if every caller was cancelled or staging failed, the backend
         # can still be provisioning. Only the coordinator waits synchronously.
         if self._initialization is not None:
             self._settled.wait()
-        self.backend.shutdown()
+        self.worker_backend.shutdown()
 
     def _initialized(self, task: asyncio.Task[None]) -> None:
         self._settled.set()
@@ -160,7 +182,7 @@ class OrchestratedExecutor(_Executor[OrchestratedBackend[Any, Any]]):
         cancellation.check()
         if self._initialization is None:
             self._initialization = asyncio.create_task(
-                asyncio.to_thread(self.backend.initialize)
+                asyncio.to_thread(self.worker_backend.initialize)
             )
             self._initialization.add_done_callback(self._initialized)
 
@@ -204,7 +226,7 @@ class OrchestratedExecutor(_Executor[OrchestratedBackend[Any, Any]]):
 
         def submit() -> Future[Any]:
             cancellation.check()
-            return self.backend.submit(task, argument)
+            return self.worker_backend.submit(task, argument)
 
         return await asyncio.to_thread(submit), restoration
 

@@ -18,7 +18,7 @@ from pytask_parallel.adapters import CoiledBackend
 from pytask_parallel.adapters import _task_key
 from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
-from pytask_parallel.remote import OrchestratedExecutor
+from pytask_parallel.remote import OrchestratedBackend
 
 coiled = pytest.importorskip("coiled")
 distributed = pytest.importorskip("distributed")
@@ -39,9 +39,9 @@ def test_capacity(tmp_path, workers, slots, monkeypatch):
     session = Session(config={"root": tmp_path})
     executor = create_coiled_executor(session, worker=TaskWorker(), n_workers=workers)
     other = create_coiled_executor(session, worker=TaskWorker())
-    assert isinstance(executor, OrchestratedExecutor)
-    assert isinstance(other, OrchestratedExecutor)
-    assert executor.runner is other.runner
+    assert isinstance(executor.backend, OrchestratedBackend)
+    assert isinstance(other.backend, OrchestratedBackend)
+    assert executor.backend.runner is other.backend.runner
     assert executor.capacity().available.n_workers == slots
     assert executor.capacity().total.n_workers == slots
     executor.shutdown()
@@ -167,7 +167,7 @@ def test_real_function_with_local_client(tmp_path, monkeypatch, transport):
         try:
             task = TaskWithoutPath(name="compute", function=task_a)
             future = executor.submit(task)
-            assert (executor.transport is None) == (transport == "direct")
+            assert (executor.backend.transport is None) == (transport == "direct")
             assert executor.capacity().available.n_workers is None
             assert future.result(15).exc_info is None
         finally:
@@ -217,9 +217,9 @@ def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
 def test_worker_isolation(tmp_path, options, exclusive):
     session = Session(config={"root": tmp_path})
     executor = create_coiled_executor(session, worker=TaskWorker(), **options)
-    assert isinstance(executor.backend, CoiledBackend)
-    assert isinstance(executor.backend.func, partial)
-    worker = executor.backend.func.keywords["worker"]
+    assert isinstance(executor.backend.worker_backend, CoiledBackend)
+    assert isinstance(executor.backend.worker_backend.func, partial)
+    worker = executor.backend.worker_backend.func.keywords["worker"]
     assert worker.exclusive_process is exclusive
     assert worker.shared_memory is False
     executor.shutdown()

@@ -10,7 +10,7 @@ from pytask import TaskWorker
 
 from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
-from pytask_parallel.remote import OrchestratedExecutor
+from pytask_parallel.remote import OrchestratedBackend
 from pytask_parallel.transport import run_remote_task
 from pytask_parallel.transport import stage_task
 from pytask_parallel.transports import configure_transports
@@ -87,9 +87,9 @@ def test_reuse(tmp_path):
         )
         for spec in config["_named_executors"].values()
     ]
-    assert isinstance(executors[0], OrchestratedExecutor)
-    assert isinstance(executors[1], OrchestratedExecutor)
-    assert executors[0].transport is executors[1].transport
+    assert isinstance(executors[0].backend, OrchestratedBackend)
+    assert isinstance(executors[1].backend, OrchestratedBackend)
+    assert executors[0].backend.transport is executors[1].backend.transport
     for executor in executors:
         executor.shutdown()
     pytask_unconfigure(session)

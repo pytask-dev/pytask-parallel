@@ -32,6 +32,10 @@ from pytask_parallel.adapters import create_slurm_executor
 from pytask_parallel.slurm import SlurmJob
 
 
+class FakeRPCError(RuntimeError):
+    """Mimic pyslurm.RPCError for a missing controller job."""
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires a POSIX batch shell")
 def test_mixed_slurm(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(tmp_path.parent))
@@ -153,12 +157,14 @@ def test_cancel_rpc_failure(tmp_path):
     assert job.cancelled()
 
 
-@pytest.mark.parametrize("failure", ["missing", "offline"])
+@pytest.mark.parametrize("failure", ["none", "rpc", "offline"])
 def test_cancel_retries_after_controller_recovers(tmp_path, failure):
     client = Mock()
-    recovered = SimpleNamespace(name="ours")
-    if failure == "missing":
+    recovered = SimpleNamespace(name="ours", state="RUNNING")
+    if failure == "none":
         client.Job.load.side_effect = [None, recovered]
+    elif failure == "rpc":
+        client.Job.load.side_effect = [FakeRPCError("Invalid job id"), recovered]
     else:
         client.Job.load.side_effect = [RuntimeError("offline"), recovered]
     job = SlurmJob(client, 9, tmp_path)

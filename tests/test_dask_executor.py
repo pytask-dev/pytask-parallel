@@ -47,8 +47,8 @@ def test_external(tmp_path, cluster, route):
             executor = create_dask_executor(
                 session, worker=TaskWorker(exclusive_process=False), **options
             )
-        assert (executor.transport is None) == (route == "direct")
-        assert isinstance(executor.backend, DaskBackend)
+        assert (executor.backend.transport is None) == (route == "direct")
+        assert isinstance(executor.backend.worker_backend, DaskBackend)
         assert executor.capacity().available.n_workers is None
         try:
             result = executor.submit(
@@ -59,9 +59,9 @@ def test_external(tmp_path, cluster, route):
             executor.shutdown()
             pytask_unconfigure(session)
         if route == "address":
-            assert executor.backend.client.status == "closed"
+            assert executor.backend.worker_backend.client.status == "closed"
         else:
-            assert executor.backend.client is client
+            assert executor.backend.worker_backend.client is client
         assert client.submit(int, 42).result() == 42
 
 
@@ -98,9 +98,9 @@ def test_no_implicit_discovery(tmp_path, cluster):
     session = Session(config={"root": tmp_path})
     with Client(cluster) as existing:
         executor = create_dask_executor(session, worker=TaskWorker(), n_workers=1)
-        assert executor.transport is None
-        assert isinstance(executor.backend, DaskBackend)
-        assert executor.backend.client is None
+        assert executor.backend.transport is None
+        assert isinstance(executor.backend.worker_backend, DaskBackend)
+        assert executor.backend.worker_backend.client is None
         executor.shutdown()
         assert Client.current() is existing
 

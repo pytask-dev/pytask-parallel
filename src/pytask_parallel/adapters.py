@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import re
-from concurrent.futures import Executor
+from concurrent.futures import Executor as Pool
 from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import replace
@@ -28,8 +28,10 @@ from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.remote import DirectExecutor
-from pytask_parallel.remote import OrchestratedExecutor
+from pytask_parallel.remote import Executor
+from pytask_parallel.remote import FixedCapacity
+from pytask_parallel.remote import OrchestratedBackend
+from pytask_parallel.remote import worker_capacity
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
@@ -45,7 +47,7 @@ if TYPE_CHECKING:
     from pytask import TaskResult
     from pytask import TaskWorker
 
-    from pytask_parallel.remote import OrchestratedBackend
+    from pytask_parallel.remote import WorkerBackend
     from pytask_parallel.transport import RemoteResult
 
 
@@ -139,24 +141,29 @@ def create_pool_executor(
     session: Session,
     *,
     worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
     n_workers: int | None = None,
-) -> DirectExecutor | OrchestratedExecutor:
+) -> Executor[PoolBackend] | Executor[OrchestratedBackend]:
     """Bind the common worker and let the coordinator measure capacity."""
     limit = n_workers if n_workers is not None else session.config["n_workers"]
     spec = registry.registry.get(kind)
-    factory = partial(PoolBackend, kind, session, limit)
     if spec is not None and spec.remote:
         worker = replace(worker, shared_memory=False, exclusive_process=False)
         return _orchestrated(
-            session, factory(partial(run_remote_task, worker=worker)), limit, None
+            session,
+            RemotePoolBackend(
+                kind, session, limit, partial(run_remote_task, worker=worker)
+            ),
+            limit,
+            None,
         )
     if spec is not None:
         shared = spec.worker_type == WorkerType.THREADS
         worker = replace(worker, shared_memory=shared, exclusive_process=not shared)
-    return DirectExecutor(factory(worker.run), limit)
+    return Executor(PoolBackend(kind, session, limit, worker.run), FixedCapacity(limit))
 
 
-class PoolBackend(Generic[_Arg, _T]):
+class _PoolBackend(Generic[_Arg, _T]):
     """Start a registered pool on first submission."""
 
     def __init__(
@@ -170,13 +177,13 @@ class PoolBackend(Generic[_Arg, _T]):
         self.session = session
         self.kind = kind
         self.workers = workers
-        self.pool: Executor | None = None
+        self.pool: Pool | None = None
 
     def initialize(self) -> None:
         """Create the pool once before concurrent submissions."""
         self.pool = self._create_pool()
 
-    def _create_pool(self) -> Executor:
+    def _create_pool(self) -> Pool:
         set_worker_root(self.session.config["root"])
         if (
             self.kind == ParallelBackend.LOKY
@@ -185,21 +192,33 @@ class PoolBackend(Generic[_Arg, _T]):
             return independent_loky_executor(self.workers)
         return registry.get_parallel_backend(self.kind, n_workers=self.workers)
 
-    def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
-        """Direct pools start on the coordinator's first submission."""
-        if self.pool is None:
-            self.pool = self._create_pool()
-        if (
-            argument is task
-            and registry.registry[self.kind].worker_type == WorkerType.PROCESSES
-        ):
-            prepare_task_for_serialization(task)
-        return _as_future(self.pool.submit(self.func, argument))
-
     def shutdown(self) -> None:
         """Close a provisioned pool."""
         if self.pool is not None:
             self.pool.shutdown(wait=True)
+
+
+class PoolBackend(_PoolBackend["PTask", "TaskResult"]):
+    """Run tasks directly in a local pool."""
+
+    def submit(self, task: PTask) -> Future[TaskResult]:
+        """Initialize the pool on the first task."""
+        if self.pool is None:
+            self.pool = self._create_pool()
+        if registry.registry[self.kind].worker_type == WorkerType.PROCESSES:
+            prepare_task_for_serialization(task)
+        return _as_future(self.pool.submit(self.func, task))
+
+
+class RemotePoolBackend(_PoolBackend[Payload, "RemoteResult"]):
+    """Submit staged payloads to a registered remote pool."""
+
+    def submit(self, task: PTask, argument: Payload) -> Future[RemoteResult]:
+        """Run an already staged task."""
+        if self.pool is None:
+            msg = f"Remote pool not initialized for {task.name!r}."
+            raise RuntimeError(msg)
+        return _as_future(self.pool.submit(self.func, argument))
 
 
 def _task_key(task: PTask) -> str:
@@ -262,10 +281,11 @@ def create_coiled_executor(
     session: Session,
     *,
     worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
     n_workers: int | list[int] | None = None,
     transport: str | None = None,
     **options: object,
-) -> OrchestratedExecutor:
+) -> Executor[OrchestratedBackend]:
     """Configure the worker, admission limit and transport for a Coiled route."""
     if n_workers is not None and not (
         (type(n_workers) is int and n_workers > 0)
@@ -296,15 +316,18 @@ def create_coiled_executor(
     return _orchestrated(session, CoiledBackend(func, options), limit, transport)
 
 
-def _orchestrated(
-    session: Session,
-    backend: OrchestratedBackend[Payload, RemoteResult]
-    | OrchestratedBackend[PTask, TaskResult],
-    limit: int | None,
-    transport: str | None,
-) -> OrchestratedExecutor:
+def _remote_runner(session: Session) -> EventLoopRunner:
     if "_remote_runner" not in session.config:
         session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
+    return session.config["_remote_runner"]
+
+
+def _orchestrated(
+    session: Session,
+    backend: WorkerBackend[Payload, RemoteResult] | WorkerBackend[PTask, TaskResult],
+    limit: int | None,
+    transport: str | None,
+) -> Executor[OrchestratedBackend]:
     resolved = None
     if transport != "direct":
         resolved = (
@@ -312,12 +335,11 @@ def _orchestrated(
             if transport is None
             else session.config["_transports"][transport]
         )
-    return OrchestratedExecutor(
-        backend,
-        limit,
-        session.config["_remote_runner"],
-        session.config["root"],
-        resolved,
+    return Executor(
+        OrchestratedBackend(
+            backend, _remote_runner(session), session.config["root"], resolved
+        ),
+        worker_capacity(limit),
     )
 
 
@@ -376,11 +398,12 @@ def create_dask_executor(  # noqa: PLR0913
     session: Session,
     *,
     worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
     n_workers: int | None = None,
     transport: str | None = None,
     address: str | None = None,
     client: object = None,
-) -> OrchestratedExecutor:
+) -> Executor[OrchestratedBackend]:
     """Select a Dask destination explicitly and infer filesystem access."""
     local = client is None and address is None
     if not local and n_workers is not None:

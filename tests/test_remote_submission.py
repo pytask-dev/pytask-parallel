@@ -16,7 +16,9 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.remote import OrchestratedExecutor
+from pytask_parallel.remote import Executor
+from pytask_parallel.remote import OrchestratedBackend
+from pytask_parallel.remote import worker_capacity
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import run_remote_task
 
@@ -57,7 +59,10 @@ def backend(runner, root, submit=execute, limit=1):
         def shutdown(self):
             pass
 
-    return OrchestratedExecutor(FakeBackend(), limit, runner, root, InlineTransport())
+    return Executor(
+        OrchestratedBackend(FakeBackend(), runner, root, InlineTransport()),
+        worker_capacity(limit),
+    )
 
 
 def request_cancel(runner, future):
@@ -234,7 +239,7 @@ def test_staging_slot_released_before_job_completion(tmp_path, runner):
         return job
 
     executor = backend(runner, tmp_path, submit, 3)
-    executor._staging = StagingLimit(1)  # noqa: SLF001 - observe semaphore contention
+    executor.backend._staging = StagingLimit(1)  # noqa: SLF001 - observe semaphore contention
     task = TaskWithoutPath(name="compute", function=lambda: None)
     first = executor.submit(task)
     try:
@@ -271,7 +276,7 @@ def test_staging_overlaps_one_initialization(tmp_path, runner, monkeypatch):
 
     calls = Mock(side_effect=initialize)
     executor = backend(runner, tmp_path, limit=2)
-    monkeypatch.setattr(executor.backend, "initialize", calls)
+    monkeypatch.setattr(executor.backend.worker_backend, "initialize", calls)
     original = InlineTransport.stage
 
     def stage(self, path):
@@ -308,7 +313,7 @@ def test_startup_failure_is_cached(tmp_path, runner, monkeypatch):
     initialize = Mock(side_effect=ConnectionError("offline"))
     submit = Mock()
     executor = backend(runner, tmp_path, submit, limit=2)
-    monkeypatch.setattr(executor.backend, "initialize", initialize)
+    monkeypatch.setattr(executor.backend.worker_backend, "initialize", initialize)
     task = TaskWithoutPath(name="compute", function=lambda: None)
     for job in [executor.submit(task), executor.submit(task)]:
         with pytest.raises(ConnectionError, match="offline"):
@@ -334,9 +339,9 @@ def test_direct_cancellation_drains_startup(tmp_path, runner, monkeypatch):
 
     submit = Mock()
     executor = backend(runner, tmp_path, submit)
-    executor.transport = None
-    monkeypatch.setattr(executor.backend, "initialize", initialize)
-    monkeypatch.setattr(executor.backend, "shutdown", shutdown)
+    executor.backend.transport = None
+    monkeypatch.setattr(executor.backend.worker_backend, "initialize", initialize)
+    monkeypatch.setattr(executor.backend.worker_backend, "shutdown", shutdown)
     task = TaskWithoutPath(name="work", function=lambda: None)
     with ThreadPoolExecutor(1) as pool:
         future = executor.submit(task)

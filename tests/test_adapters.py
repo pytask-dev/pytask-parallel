@@ -78,7 +78,8 @@ def test_experimental_plugin_name_on_cli(tmp_path, runner):
             config["executors"].register("lab", Lab)
 
         class Lab:
-            def __init__(self, session):
+            def __init__(self, session, *, notify_capacity_changed):
+                assert callable(notify_capacity_changed)
                 print("lab selected")
 
             def capacity(self):

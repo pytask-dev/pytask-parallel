@@ -154,13 +154,13 @@ def prepare_task_for_serialization(task: PTask, *, distributed: bool = False) ->
     # Dynamically loaded task modules appear importable to cloudpickle in the
     # coordinator even when a fresh interpreter cannot import them.
     module = get_module(task.function, getattr(task, "path", None))
-    # A collected file can have a valid import spec only on the coordinator.
-    if module is not None and (
-        (
-            distributed
-            and getattr(task, "path", None) is not None
-            and not module.__package__
-        )
-        or should_pickle_module_by_value(module)
-    ):
+    # Nested task files can have a package name and a valid import spec
+    # only on the coordinator. Keep imported library functions by reference.
+    if module is None:
+        return
+    path = getattr(task, "path", None)
+    collected = path is not None and (
+        not module.__package__ or getattr(module, "__file__", None) == str(path)
+    )
+    if (distributed and collected) or should_pickle_module_by_value(module):
         cloudpickle.register_pickle_by_value(module)

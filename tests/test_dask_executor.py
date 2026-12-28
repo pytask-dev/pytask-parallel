@@ -66,8 +66,11 @@ def test_external(tmp_path, cluster, route):
 
 
 @pytest.mark.parametrize("staged", [False, True])
-def test_local_cluster(tmp_path, staged):
-    (tmp_path / "task_module.py").write_text("""
+@pytest.mark.parametrize("subdir", ["", "nested"])
+def test_local_cluster(tmp_path, staged, subdir):
+    nested = tmp_path / subdir
+    nested.mkdir(exist_ok=True)
+    (nested / "task_module.py").write_text("""
 from pathlib import Path
 def task_compute(produces=Path("result")):
     produces.write_text("local")
@@ -87,7 +90,7 @@ def task_compute(produces=Path("result")):
             paths=tmp_path, experimental=OPT, parallel_backend="dask", n_workers=1
         )
     assert session.exit_code == ExitCode.OK
-    assert (tmp_path / "result").read_text() == "local"
+    assert (nested / "result").read_text() == "local"
     assert "_remote_runner" not in session.config
 
 

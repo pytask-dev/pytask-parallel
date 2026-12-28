@@ -510,7 +510,11 @@ def test_job_record_survives_failure(tmp_path, monkeypatch):
         record = next(tmp_path.glob("*/job.json"))
         assert json.loads(record.read_text())["job_id"] == 42
         options = client.JobSubmitDescription.call_args.kwargs
-        assert set(options["environment"]) == {"PATH", "PYTASK_SLURM_WORKER"}
+        assert set(options["environment"]) == {
+            "PATH",
+            "PYTASK_SLURM_WORKER",
+            "SLURM_CPUS_PER_TASK",
+        }
         assert "exec '/path with space/wrapper'" in options["script"]
         client.Jobs.load.return_value[42].name = options["name"]
         monitor.poll()
@@ -695,6 +699,58 @@ def test_submission_description_error_removes_payload(tmp_path, monkeypatch):
     monkeypatch.setattr(slurm, "import_module", lambda _name: fake)
     slurm.check_previous_jobs(tmp_path, accounting=False)
     backend.shutdown()
+
+
+def test_submit_sets_default_cpus_environment(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    options = {}
+
+    def description(**kwargs):
+        options.update(kwargs)
+        return SimpleNamespace(submit=lambda: 7)
+
+    client.JobSubmitDescription.side_effect = description
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    try:
+        backend.submit(task, task)
+    finally:
+        backend.shutdown()
+    assert "cpus_per_task" not in options
+    assert options["environment"]["SLURM_CPUS_PER_TASK"] == "1"
+
+
+def test_export_strips_inherited_slurm_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.setenv("SLURM_KEEP", "secret")
+    monkeypatch.setenv("KEEP", "visible")
+    monkeypatch.setenv("OTHER", "hidden")
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    seen = {}
+
+    def description(**kwargs):
+        seen["during"] = {key for key in os.environ if key.startswith("SLURM_")}
+        seen["environment"] = kwargs["environment"]
+        return SimpleNamespace(submit=lambda: 7)
+
+    client.JobSubmitDescription.side_effect = description
+    backend = slurm.SlurmBackend(
+        TaskWorker(), tmp_path, {}, monitor, 30, export=["KEEP"]
+    )
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    try:
+        backend.submit(task, task)
+    finally:
+        backend.shutdown()
+    assert seen["during"] == set()
+    assert os.environ["SLURM_JOB_ID"] == "123"
+    assert seen["environment"] == {
+        "KEEP": "visible",
+        "PYTASK_SLURM_WORKER": "1",
+        "SLURM_CPUS_PER_TASK": "1",
+    }
 
 
 def test_local_submission_error_removes_payload(tmp_path, monkeypatch):

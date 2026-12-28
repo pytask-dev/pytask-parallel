@@ -9,6 +9,7 @@ import shlex
 import shutil
 import sys
 from concurrent.futures import Future
+from contextlib import contextmanager
 from functools import partial
 from importlib import import_module
 from pathlib import Path
@@ -36,6 +37,7 @@ from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from types import ModuleType
 
     from pytask import PTask
@@ -63,6 +65,21 @@ _FAILURES = {
 
 
 _TERMINAL = _FAILURES | {"COMPLETED"}
+
+
+@contextmanager
+def _filter_slurm_environment(export: list[str] | None) -> Iterator[None]:
+    """Prevent PySlurm merging inherited SLURM_* variables into an allowlist."""
+    if export is None:
+        yield
+        return
+    saved = {
+        key: os.environ.pop(key) for key in list(os.environ) if key.startswith("SLURM_")
+    }
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
 
 
 def _unfinished_records(directory: Path) -> dict[str, tuple[int | None, Path]]:
@@ -629,8 +646,7 @@ class SlurmBackend:
         )
         environment["PYTASK_SLURM_WORKER"] = "1"
         # PySlurm requests the CPUs but does not set the sbatch worker variable.
-        if "cpus_per_task" in options:
-            environment["SLURM_CPUS_PER_TASK"] = str(options["cpus_per_task"])
+        environment["SLURM_CPUS_PER_TASK"] = str(options.get("cpus_per_task", 1))
         prepare_task_for_serialization(argument, distributed=True)
         directory = Path(mkdtemp(dir=self.directory))
         name = f"pytask-{directory.name}-{task.name}"[:120]
@@ -652,7 +668,7 @@ class SlurmBackend:
         except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
             raise
-        with _RPC:
+        with _RPC, _filter_slurm_environment(self.export):
             try:
                 description = self.monitor.client.JobSubmitDescription(
                     name=name,

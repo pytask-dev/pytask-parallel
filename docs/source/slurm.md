@@ -91,9 +91,9 @@ from pytask import mark, task
 def task_fit(): ...
 ```
 
-The worker receives the requested CPU count in `SLURM_CPUS_PER_TASK`. For GPU jobs use a
-suitable partition and add `"gpus": 1` to the task request. Configure the following
-optional settings directly on the executor.
+The worker receives the requested CPU count in `SLURM_CPUS_PER_TASK`, or `1` when no
+CPU request is set. For GPU jobs use a suitable partition and add `"gpus": 1` to the
+task request. Configure the following optional settings directly on the executor.
 
 - `max_pending = 2` starts with room for two submissions. At each scheduling decision
   the executor can admit up to two jobs beyond those observed running, still respecting
@@ -104,9 +104,10 @@ optional settings directly on the executor.
   in batches. The job name and ID must both match. If accounting is unavailable the
   executor continues checking result files. Leave it off on sites without slurmdbd.
 - `export = ["PATH", "HOME", "LD_LIBRARY_PATH"]` forwards only the listed submission
-  variables. Each must exist. PySlurm and Slurm can add scheduler variables, including
-  existing `SLURM_*` entries. The backend sets `PYTASK_SLURM_WORKER=1`. Without `export`
-  it passes the full environment.
+  variables. Each must exist. Inherited `SLURM_*` variables are excluded unless listed,
+  while PySlurm and Slurm can add scheduler variables for the new job. The backend sets
+  `PYTASK_SLURM_WORKER=1` and `SLURM_CPUS_PER_TASK`. Without `export` it passes the full
+  environment.
 - `launcher = ["/shared/bin/start-worker"]` prefixes the Python command with a site
   wrapper. For example, a wrapper can load modules and then run `exec "$@"`.
   Alternatively use `launcher = ["apptainer", "exec", "/shared/worker.sif"]` when the

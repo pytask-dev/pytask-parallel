@@ -137,32 +137,49 @@ def test_cancel_rpc_failure(tmp_path):
     client = Mock()
     client.Job.return_value.cancel.side_effect = RuntimeError("offline")
     job = SlurmJob(client, 9, tmp_path)
-    with pytest.raises(RuntimeError, match="offline"):
-        job.cancel()
+    assert not job.cancel()
     assert not job.done()
     job.update("CANCELLED", 1)
-    with pytest.raises(RuntimeError, match="CANCELLED"):
+    assert job.cancelled()
+
+
+@pytest.mark.parametrize("failure", ["missing", "offline"])
+def test_cancel_retries_after_controller_recovers(tmp_path, failure):
+    client = Mock()
+    recovered = SimpleNamespace(name="ours")
+    if failure == "missing":
+        client.Job.load.side_effect = [None, recovered]
+    else:
+        client.Job.load.side_effect = [RuntimeError("offline"), recovered]
+    job = SlurmJob(client, 9, tmp_path)
+    job.record = {"name": "ours"}
+    job.running_ids = set()
+    assert not job.cancel()
+    client.Job.assert_not_called()
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = client
+    monitor.jobs["ours"] = (job, 30)
+    client.Jobs.load.return_value = {
+        9: SimpleNamespace(name="ours", state="RUNNING", state_reason=None)
+    }
+    monitor.poll()
+    client.Job.assert_called_once_with(9)
+    client.Job.return_value.cancel.assert_called_once_with()
+
+
+def test_cancel_timeout_fails_unknown(tmp_path, monkeypatch):
+    client = Mock()
+    client.Job.load.return_value = SimpleNamespace(name="ours")
+    job = SlurmJob(client, 9, tmp_path)
+    job.record = {"name": "ours"}
+    job.running_ids = set()
+    now = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: now[0])
+    assert not job.cancel()
+    now[0] = 106.0
+    job.update("PENDING", 5)
+    with pytest.raises(ExecutionStateUnknownError, match="cancellation"):
         job.result(timeout=0)
-
-
-def test_cancel_missing_controller_record(tmp_path):
-    client = Mock()
-    client.Job.load.return_value = None
-    job = SlurmJob(client, 9, tmp_path)
-    job.record = {"name": "ours"}
-    with pytest.raises(ExecutionStateUnknownError, match="no longer present"):
-        job.cancel()
-    client.Job.assert_not_called()
-
-
-def test_cancel_controller_load_failure(tmp_path):
-    client = Mock()
-    client.Job.load.side_effect = RuntimeError("offline")
-    job = SlurmJob(client, 9, tmp_path)
-    job.record = {"name": "ours"}
-    with pytest.raises(ExecutionStateUnknownError, match="Cannot verify"):
-        job.cancel()
-    client.Job.assert_not_called()
 
 
 def test_controller_retry(tmp_path, monkeypatch):
@@ -514,9 +531,8 @@ def test_recycled_controller_id_is_not_cancelled(tmp_path):
     monitor.poll()
     assert job.record["state"] == "UNKNOWN"
     assert not job.done()
-    with pytest.raises(RuntimeError, match="no longer matches"):
-        job.cancel()
-    client.Job.return_value.cancel.assert_not_called()
+    assert not job.cancel()
+    client.Job.assert_not_called()
 
 
 def test_recycled_id_keeps_old_job_tracked(tmp_path):

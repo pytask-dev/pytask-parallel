@@ -236,6 +236,10 @@ class SlurmJob(Future[TaskResult]):
         self.record: dict[str, Any] = {}
         self.publish: Callable[[TaskProgress], None] | None = None
         self.requested = False
+        self.cancel_sent = False
+        self.cancel_blocked = False
+        self.cancel_since: float | None = None
+        self.cancel_error: str | None = None
         self.completed = False
         self.outage_since: float | None = None
         self.number = number
@@ -266,33 +270,57 @@ class SlurmJob(Future[TaskResult]):
             )
 
     def cancel(self) -> bool:
-        """Leave the future pending while cancellation is in flight."""
+        """Request cancellation and let the monitor retry until confirmed."""
         with _RPC:
-            if not self.done() and not self.requested and not self.completed:
-                # A long outage can outlive a controller record and its numeric ID.
-                expected = self.record.get("name")
-                if expected:
-                    try:
-                        current = self.client.Job.load(self.number)
-                    except Exception as error:
-                        msg = (
-                            f"Cannot verify Slurm job {self.number} before "
-                            f"cancellation: {error}"
-                        )
-                        raise ExecutionStateUnknownError(msg) from error
-                    if current is None:
-                        msg = (
-                            f"Slurm job {self.number} is no longer present to verify "
-                            f"cancellation."
-                        )
-                        raise ExecutionStateUnknownError(msg)
-                    if current.name != expected:
-                        msg = f"Slurm job {self.number} no longer matches {expected!r}."
-                        raise RuntimeError(msg)
-                self.client.Job(self.number).cancel()
+            if self.done() or self.completed:
+                return self.cancelled()
+            if not self.requested:
                 self.requested = True
+                self.cancel_since = monotonic()
                 self.report_state("CANCELLING")
+            self._attempt_cancel()
         return self.cancelled()
+
+    def _attempt_cancel(self) -> None:
+        """Try one cancellation RPC while the caller holds the RPC lock."""
+        if (
+            self.cancel_sent
+            or self.cancel_blocked
+            or not self.requested
+            or self.done()
+            or self.completed
+        ):
+            return
+        # A long outage can outlive a controller record and its numeric ID.
+        expected = self.record.get("name")
+        try:
+            if expected:
+                current = self.client.Job.load(self.number)
+                if current is None:
+                    self.cancel_error = "job record not found"
+                    return
+                if current.name != expected:
+                    self.cancel_blocked = True
+                    self.cancel_error = f"job no longer matches {expected!r}"
+                    return
+            self.client.Job(self.number).cancel()
+        except Exception as error:  # noqa: BLE001
+            self.cancel_error = str(error)
+            return
+        self.cancel_sent = True
+        self.cancel_error = None
+
+    def _fail_if_cancel_unconfirmed(self, grace: float) -> None:
+        if (
+            not self.requested
+            or self.cancel_since is None
+            or monotonic() - self.cancel_since < grace
+        ):
+            return
+        reason = "cancellation was not confirmed"
+        if self.cancel_error is not None:
+            reason += f" ({self.cancel_error})"
+        self.fail(reason, unknown=True)
 
     @property
     def identity(self) -> int | str:
@@ -326,6 +354,7 @@ class SlurmJob(Future[TaskResult]):
             return
         if state not in (None, "COMPLETED"):
             self.missing_since = None
+            self._fail_if_cancel_unconfirmed(grace)
             return
         if state == "COMPLETED" and not self.completed:
             # From now on only the filesystem can tell us anything new.
@@ -432,6 +461,8 @@ class SlurmMonitor:
         """Read native state under the RPC lock, then handle files outside it."""
         with _RPC:
             pending = self.jobs.copy()
+            for job, _ in pending.values():
+                job._attempt_cancel()  # noqa: SLF001
             active = [key for key, (job, _) in pending.items() if not job.completed]
             states, reasons, failure = (
                 self._controller_states(pending, active) if active else ({}, {}, None)

@@ -1246,3 +1246,89 @@ def test_native_override(tmp_path):
         "partitions": "long",
         "account": "research",
     }
+
+
+def test_monitor_distinguishes_active_jobs_sharing_id(tmp_path, monkeypatch):
+    client, db = Mock(), Mock()
+    modules = {"pyslurm": client, "pyslurm.db": db}
+    monkeypatch.setattr(slurm, "import_module", modules.__getitem__)
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = client
+    shared_running = set()
+    first_dir, second_dir = tmp_path / "first", tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first = SlurmJob(client, 42, first_dir)
+    first.record = {"task": "a", "name": "first"}
+    first.accounting = True
+    first.running_ids = shared_running
+    second = SlurmJob(client, 42, second_dir)
+    second.record = {"task": "b", "name": "second"}
+    second.accounting = True
+    second.running_ids = shared_running
+    monitor.jobs.update({"first": (first, 30), "second": (second, 30)})
+    client.Jobs.load.return_value = {
+        42: SimpleNamespace(name="first", state="RUNNING", state_reason=None)
+    }
+    db.Jobs.load.return_value = {42: SimpleNamespace(name="second", state="COMPLETED")}
+    monitor.poll()
+    assert shared_running == {"first"}
+    assert first.record["state"] == "RUNNING"
+    assert second.record["state"] == "COMPLETED"
+    assert not first.completed
+    assert second.completed
+    assert set(monitor.jobs) == {"first", "second"}
+
+
+def test_restart_ignores_unrelated_entries(tmp_path):
+    (tmp_path / "notes.txt").write_text("not a job")
+    (tmp_path / "empty").mkdir()
+    slurm.check_previous_jobs(tmp_path, accounting=False)
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [
+            {"name": "same", "state": "RUNNING"},
+            {"name": "same", "state": "SUBMITTING"},
+        ],
+        [{"name": "bad", "job_id": "42", "state": "SUBMITTING"}],
+    ],
+)
+def test_restart_rejects_invalid_identities(tmp_path, records):
+    for index, record in enumerate(records):
+        folder = tmp_path / f"job{index}"
+        folder.mkdir()
+        (folder / "job.json").write_text(json.dumps(record))
+    with pytest.raises(ExecutionStateUnknownError, match="Invalid Slurm"):
+        slurm.check_previous_jobs(tmp_path, accounting=False)
+
+
+def test_non_task_result_rejected(tmp_path):
+    job = SlurmJob(Mock(), 5, tmp_path)
+    (tmp_path / "result").write_bytes(cloudpickle.dumps({"not": "a result"}))
+    with pytest.raises(TypeError, match="Invalid worker result"):
+        job.update("COMPLETED", 30)
+
+
+def test_equivalent_work_dirs_share_previous_job_check(tmp_path, monkeypatch):
+    check = Mock()
+    monkeypatch.setattr(adapters, "check_previous_jobs", check)
+    session = Mock(config={"root": tmp_path})
+    create_slurm_executor(session, worker=Mock(), work_dir="jobs")
+    create_slurm_executor(session, worker=Mock(), work_dir="./jobs")
+    check.assert_called_once_with((tmp_path / "jobs").resolve(), accounting=False)
+
+
+def test_unconfigure_clears_checked_work_dirs(tmp_path, monkeypatch):
+    check = Mock()
+    monkeypatch.setattr(adapters, "check_previous_jobs", check)
+    session = Mock(config={"root": tmp_path})
+    create_slurm_executor(session, worker=Mock(), work_dir="jobs")
+    adapters.pytask_unconfigure(session)
+    create_slurm_executor(session, worker=Mock(), work_dir="jobs")
+    try:
+        assert check.call_count == 2
+    finally:
+        adapters.pytask_unconfigure(session)

@@ -220,7 +220,7 @@ def job_options(task: PTask, defaults: dict[str, Any]) -> dict[str, Any]:
 
 def _write_record(directory: Path, fields: dict[str, Any]) -> None:
     temporary = directory / "job.tmp"
-    temporary.write_text(json.dumps(fields), encoding="utf-8")
+    temporary.write_text(json.dumps(fields, default=str), encoding="utf-8")
     temporary.replace(directory / "job.json")
 
 
@@ -261,12 +261,16 @@ class SlurmJob(Future[TaskResult]):
         """Publish changes without depending on the diagnostic file for scheduling."""
         if not self.record or all(self.record.get(k) == v for k, v in fields.items()):
             return
-        self.record.update(fields)
+        updated = {**self.record, **fields}
+        self.record = updated
         try:
-            _write_record(self.directory, self.record)
-        except OSError:
+            _write_record(self.directory, updated)
+        except Exception as error:  # noqa: BLE001
             logging.getLogger(__name__).warning(
-                "Cannot record Slurm job %s for %s", self.number, self.record["task"]
+                "Cannot record Slurm job %s for %s: %s",
+                self.number,
+                updated.get("task", "<unknown>"),
+                error,
             )
 
     def cancel(self) -> bool:
@@ -390,12 +394,16 @@ class SlurmJob(Future[TaskResult]):
 
     def fail(self, reason: str, *, unknown: bool = False) -> None:
         """Keep failed job files for diagnostics."""
+        self.observe(None)
+        if self.done():
+            return
         if unknown:
             reason += ", job may still be running"
         message = f"Slurm job {self.number}: {reason}. See {self.directory}/job.log"
         self.record_state(error=reason)
         error = ExecutionStateUnknownError if unknown else RuntimeError
-        self.set_exception(error(message))
+        if not self.done():
+            self.set_exception(error(message))
 
 
 class SlurmMonitor:
@@ -417,7 +425,10 @@ class SlurmMonitor:
 
     def _monitor(self) -> None:
         while not self.stop.wait(self.interval):
-            self.poll()
+            try:
+                self.poll()
+            except Exception:
+                logging.getLogger(__name__).exception("Slurm monitor poll failed")
 
     def _controller_states(
         self,
@@ -480,7 +491,12 @@ class SlurmMonitor:
                     )
                     job.update(states[key], grace)
             except Exception as error:  # noqa: BLE001
-                job.fail(f"cannot read result ({error})", unknown=not job.completed)
+                try:
+                    job.fail(f"cannot read result ({error})", unknown=not job.completed)
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Cannot settle Slurm job %s", job.number
+                    )
             if job.done():
                 with _RPC:
                     if self.jobs.get(key, (None,))[0] is job:

@@ -388,6 +388,69 @@ def test_unconfigure_settles_pending_jobs_before_runner_shutdown(tmp_path, monke
     assert not monitor.jobs
 
 
+def test_monitor_loop_survives_poll_error(monkeypatch):
+    monitor = slurm.SlurmMonitor(0.01)
+    calls = []
+    recovered = Event()
+
+    def poll():
+        calls.append(1)
+        if len(calls) == 1:
+            msg = "boom"
+            raise RuntimeError(msg)
+        recovered.set()
+        monitor.stop.set()
+
+    monkeypatch.setattr(monitor, "poll", poll)
+    monitor.thread.start()
+    try:
+        assert recovered.wait(2)
+    finally:
+        monitor.stop.set()
+        monitor.thread.join(timeout=2)
+    assert not monitor.thread.is_alive()
+    assert len(calls) == 2
+
+
+def test_monitor_record_failure_keeps_job_tracking(tmp_path, monkeypatch):
+    client = Mock()
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="ours", state="RUNNING", state_reason=None)
+    }
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = client
+    job = SlurmJob(client, 1, tmp_path)
+    job.record = {"task": "example", "name": "ours"}
+    job.running_ids = set()
+    monitor.jobs["ours"] = (job, 30)
+    monkeypatch.setattr(
+        slurm, "_write_record", Mock(side_effect=TypeError("bad record"))
+    )
+    monitor.poll()
+    assert job.record["state"] == "RUNNING"
+    assert "ours" in job.running_ids
+    assert not job.done()
+
+
+def test_poll_failure_releases_running_identity(tmp_path):
+    client = Mock()
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="ours", state="RUNNING", state_reason=None)
+    }
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = client
+    job = SlurmJob(client, 1, tmp_path)
+    job.record = {"task": "example", "name": "ours"}
+    job.running_ids = set()
+    job.publish = Mock(side_effect=RuntimeError("progress failed"))
+    monitor.jobs["ours"] = (job, 30)
+    monitor.poll()
+    assert job.done()
+    assert job.running_ids == set()
+    with pytest.raises(ExecutionStateUnknownError, match="cannot read result"):
+        job.result(timeout=0)
+
+
 def test_completed_job_survives_controller_outage(tmp_path):
     monitor = slurm.SlurmMonitor(1)
     monitor.client = Mock()

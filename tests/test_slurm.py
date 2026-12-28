@@ -361,6 +361,31 @@ def test_unconfigure_stops_monitor_threads(tmp_path, monkeypatch):
     assert monitor.thread.is_alive()
     adapters.pytask_unconfigure(session)
     assert not monitor.thread.is_alive()
+    assert not {"_slurm_monitors", "_slurm_checked", "_remote_runner"} & set(
+        session.config
+    )
+
+
+def test_unconfigure_settles_pending_jobs_before_runner_shutdown(tmp_path, monkeypatch):
+    client = Mock()
+    client.Jobs.load.return_value = {}
+    client.JobSubmitDescription.return_value.submit.return_value = 17
+    monkeypatch.setattr(slurm, "import_module", lambda _: client)
+    session = Mock(config={"root": tmp_path})
+    executor = create_slurm_executor(session, worker=TaskWorker(), poll_interval=0.02)
+    monitor = executor.backend.worker_backend.monitor
+    future = executor.submit(
+        Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    )
+    deadline = time.monotonic() + 5
+    while not monitor.jobs and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert monitor.jobs
+    adapters.pytask_unconfigure(session)
+    with pytest.raises(ExecutionStateUnknownError, match="unconfigured"):
+        future.result(timeout=5)
+    assert not monitor.thread.is_alive()
+    assert not monitor.jobs
 
 
 def test_completed_job_survives_controller_outage(tmp_path):

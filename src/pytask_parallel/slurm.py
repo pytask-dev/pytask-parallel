@@ -492,6 +492,15 @@ class SlurmMonitor:
         if self.thread.ident is not None and self.thread is not current_thread():
             self.thread.join()
 
+    def fail_pending(self, reason: str) -> None:
+        """Settle remaining futures while retaining files for restart checks."""
+        with _RPC:
+            pending = list(self.jobs.values())
+            self.jobs.clear()
+        for job, _ in pending:
+            if not job.done():
+                job.fail(reason, unknown=True)
+
     def release(self) -> None:
         """Keep polling until the last route has drained."""
         self.owners -= 1

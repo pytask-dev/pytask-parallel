@@ -8,7 +8,6 @@ from typing import Any
 from pytask import hookimpl
 from pytask import is_experimental_execution
 
-from pytask_parallel import adapters
 from pytask_parallel import execute
 from pytask_parallel import logging
 from pytask_parallel.backends import ParallelBackend
@@ -65,6 +64,9 @@ def pytask_parse_config(config: dict[str, Any]) -> None:
 def pytask_post_parse(config: dict[str, Any]) -> None:
     """Register the parallel backend if debugging is not enabled."""
     if is_experimental_execution(config):
+        # A fresh worker may still be importing transport during plugin discovery.
+        from pytask_parallel import adapters  # noqa: PLC0415
+
         adapters.register_executors(config)
         config["pm"].register(adapters)
         if config["pdb"] or config["trace"]:

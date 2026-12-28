@@ -133,6 +133,16 @@ def test_delayed_result(tmp_path, state, monkeypatch):
         job.result(timeout=0)
 
 
+def test_cancel_skips_terminal_controller_state(tmp_path):
+    client = Mock()
+    client.Job.load.return_value = SimpleNamespace(name="ours", state="COMPLETED")
+    job = SlurmJob(client, 9, tmp_path)
+    job.record = {"name": "ours"}
+    assert not job.cancel()
+    client.Job.assert_not_called()
+    assert not job.done()
+
+
 def test_cancel_rpc_failure(tmp_path):
     client = Mock()
     client.Job.return_value.cancel.side_effect = RuntimeError("offline")

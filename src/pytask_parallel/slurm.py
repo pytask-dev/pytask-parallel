@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from threading import Event
 from threading import Lock
+from threading import RLock
 from threading import Thread
 from threading import current_thread
 from time import monotonic
@@ -229,6 +230,7 @@ class SlurmJob(Future[TaskResult]):
 
     def __init__(self, client: ModuleType, number: int, directory: Path) -> None:
         super().__init__()
+        self._lock = RLock()
         self.client = client
         self.accounting = False
         self.running_ids: set[int | str] | None = None
@@ -248,34 +250,38 @@ class SlurmJob(Future[TaskResult]):
 
     def report_state(self, state: str, reason: str | None = None) -> None:
         """Publish the latest observation without querying the controller."""
-        if self.publish is None or state in _FAILURES:
-            return
-        status = _PROGRESS.get(state, TaskExecutionStatus.PENDING)
-        if self.requested and state != "COMPLETED":
-            status = TaskExecutionStatus.CANCELLING
-        elif state not in _PROGRESS:
-            reason = state
-        self.publish(TaskProgress(status, str(self.number), reason))
+        with self._lock:
+            if self.publish is None or state in _FAILURES:
+                return
+            status = _PROGRESS.get(state, TaskExecutionStatus.PENDING)
+            if self.requested and state != "COMPLETED":
+                status = TaskExecutionStatus.CANCELLING
+            elif state not in _PROGRESS:
+                reason = state
+            self.publish(TaskProgress(status, str(self.number), reason))
 
     def record_state(self, **fields: object) -> None:
         """Publish changes without depending on the diagnostic file for scheduling."""
-        if not self.record or all(self.record.get(k) == v for k, v in fields.items()):
-            return
-        updated = {**self.record, **fields}
-        self.record = updated
-        try:
-            _write_record(self.directory, updated)
-        except Exception as error:  # noqa: BLE001
-            logging.getLogger(__name__).warning(
-                "Cannot record Slurm job %s for %s: %s",
-                self.number,
-                updated.get("task", "<unknown>"),
-                error,
-            )
+        with self._lock:
+            if not self.record or all(
+                self.record.get(k) == v for k, v in fields.items()
+            ):
+                return
+            updated = {**self.record, **fields}
+            self.record = updated
+            try:
+                _write_record(self.directory, updated)
+            except Exception as error:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "Cannot record Slurm job %s for %s: %s",
+                    self.number,
+                    updated.get("task", "<unknown>"),
+                    error,
+                )
 
     def cancel(self) -> bool:
         """Request cancellation and let the monitor retry until confirmed."""
-        with _RPC:
+        with _RPC, self._lock:
             if self.done() or self.completed:
                 return self.cancelled()
             if not self.requested:
@@ -287,32 +293,38 @@ class SlurmJob(Future[TaskResult]):
 
     def _attempt_cancel(self) -> None:
         """Try one cancellation RPC while the caller holds the RPC lock."""
-        if (
-            self.cancel_sent
-            or self.cancel_blocked
-            or not self.requested
-            or self.done()
-            or self.completed
-        ):
-            return
-        # A long outage can outlive a controller record and its numeric ID.
-        expected = self.record.get("name")
-        try:
-            if expected:
-                current = self.client.Job.load(self.number)
-                if current is None:
-                    self.cancel_error = "job record not found"
-                    return
-                if current.name != expected:
-                    self.cancel_blocked = True
-                    self.cancel_error = f"job no longer matches {expected!r}"
-                    return
-            self.client.Job(self.number).cancel()
-        except Exception as error:  # noqa: BLE001
-            self.cancel_error = str(error)
-            return
-        self.cancel_sent = True
-        self.cancel_error = None
+        with self._lock:
+            if (
+                self.cancel_sent
+                or self.cancel_blocked
+                or not self.requested
+                or self.done()
+                or self.completed
+            ):
+                return
+            # A long outage can outlive a controller record and its numeric ID.
+            expected = self.record.get("name")
+            try:
+                if expected:
+                    current = self.client.Job.load(self.number)
+                    if current is None:
+                        self.cancel_error = "job record not found"
+                        return
+                    if current.name != expected:
+                        self.cancel_blocked = True
+                        self.cancel_error = f"job no longer matches {expected!r}"
+                        return
+                    state = getattr(current, "state", None)
+                    if state in _TERMINAL:
+                        self.cancel_blocked = True
+                        self.cancel_error = f"job is already {state}"
+                        return
+                self.client.Job(self.number).cancel()
+            except Exception as error:  # noqa: BLE001
+                self.cancel_error = str(error)
+                return
+            self.cancel_sent = True
+            self.cancel_error = None
 
     def _fail_if_cancel_unconfirmed(self, grace: float) -> None:
         if (
@@ -326,6 +338,21 @@ class SlurmJob(Future[TaskResult]):
             reason += f" ({self.cancel_error})"
         self.fail(reason, unknown=True)
 
+    def retry_cancel(self) -> None:
+        """Attempt a pending cancellation; the caller holds the RPC lock."""
+        with self._lock:
+            self._attempt_cancel()
+
+    def is_completed(self) -> bool:
+        """Report whether the controller reported completion."""
+        with self._lock:
+            return self.completed
+
+    def metadata(self) -> tuple[int, str | None, bool]:
+        """Snapshot identity fields while holding the RPC lock."""
+        with self._lock:
+            return self.number, self.record.get("name"), self.accounting
+
     @property
     def identity(self) -> int | str:
         """Keep jobs distinct when Slurm recycles numeric IDs."""
@@ -333,77 +360,81 @@ class SlurmJob(Future[TaskResult]):
 
     def observe(self, state: str | None) -> None:
         """Keep the per-profile running count current."""
-        if self.running_ids is None:
-            return
-        identity = self.identity
-        if state != "RUNNING":
-            self.running_ids.discard(identity)
-        elif identity not in self.running_ids:
-            self.running_ids.add(identity)
-            if self.notify_capacity_changed is not None:
-                self.notify_capacity_changed()
+        with self._lock:
+            if self.running_ids is None:
+                return
+            identity = self.identity
+            if state != "RUNNING":
+                self.running_ids.discard(identity)
+            elif identity not in self.running_ids:
+                self.running_ids.add(identity)
+                if self.notify_capacity_changed is not None:
+                    self.notify_capacity_changed()
 
     def update(self, state: str | None, grace: float) -> None:
         """Allow for delayed result visibility and purged controller records."""
-        self.observe(state)
-        reason = self.record.get("reason") if state == "PENDING" else None
-        self.report_state(state or "UNKNOWN", str(reason) if reason else None)
-        self.outage_since = None
-        if state == "CANCELLED" and self.requested:
-            super().cancel()
-            self.set_running_or_notify_cancel()
-            return
-        if state in _FAILURES:
-            self.fail(str(state))
-            return
-        if state not in (None, "COMPLETED"):
-            self.missing_since = None
-            self._fail_if_cancel_unconfirmed(grace)
-            return
-        if state == "COMPLETED" and not self.completed:
-            # From now on only the filesystem can tell us anything new.
-            self.completed = True
-            self.missing_since = None
-        try:
-            stream = (self.directory / "result").open("rb")
-        except FileNotFoundError:
-            now = monotonic()
-            if self.missing_since is None:
-                self.missing_since = now
-            if now - self.missing_since >= grace:
-                reason = "COMPLETED" if self.completed else "UNKNOWN"
-                self.fail(f"{reason} without a result", unknown=not self.completed)
-            return
-        with stream:
-            result = cloudpickle.load(stream)
-        if not isinstance(result, TaskResult):
-            msg = "Invalid worker result"
-            raise TypeError(msg)
-        shutil.rmtree(self.directory, ignore_errors=True)
-        self.set_result(result)
+        with self._lock:
+            self.observe(state)
+            reason = self.record.get("reason") if state == "PENDING" else None
+            self.report_state(state or "UNKNOWN", str(reason) if reason else None)
+            self.outage_since = None
+            if state == "CANCELLED" and self.requested:
+                super().cancel()
+                self.set_running_or_notify_cancel()
+                return
+            if state in _FAILURES:
+                self.fail(str(state))
+                return
+            if state not in (None, "COMPLETED"):
+                self.missing_since = None
+                self._fail_if_cancel_unconfirmed(grace)
+                return
+            if state == "COMPLETED" and not self.completed:
+                # From now on only the filesystem can tell us anything new.
+                self.completed = True
+                self.missing_since = None
+            try:
+                stream = (self.directory / "result").open("rb")
+            except FileNotFoundError:
+                now = monotonic()
+                if self.missing_since is None:
+                    self.missing_since = now
+                if now - self.missing_since >= grace:
+                    reason = "COMPLETED" if self.completed else "UNKNOWN"
+                    self.fail(f"{reason} without a result", unknown=not self.completed)
+                return
+            with stream:
+                result = cloudpickle.load(stream)
+            if not isinstance(result, TaskResult):
+                msg = "Invalid worker result"
+                raise TypeError(msg)
+            shutil.rmtree(self.directory, ignore_errors=True)
+            self.set_result(result)
 
     def unavailable(self, error: Exception, grace: float) -> None:
         """Retry transient controller failures without losing ownership."""
-        self.observe(None)
-        self.report_state("Controller unavailable")
-        now = monotonic()
-        if self.outage_since is None:
-            self.outage_since = now
-        if now - self.outage_since >= grace:
-            self.fail(f"controller error ({error})", unknown=True)
+        with self._lock:
+            self.observe(None)
+            self.report_state("Controller unavailable")
+            now = monotonic()
+            if self.outage_since is None:
+                self.outage_since = now
+            if now - self.outage_since >= grace:
+                self.fail(f"controller error ({error})", unknown=True)
 
     def fail(self, reason: str, *, unknown: bool = False) -> None:
         """Keep failed job files for diagnostics."""
-        self.observe(None)
-        if self.done():
-            return
-        if unknown:
-            reason += ", job may still be running"
-        message = f"Slurm job {self.number}: {reason}. See {self.directory}/job.log"
-        self.record_state(error=reason)
-        error = ExecutionStateUnknownError if unknown else RuntimeError
-        if not self.done():
-            self.set_exception(error(message))
+        with self._lock:
+            self.observe(None)
+            if self.done():
+                return
+            if unknown:
+                reason += ", job may still be running"
+            message = f"Slurm job {self.number}: {reason}. See {self.directory}/job.log"
+            self.record_state(error=reason)
+            error = ExecutionStateUnknownError if unknown else RuntimeError
+            if not self.done():
+                self.set_exception(error(message))
 
 
 class SlurmMonitor:
@@ -441,12 +472,12 @@ class SlurmMonitor:
     ]:
         states: dict[int | str, str | None] = {}
         reasons: dict[int | str, str | None] = {}
+        meta = {key: pending[key][0].metadata() for key in active}
         try:
             snapshot = self.client.Jobs.load()
             for key in active:
-                job = pending[key][0]
-                row = snapshot.get(job.number)
-                expected = job.record.get("name")
+                number, expected, _ = meta[key]
+                row = snapshot.get(number)
                 if row is not None and (not expected or row.name == expected):
                     states[key] = row.state
                     if row.state == "PENDING":
@@ -454,53 +485,75 @@ class SlurmMonitor:
                 else:
                     states[key] = None
             missing = [
-                (pending[key][0].number, pending[key][0].record["name"])
+                (meta[key][0], meta[key][1])
                 for key in active
-                if states[key] is None and pending[key][0].accounting
+                if states[key] is None and meta[key][2] and meta[key][1] is not None
             ]
             history = _history(missing)
             for key in active:
-                job = pending[key][0]
-                expected = job.record.get("name")
-                if states[key] is None and (job.number, expected) in history:
-                    states[key] = history[(job.number, expected)]
+                number, expected, _ = meta[key]
+                if (
+                    states[key] is None
+                    and expected is not None
+                    and (number, expected) in history
+                ):
+                    states[key] = history[(number, expected)]
         except Exception as error:  # noqa: BLE001
             return {}, {}, error
         return states, reasons, None
+
+    def _update_job(
+        self,
+        key: int | str,
+        job: SlurmJob,
+        grace: float,
+        observation: tuple[
+            dict[int | str, str | None],
+            dict[int | str, str | None],
+            Exception | None,
+        ],
+    ) -> None:
+        states, reasons, failure = observation
+        try:
+            if job.is_completed():
+                job.update("COMPLETED", grace)
+            elif failure is not None:
+                job.unavailable(failure, grace)
+            else:
+                job.record_state(
+                    state=states[key] or "UNKNOWN", reason=reasons.get(key)
+                )
+                job.update(states[key], grace)
+        except Exception as error:  # noqa: BLE001
+            try:
+                job.fail(
+                    f"cannot read result ({error})",
+                    unknown=not job.is_completed(),
+                )
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Cannot settle Slurm job %s", job.number
+                )
+        if job.done():
+            with _RPC:
+                if self.jobs.get(key, (None,))[0] is job:
+                    del self.jobs[key]
 
     def poll(self) -> None:
         """Read native state under the RPC lock, then handle files outside it."""
         with _RPC:
             pending = self.jobs.copy()
             for job, _ in pending.values():
-                job._attempt_cancel()  # noqa: SLF001
-            active = [key for key, (job, _) in pending.items() if not job.completed]
+                job.retry_cancel()
+            active = [
+                key for key, (job, _) in pending.items() if not job.is_completed()
+            ]
             states, reasons, failure = (
                 self._controller_states(pending, active) if active else ({}, {}, None)
             )
-
+        observation = (states, reasons, failure)
         for key, (job, grace) in pending.items():
-            try:
-                if job.completed:
-                    job.update("COMPLETED", grace)
-                elif failure is not None:
-                    job.unavailable(failure, grace)
-                else:
-                    job.record_state(
-                        state=states[key] or "UNKNOWN", reason=reasons.get(key)
-                    )
-                    job.update(states[key], grace)
-            except Exception as error:  # noqa: BLE001
-                try:
-                    job.fail(f"cannot read result ({error})", unknown=not job.completed)
-                except Exception:
-                    logging.getLogger(__name__).exception(
-                        "Cannot settle Slurm job %s", job.number
-                    )
-            if job.done():
-                with _RPC:
-                    if self.jobs.get(key, (None,))[0] is job:
-                        del self.jobs[key]
+            self._update_job(key, job, grace, observation)
 
     def close(self) -> None:
         """Stop polling even when backend shutdown did not release the monitor."""

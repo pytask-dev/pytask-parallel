@@ -20,8 +20,10 @@ from threading import RLock
 from threading import Thread
 from threading import current_thread
 from time import monotonic
+from time import time
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 
 import cloudpickle
 from pytask import Capacity
@@ -37,6 +39,7 @@ from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from types import ModuleType
 
@@ -82,7 +85,9 @@ def _filter_slurm_environment(export: list[str] | None) -> Iterator[None]:
         os.environ.update(saved)
 
 
-def _unfinished_records(directory: Path) -> dict[str, tuple[int | None, Path]]:
+def _unfinished_records(
+    directory: Path,
+) -> dict[str, tuple[int | None, Path, float]]:
     """Read only diagnostic JSON. An interrupted submit may have no numeric ID."""
     records = {}
     try:
@@ -111,7 +116,13 @@ def _unfinished_records(directory: Path) -> dict[str, tuple[int | None, Path]]:
             msg = f"Invalid Slurm job identity in {path}."
             raise ExecutionStateUnknownError(msg)
         if record.get("state") not in _TERMINAL:
-            records[name] = (number, path)
+            created = record.get("created_at")
+            if type(created) not in (int, float):
+                try:
+                    created = path.stat().st_mtime
+                except OSError:
+                    created = 0.0
+            records[name] = (number, path, float(created))
     return records
 
 
@@ -129,12 +140,12 @@ def check_previous_jobs(directory: Path, *, accounting: bool) -> None:
 
 
 def _check_records(
-    records: dict[str, tuple[int | None, Path]], *, accounting: bool
+    records: dict[str, tuple[int | None, Path, float]], *, accounting: bool
 ) -> None:
     try:
         rows = import_module("pyslurm").Jobs.load()
     except Exception as error:
-        name, (_, path) = next(iter(records.items()))
+        name, (_, path, _) = next(iter(records.items()))
         msg = f"Cannot verify earlier Slurm job {name} in {path}: {error}"
         raise ExecutionStateUnknownError(msg) from error
 
@@ -143,7 +154,7 @@ def _check_records(
         name = row.name
         if name not in records:
             continue
-        expected, path = records[name]
+        expected, path, _ = records[name]
         if expected is not None and number != expected:
             continue
         if row.state not in _TERMINAL:
@@ -157,11 +168,13 @@ def _check_records(
     for name in terminal:
         del records[name]
     if accounting:
-        missing = [(n, name) for name, (n, _) in records.items() if n is not None]
+        missing = [
+            (number, name, created) for name, (number, _, created) in records.items()
+        ]
         for _, name in _history(missing):
             del records[name]
     if records:
-        name, (number, path) = next(iter(records.items()))
+        name, (number, path, _) = next(iter(records.items()))
         identity = f"{number} ({name})" if number is not None else name
         msg = (
             f"Cannot confirm earlier Slurm job {identity} stopped. "
@@ -170,15 +183,17 @@ def _check_records(
         raise ExecutionStateUnknownError(msg)
 
 
-def _history(
-    records: list[tuple[int, str]],
-) -> dict[tuple[int, str], str]:
-    """Match both ID and unique name to avoid stale accounting records."""
-    if not records:
-        return {}
-    pairs = set(records)
+def _history_rows(rows: object) -> list[object]:
+    values = getattr(rows, "values", None)
+    if callable(values):
+        return list(values())
+    return list(cast("Iterable[object]", rows))
+
+
+def _history_ids(
+    db: ModuleType, pairs: set[tuple[int, str]]
+) -> dict[tuple[int | None, str], str]:
     try:
-        db = import_module("pyslurm.db")
         rows = db.Jobs.load(db.JobFilter(ids=sorted({n for n, _ in pairs})))
         return {
             (n, name): row.state
@@ -190,6 +205,48 @@ def _history(
     except Exception as error:  # noqa: BLE001
         logging.getLogger(__name__).debug("Slurm accounting unavailable: %s", error)
         return {}
+
+
+def _history_names(
+    db: ModuleType, records: dict[str, float | None]
+) -> dict[tuple[int | None, str], str]:
+    try:
+        kwargs: dict[str, Any] = {"names": sorted(records)}
+        timestamps = [ts for ts in records.values() if ts is not None]
+        if timestamps:
+            kwargs["start_time"] = max(0, int(min(timestamps)) - 60)
+        rows = db.Jobs.load(db.JobFilter(**kwargs))
+        results = {}
+        for row in _history_rows(rows):
+            name = getattr(row, "name", None)
+            state = getattr(row, "state", None)
+            if name in records and state in _TERMINAL:
+                results[(None, name)] = state
+    except Exception as error:  # noqa: BLE001
+        logging.getLogger(__name__).debug("Slurm accounting unavailable: %s", error)
+        return {}
+    return results
+
+
+def _history(
+    records: list[tuple[int | None, str, float | None]],
+) -> dict[tuple[int | None, str], str]:
+    """Match ID or unique name and time to avoid stale accounting records."""
+    if not records:
+        return {}
+    try:
+        db = import_module("pyslurm.db")
+    except Exception as error:  # noqa: BLE001
+        logging.getLogger(__name__).debug("Slurm accounting unavailable: %s", error)
+        return {}
+    id_pairs = {(n, name) for n, name, _ in records if n is not None}
+    name_records = {name: ts for n, name, ts in records if n is None}
+    results = {}
+    if id_pairs:
+        results.update(_history_ids(db, id_pairs))
+    if name_records:
+        results.update(_history_names(db, name_records))
+    return results
 
 
 _FIELDS = {"cpus": "cpus_per_task", "memory": "memory_per_node", "gpus": "gpus"}
@@ -510,7 +567,7 @@ class SlurmMonitor:
                 else:
                     states[key] = None
             missing = [
-                (meta[key][0], meta[key][1])
+                (meta[key][0], meta[key][1], None)
                 for key in active
                 if states[key] is None and meta[key][2] and meta[key][1] is not None
             ]
@@ -660,7 +717,12 @@ class SlurmBackend:
         prepare_task_for_serialization(argument, distributed=True)
         directory = Path(mkdtemp(dir=self.directory))
         name = f"pytask-{directory.name}-{task.name}"[:120]
-        record = {"name": name, "task": task.name, "state": "SUBMITTING"}
+        record = {
+            "name": name,
+            "task": task.name,
+            "state": "SUBMITTING",
+            "created_at": time(),
+        }
         try:
             with (directory / "input").open("wb") as stream:
                 # Restore package imports resolved during collection.

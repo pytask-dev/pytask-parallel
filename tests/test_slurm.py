@@ -1066,6 +1066,37 @@ def test_restart_checks_history_in_bulk(tmp_path, monkeypatch):
     client.Job.assert_not_called()
 
 
+@pytest.mark.parametrize("created_at", [None, 1000.0])
+def test_restart_checks_idless_record_through_accounting(
+    tmp_path, monkeypatch, created_at
+):
+    client, db = Mock(), Mock()
+    modules = {"pyslurm": client, "pyslurm.db": db}
+    monkeypatch.setattr(slurm, "import_module", modules.__getitem__)
+    folder = tmp_path / "idless"
+    folder.mkdir()
+    record = {"name": "idless", "state": "SUBMITTING"}
+    if created_at is not None:
+        record["created_at"] = created_at
+    (folder / "job.json").write_text(json.dumps(record))
+    client.Jobs.load.return_value = {}
+    db.Jobs.load.return_value = {42: SimpleNamespace(name="idless", state="FAILED")}
+    slurm.check_previous_jobs(tmp_path, accounting=True)
+    assert db.JobFilter.call_args.kwargs["names"] == ["idless"]
+    assert "start_time" in db.JobFilter.call_args.kwargs
+
+
+def test_restart_rejects_wrong_name_for_idless_record(tmp_path, monkeypatch):
+    client, db = Mock(), Mock()
+    modules = {"pyslurm": client, "pyslurm.db": db}
+    monkeypatch.setattr(slurm, "import_module", modules.__getitem__)
+    _prior_job(tmp_path, "idless", None, "SUBMITTING")
+    client.Jobs.load.return_value = {}
+    db.Jobs.load.return_value = {42: SimpleNamespace(name="other", state="FAILED")}
+    with pytest.raises(ExecutionStateUnknownError):
+        slurm.check_previous_jobs(tmp_path, accounting=True)
+
+
 @pytest.mark.parametrize("failure", ["missing", "recycled", "offline", "corrupt"])
 def test_restart_requires_terminal_evidence(tmp_path, monkeypatch, failure):
     client = Mock()

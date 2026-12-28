@@ -256,3 +256,28 @@ def test_config_migrate_moves_parallel_options_into_plugin_table(tmp_path, runne
     second = runner.invoke(cli, ["config", "migrate", "-c", str(path)])
     assert second.exit_code == ExitCode.OK, second.output
     assert "Nothing to migrate." in second.output
+
+
+def test_parallel_state_and_config_accessors(tmp_path):
+    tmp_path.joinpath("pyproject.toml").write_text(
+        textwrap.dedent(
+            """
+            [tool.pytask.plugins.parallel]
+            n_workers = 2
+            parallel_backend = "threads"
+            """
+        )
+    )
+    session = build(paths=tmp_path)
+    assert session.exit_code == ExitCode.OK
+
+    state = session.config.get_plugin_state("parallel")
+    assert state.n_workers == 2
+    assert state.parallel_backend == ParallelBackend.THREADS
+    assert state.experimental is False
+
+    view = session.config.for_plugin("parallel")
+    assert view.get_state() is state
+    assert view.get_value("n_workers") == 2
+    assert view.get_value("parallel_backend") == ParallelBackend.THREADS
+    assert view.get_origin("n_workers").layer == "file"

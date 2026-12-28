@@ -583,6 +583,38 @@ def test_submission_description_error_removes_payload(tmp_path, monkeypatch):
     backend.shutdown()
 
 
+def test_local_submission_error_removes_payload(tmp_path, monkeypatch):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    client.JobSubmitDescription.return_value.submit.side_effect = ValueError(
+        "invalid time limit"
+    )
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    with pytest.raises(ValueError, match="invalid time limit"):
+        backend.submit(task, task)
+    assert not list(tmp_path.iterdir())
+    fake = Mock()
+    fake.Jobs.load.return_value = {}
+    monkeypatch.setattr(slurm, "import_module", lambda _name: fake)
+    slurm.check_previous_jobs(tmp_path, accounting=False)
+    backend.shutdown()
+
+
+def test_lost_submission_error_includes_details(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    client.JobSubmitDescription.return_value.submit.side_effect = TimeoutError(
+        "lost submit reply"
+    )
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    with pytest.raises(ExecutionStateUnknownError, match="lost submit reply"):
+        backend.submit(task, task)
+    assert len(list(tmp_path.iterdir())) == 1
+    backend.shutdown()
+
+
 def test_lost_submission_reply_preserves_identity(tmp_path):
     monitor = slurm.SlurmMonitor(1)
     client = monitor.client = Mock()

@@ -562,10 +562,15 @@ class SlurmBackend:
                 raise
             try:
                 number = description.submit()
+            except (TypeError, ValueError):
+                # PySlurm validates options inside submit(), before its RPC.
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
             except Exception as error:
                 msg = (
-                    f"Slurm submission could not be confirmed. Job {name!r} may "
-                    f"still be running. Check before retrying. Job files: {directory}"
+                    f"Slurm submission could not be confirmed: {error}. "
+                    f"Job {name!r} may still be running. Check before retrying. "
+                    f"Job files: {directory}"
                 )
                 raise ExecutionStateUnknownError(msg) from error
         job = SlurmJob(self.monitor.client, number, directory)

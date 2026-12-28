@@ -185,12 +185,13 @@ report. For infrastructure failures, inspect the reported job directory and `job
 the batch script started. A missing result can mean a worker crashed, a path was
 inaccessible or the filesystem was slow to publish a change.
 
-If submission raises before returning a job ID, the job may already be queued. If
-controller access or a missing job's status remains unresolved past `result_timeout` and
-no result is available, a worker may still be writing files. In either case pytask stops
-submitting tasks across all executors, even below `--max-failures`. Check the recorded
-name or job ID before retrying. A confirmed terminal failure follows the ordinary
-failure limit.
+Local option validation errors fail the task after removing its job files. If Slurm
+submission fails after the request may have reached the controller, the job may already
+be queued. If controller access or a missing job's status remains unresolved past
+`result_timeout` and no result is available, a worker may still be writing files. In
+either uncertain case pytask stops submitting tasks across all executors, even below
+`--max-failures`. Check the recorded name or job ID before retrying. A confirmed terminal
+failure follows the ordinary failure limit.
 
 The backend requests cancellation when pytask cancels a submitted future. If the
 coordinator dies or loses controller access, check for surviving jobs before restarting

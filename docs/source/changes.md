@@ -12,8 +12,8 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 - Adopt pytask's typed configuration schema. `n_workers` and `parallel_backend` are now
   configured in `[tool.pytask.plugins.parallel]`; the legacy flat keys remain supported
   as deprecated aliases in pytask 0.8 and will be removed in pytask 0.9. They can be
-  moved with `pytask config migrate`, which remains available through pytask 0.10 (or
-  longer if needed).
+  moved with `pytask config migrate`, which remains available in pytask 0.9 and is
+  planned to be removed in pytask 0.10 unless still needed.
 
 ## 0.6.0 - 2026-12-26
 

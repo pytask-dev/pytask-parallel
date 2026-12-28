@@ -27,38 +27,132 @@ def worker_count(value: int | str) -> int:
     return value
 
 
+def _convert_worker_count(value: Any, _layer: str) -> Any:  # noqa: ANN401
+    """Validate a worker count while preserving ``None`` and ``auto``."""
+    if value is None or value == "auto":
+        return value
+    return worker_count(value)
+
+
+def _convert_parallel_backend(value: Any, _layer: str) -> Any:  # noqa: ANN401
+    """Normalize known backends and defer executor names to execution setup."""
+    if value is None or isinstance(value, ParallelBackend):
+        return value
+    if isinstance(value, str):
+        try:
+            return ParallelBackend(value)
+        except ValueError:
+            # Experimental execution accepts asyncio and named executor values.
+            return value
+    msg = f"Expected a parallel backend name, got {value!r}."
+    raise ValueError(msg)
+
+
+@hookimpl
+def pytask_config_schema(schema: Any) -> None:  # noqa: ANN401
+    """Register typed configuration options for pytask-parallel."""
+    schema.add_option(
+        "plugins.parallel.n_workers",
+        default=None,
+        type=(int, str),
+        converter=_convert_worker_count,
+        help=(
+            "Worker count or auto. Experimental asyncio sets coroutine concurrency "
+            "in addition to one synchronous worker."
+        ),
+        commands=("build",),
+        cli_option="n_workers",
+        aliases=("n_workers",),
+        plugin="parallel",
+    )
+    schema.add_option(
+        "plugins.parallel.parallel_backend",
+        default=None,
+        type=(ParallelBackend, str),
+        converter=_convert_parallel_backend,
+        help="Parallel backend. Enable experimental execution for asyncio.",
+        commands=("build",),
+        cli_option="parallel_backend",
+        aliases=("parallel_backend",),
+        plugin="parallel",
+    )
+
+
+def _read_parallel_option(
+    config: dict[str, Any], *, legacy: str, canonical: str
+) -> Any:  # noqa: ANN401
+    value = config.get(legacy)
+    if value is None:
+        value = config.get(canonical)
+    return value
+
+
+def _write_parallel_option(
+    config: dict[str, Any],
+    *,
+    legacy: str,
+    canonical: str,
+    value: Any,  # noqa: ANN401
+) -> None:
+    config[legacy] = value
+    config[canonical] = value
+
+
 @hookimpl
 def pytask_parse_config(config: dict[str, Any]) -> None:
     """Parse the configuration."""
     __tracebackhide__ = True
 
-    workers = config.get("n_workers")
-    backend = config.get("parallel_backend")
+    workers = _read_parallel_option(
+        config, legacy="n_workers", canonical="plugins.parallel.n_workers"
+    )
+    backend = _read_parallel_option(
+        config,
+        legacy="parallel_backend",
+        canonical="plugins.parallel.parallel_backend",
+    )
     named = config.get("_named_executors")
     if named and (workers is not None or backend is not None):
         msg = "Named executors cannot be combined with -n or --parallel-backend."
         raise ValueError(msg)
     if backend is None:
         backend = ParallelBackend.NONE
-    config["parallel_backend"] = backend
+    _write_parallel_option(
+        config,
+        legacy="parallel_backend",
+        canonical="plugins.parallel.parallel_backend",
+        value=backend,
+    )
     if is_experimental_execution(config):
         _configure_experimental(config)
         return
 
-    config["n_workers"] = worker_count(1 if workers is None else workers)
+    resolved_workers = worker_count(1 if workers is None else workers)
     try:
-        config["parallel_backend"] = ParallelBackend(config["parallel_backend"])
+        resolved_backend = ParallelBackend(backend)
     except ValueError:
         msg = (
-            f"Invalid value for 'parallel_backend'. Got {config['parallel_backend']}. "
+            f"Invalid value for 'parallel_backend'. Got {backend}. "
             f"Choose one of {', '.join([e.value for e in ParallelBackend])}."
         )
         raise ValueError(msg) from None
 
     # If more than one worker is used, and no backend is set, use loky.
-    if config["n_workers"] > 1 and config["parallel_backend"] == ParallelBackend.NONE:
-        config["parallel_backend"] = ParallelBackend.LOKY
+    if resolved_workers > 1 and resolved_backend == ParallelBackend.NONE:
+        resolved_backend = ParallelBackend.LOKY
 
+    _write_parallel_option(
+        config,
+        legacy="n_workers",
+        canonical="plugins.parallel.n_workers",
+        value=resolved_workers,
+    )
+    _write_parallel_option(
+        config,
+        legacy="parallel_backend",
+        canonical="plugins.parallel.parallel_backend",
+        value=resolved_backend,
+    )
     config["delay"] = 0.1
 
 
@@ -125,8 +219,14 @@ def _normalize_instances(named: dict[str, Any]) -> dict[str, Any]:
 
 
 def _configure_experimental(config: dict[str, Any]) -> None:
-    workers = config.get("n_workers")
-    backend = config["parallel_backend"]
+    workers = _read_parallel_option(
+        config, legacy="n_workers", canonical="plugins.parallel.n_workers"
+    )
+    backend = _read_parallel_option(
+        config,
+        legacy="parallel_backend",
+        canonical="plugins.parallel.parallel_backend",
+    )
     named = config["_named_executors"]
     if isinstance(backend, ParallelBackend):
         backend = backend.value
@@ -142,13 +242,36 @@ def _configure_experimental(config: dict[str, Any]) -> None:
                 "asyncio": {"type": "asyncio", "n_workers": count},
             },
         )
+        _write_parallel_option(
+            config,
+            legacy="parallel_backend",
+            canonical="plugins.parallel.parallel_backend",
+            value="asyncio",
+        )
+        _write_parallel_option(
+            config,
+            legacy="n_workers",
+            canonical="plugins.parallel.n_workers",
+            value=count,
+        )
         return
     if workers is None:
         workers = 1 if backend == "none" else "auto"
     if backend == "none" and workers not in (1, "1"):
         backend = "loky"
-    config["parallel_backend"] = backend
-    config["n_workers"] = worker_count(workers)
+    resolved_workers = worker_count(workers)
+    _write_parallel_option(
+        config,
+        legacy="parallel_backend",
+        canonical="plugins.parallel.parallel_backend",
+        value=backend,
+    )
+    _write_parallel_option(
+        config,
+        legacy="n_workers",
+        canonical="plugins.parallel.n_workers",
+        value=resolved_workers,
+    )
     if backend != "none":
         config["executor"] = backend
     if isinstance(named, dict):

@@ -9,6 +9,9 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
+- Adopt pytask's typed configuration schema. `n_workers` and `parallel_backend` are now
+  configured in `[tool.pytask.plugins.parallel]`; the legacy flat keys remain supported
+  as deprecated aliases and can be moved with `pytask config migrate`.
 
 ## 0.6.0 - 2026-12-26
 

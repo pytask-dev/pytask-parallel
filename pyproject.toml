@@ -145,6 +145,7 @@ exclude_also = [
     "def __repr__",
 ]
 
-# Development only. Set the released pytask minimum and remove this pin before publishing.
+# Development only. After pytask 0.8 is released, raise the dependency minimum to
+# ``pytask>=0.8.0`` and remove this local source override before publishing.
 [tool.uv.sources]
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "d77fa4d67f0df089696dfa7f77f706a4685d7b72" }
+pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "987ce5024f0263a604b01a22469905f114dca09a" }

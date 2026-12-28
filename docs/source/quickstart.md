@@ -38,7 +38,7 @@ pytask -n auto
 :sync: configuration
 
 ```toml
-[tool.pytask.ini_options]
+[tool.pytask.plugins.parallel]
 n_workers = 2
 
 # Starts os.cpu_count() - 1 workers.
@@ -46,6 +46,13 @@ n_workers = "auto"
 ```
 ````
 `````
+
+```{note}
+The legacy flat `n_workers` and `parallel_backend` options in
+`[tool.pytask.ini_options]` or `[tool.pytask]` still work, but emit a deprecation
+warning. Run `pytask config migrate` to move them into
+`[tool.pytask.plugins.parallel]`.
+```
 
 To specify the parallel backend, pass the `--parallel-backend` option. The following
 command will execute the workflow with one worker and the loky backend.
@@ -62,7 +69,7 @@ pytask --parallel-backend loky
 :sync: configuration
 
 ```toml
-[tool.pytask.ini_options]
+[tool.pytask.plugins.parallel]
 parallel_backend = "loky"
 ```
 ````
@@ -123,7 +130,7 @@ pytask --parallel-backend threads
 :sync: configuration
 
 ```toml
-[tool.pytask.ini_options]
+[tool.pytask.plugins.parallel]
 parallel_backend = "threads"
 ```
 ````
@@ -141,7 +148,7 @@ pytask --parallel-backend processes
 :sync: configuration
 
 ```toml
-[tool.pytask.ini_options]
+[tool.pytask.plugins.parallel]
 parallel_backend = "processes"
 ```
 ````
@@ -171,7 +178,7 @@ pytask --parallel-backend dask
 :sync: configuration
 
 ```toml
-[tool.pytask.ini_options]
+[tool.pytask.plugins.parallel]
 parallel_backend = "dask"
 ```
 ````

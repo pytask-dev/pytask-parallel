@@ -20,7 +20,13 @@ class _BackendChoice(EnumChoice):
     ) -> Any:  # noqa: ANN401
         if ctx is not None and is_experimental_execution(ctx.params):
             return value.value if isinstance(value, ParallelBackend) else value
-        return super().convert(value, param, ctx)
+        try:
+            return super().convert(value, param, ctx)
+        except click.BadParameter:
+            # Experimental execution may be enabled in configuration or by a hook
+            # wrapper after Click converts this value. Defer validation to the
+            # configuration parser, which also accepts plugin executor names.
+            return value.value if isinstance(value, ParallelBackend) else value
 
 
 @hookimpl

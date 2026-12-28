@@ -41,12 +41,7 @@ def test_interplay_between_debugging_and_parallel(tmp_path, pdb, n_workers, expe
         ),
         ("parallel_backend", ParallelBackend.PROCESSES, ExitCode.OK),
         ("parallel_backend", ParallelBackend.THREADS, ExitCode.OK),
-        pytest.param(
-            "parallel_backend",
-            "dask",
-            ExitCode.CONFIGURATION_FAILED,
-            marks=pytest.mark.skip(reason="Dask is not yet supported"),
-        ),
+        ("parallel_backend", ParallelBackend.DASK, ExitCode.OK),
         ("parallel_backend", ParallelBackend.CUSTOM, ExitCode.FAILED),
     ],
 )
@@ -58,6 +53,8 @@ def test_reading_values_from_config_file(
     [tool.pytask.ini_options]
     {configuration_option} = {config_value!r}
     """
+    if value == ParallelBackend.DASK:
+        config += "    n_workers = 1\n"
     tmp_path.joinpath("pyproject.toml").write_text(textwrap.dedent(config))
 
     # A lazy executor only looks up the custom pool when work is submitted.

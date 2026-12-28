@@ -23,7 +23,6 @@ from pytask import Traceback
 from pytask import WarningReport
 from pytask import collect_task_products
 from pytask import console
-from pytask import invoke_task
 from pytask import parse_warning_filter
 from pytask import warning_record_to_str
 from pytask.tree_util import PyTree
@@ -78,10 +77,7 @@ def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> TaskResu
     """
     __tracebackhide__ = True
     try:
-        if "_executor" in task.attributes:
-            out = invoke_task(task, kwargs)
-        else:
-            out = task.function(**kwargs)
+        out = task.function(**kwargs)
     except Exception as exc:  # noqa: BLE001
         exc_info = (type(exc), exc, exc.__traceback__)
     else:
@@ -140,10 +136,7 @@ def wrap_task_in_process(  # noqa: PLR0913
 
         try:
             resolved_kwargs = _write_local_files_to_remote(kwargs)
-            if "_executor" in task.attributes:
-                out = invoke_task(task, resolved_kwargs)
-            else:
-                out = task.execute(**resolved_kwargs)
+            out = task.execute(**resolved_kwargs)
         except Exception as exc:  # noqa: BLE001
             exc_type = type(exc)
             traceback = Traceback(

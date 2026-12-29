@@ -33,11 +33,11 @@ and cancel outstanding jobs before repeating.
 python -m experiments.slurm_benchmark --jobs 8
 ```
 
-In the earlier PySlurm prototype on a single Slurm 24.11.5 node with PySlurm 24.11.0,
-individual submissions took 13.9 ms and all outputs appeared within 3.52 s. The array
-took 1.7 ms to submit and 11.51 s for all outputs. The array had a two-element
-concurrency limit and the individual jobs used the site default. This is a submission
-experiment, not a controlled throughput comparison. Output checks have 0.5 s resolution.
+In an earlier prototype on a single Slurm 24.11.5 node, individual submissions took
+13.9 ms and all outputs appeared within 3.52 s. The array took 1.7 ms to submit and
+11.51 s for all outputs. The array had a two-element concurrency limit and the
+individual jobs used the site default. This is a submission experiment, not a
+controlled throughput comparison. Output checks have 0.5 s resolution.
 
 ## Implications for pytask
 
@@ -121,9 +121,9 @@ Use a local task to write a common input, then route twelve independent consumer
 across three Slurm profiles. Give each profile its own work directory, two slots and a
 one-second polling interval. Request two CPUs in the profile and override that request
 to one CPU on each task. Check the allocated CPU count in accounting and check
-`SLURM_CPUS_PER_TASK` inside the worker. On the test node, PySlurm 24.11 requested the
-correct CPU count but left that variable unset, while `sbatch -c` supplied it. The
-adapter now passes the resolved request explicitly.
+`SLURM_CPUS_PER_TASK` inside the worker. On the test node, the earlier controller
+bindings requested the correct CPU count but left that variable unset, while
+`sbatch -c` supplied it. The adapter now passes the resolved request explicitly.
 
 Repeat the build in one coordinator process using fresh project directories. For each
 build, require twelve distinct job IDs, no remaining successful job directories and no
@@ -180,8 +180,8 @@ future. The buffered mode collects consecutive compatible tasks for up to 50 ms 
 full. The explicit mode gives a pre-admitted group to an experiment-only `submit_many`.
 Neither mode changes the installed backend.
 
-Medians over four runs per mode on three CPUs with Slurm 24.11.5, PySlurm 24.11.0 and
-Python 3.13, without an array concurrency limit, were as follows.
+Medians over four runs per mode on three CPUs with Slurm 24.11.5 and Python 3.13,
+without an array concurrency limit, were as follows.
 
 | Mode       | Submissions | Total time inside submit RPCs | Time to all verified outputs |
 | ---------- | ----------: | ----------------------------: | ---------------------------: |

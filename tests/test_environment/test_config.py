@@ -17,6 +17,7 @@ from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.manager import resolve_runtime
 from pytask_parallel.environments.types import Selection
+from pytask_parallel.environments.types import WorkspaceSpec
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -393,5 +394,7 @@ def test_nested_deployment_policy_selection_and_fallback(tmp_path):
     assert named["nested"]["environment"] == "auto"
     assert "environment" not in named["fallback"]
     assert "environment" not in named["malformed"]
-    assert "nested-scratch" in config["_workspace_spec"].exclude
-    assert "nested-scratch/**" in config["_workspace_spec"].exclude
+    workspace = config["_workspace_spec"]
+    assert isinstance(workspace, WorkspaceSpec)
+    assert "nested-scratch" in workspace.exclude
+    assert "nested-scratch/**" in workspace.exclude

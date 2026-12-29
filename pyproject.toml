@@ -10,7 +10,6 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "attrs>=21.3.0",
     "click>=8.1.8,!=8.2.0",
     "cloudpickle",
     "loky",
@@ -25,7 +24,8 @@ name = "Tobias Raabe"
 email = "raabe@posteo.de"
 
 [dependency-groups]
-coiled = ["coiled>=0.9.4"]
+# Coiled's gilknocker dependency cannot build on Python 3.15.
+coiled = ["coiled>=0.9.4; python_version < '3.15'"]
 dask = ["dask[complete]", "distributed"]
 docs = [
     "furo",
@@ -90,9 +90,6 @@ only-packages = true
 [tool.hatch.version]
 source = "vcs"
 
-[tool.hatch.metadata]
-allow-direct-references = true
-
 [tool.ruff]
 fix = true
 unsafe-fixes = true
@@ -151,5 +148,5 @@ exclude_also = [
 # Draft only. Remove this override when pytask 0.8 is released.
 [tool.uv]
 override-dependencies = [
-    "pytask @ git+https://github.com/pytask-dev/pytask.git@5faac46b6b5dbad05c9e76df0cfc77e80d91c11e",
+    "pytask @ git+https://github.com/pytask-dev/pytask.git@aa4c36b27ca86b8e90db9047152d010e8f8b7db5",
 ]

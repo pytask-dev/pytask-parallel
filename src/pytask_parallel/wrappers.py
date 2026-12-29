@@ -4,41 +4,40 @@ from __future__ import annotations
 
 import functools
 import os
-import sys
 import warnings
 from contextlib import redirect_stderr
 from contextlib import redirect_stdout
 from contextlib import suppress
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
-from attrs import define
-from pytask import PNode
-from pytask import PPathNode
-from pytask import PProvisionalNode
+from pytask import ExecutionReport
 from pytask import PTask
-from pytask import PythonNode
+from pytask import TaskOutcome
+from pytask import TaskResult
 from pytask import Traceback
 from pytask import WarningReport
+from pytask import collect_task_products
 from pytask import console
 from pytask import parse_warning_filter
 from pytask import warning_record_to_str
 from pytask.tree_util import PyTree
 from pytask.tree_util import tree_map
-from pytask.tree_util import tree_map_with_path
-from pytask.tree_util import tree_structure
 
+from pytask_parallel.backends import _patch_set_trace_and_breakpoint
 from pytask_parallel.nodes import RemotePathNode
-from pytask_parallel.typing import CarryOverPath
-from pytask_parallel.typing import is_local_path
+from pytask_parallel.tracebacks import RICH_VERSION
+from pytask_parallel.tracebacks import RemoteExecutionReport
+from pytask_parallel.tracebacks import SourceExcerpts
+from pytask_parallel.tracebacks import capture_source_excerpts
 from pytask_parallel.utils import CoiledFunction
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from types import TracebackType
 
     from pytask import Mark
     from rich.console import ConsoleOptions
@@ -47,18 +46,28 @@ if TYPE_CHECKING:
 __all__ = ["wrap_task_in_process", "wrap_task_in_thread"]
 
 
-@define(kw_only=True)
-class WrapperResult:
-    carry_over_products: PyTree[CarryOverPath | PythonNode | None]
-    warning_reports: list[WarningReport]
-    exc_info: (
-        tuple[type[BaseException], BaseException, TracebackType | str | None] | None
-    )
-    stdout: str
-    stderr: str
+@dataclass(kw_only=True)
+class WrapperResult(TaskResult):
+    """Preserve remote source excerpts for the coordinator."""
+
+    excerpts: SourceExcerpts | None = None
+
+    def failure_report(self, task: PTask) -> ExecutionReport:
+        if self.excerpts is None:
+            return super().failure_report(task)
+        return RemoteExecutionReport(
+            task=task,
+            outcome=TaskOutcome.FAIL,
+            exc_info=self.exc_info,
+            sections=task.report_sections,
+            excerpts=self.excerpts,
+        )
 
 
-def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> WrapperResult:  # noqa: ANN401
+_handle_function_products = collect_task_products
+
+
+def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> TaskResult:  # noqa: ANN401
     """Mock execution function such that it returns the same as for processes.
 
     The function for processes returns ``warning_reports`` and an ``exception``. With
@@ -69,18 +78,10 @@ def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> WrapperR
     __tracebackhide__ = True
     try:
         out = task.function(**kwargs)
-    except Exception:  # noqa: BLE001
-        exc_info_raw = sys.exc_info()
-        exc_info = (
-            cast(
-                "tuple[type[BaseException], BaseException, TracebackType | str | None]",
-                exc_info_raw,
-            )
-            if exc_info_raw[0] is not None
-            else None
-        )
+    except Exception as exc:  # noqa: BLE001
+        exc_info = (type(exc), exc, exc.__traceback__)
     else:
-        _handle_function_products(task, out, remote=remote)
+        collect_task_products(task, out, remote=remote)
         exc_info = None
     return WrapperResult(
         carry_over_products=None,
@@ -94,17 +95,18 @@ def wrap_task_in_thread(task: PTask, *, remote: bool, **kwargs: Any) -> WrapperR
 def wrap_task_in_process(  # noqa: PLR0913
     task: PTask,
     *,
-    console_options: ConsoleOptions,
+    console_options: ConsoleOptions | None,
+    controller_rich_version: str,
     kwargs: dict[str, Any],
     remote: bool,
     session_filterwarnings: tuple[str, ...],
     show_locals: bool,
     task_filterwarnings: tuple[Mark, ...],
-) -> WrapperResult:
+) -> TaskResult:
     """Execute a task in a spawned process.
 
-    This function receives bytes and unpickles them to a task which is them execute in a
-    spawned process or thread.
+    Return a Rich trace for the caller to render. For remote workers, include
+    source excerpts if Rich versions match, otherwise render text on the worker.
 
     """
     # Hide this function from tracebacks.
@@ -115,6 +117,7 @@ def wrap_task_in_process(  # noqa: PLR0913
 
     captured_stdout_buffer = StringIO()
     captured_stderr_buffer = StringIO()
+    excerpts = None
 
     # Catch warnings and store them in a list.
     with (
@@ -131,25 +134,26 @@ def wrap_task_in_process(  # noqa: PLR0913
             for arg in mark.args:
                 warnings.filterwarnings(*parse_warning_filter(arg, escape=False))
 
-        processed_exc_info: tuple[type[BaseException], BaseException, str] | None
-
         try:
             resolved_kwargs = _write_local_files_to_remote(kwargs)
             out = task.execute(**resolved_kwargs)
-        except Exception:  # noqa: BLE001
-            exc_info = sys.exc_info()
-            processed_exc_info = _render_traceback_to_string(
-                (
-                    cast("type[BaseException]", exc_info[0]),
-                    cast("BaseException", exc_info[1]),
-                    exc_info[2],
-                ),
-                show_locals,
-                console_options,
+        except Exception as exc:  # noqa: BLE001
+            exc_type = type(exc)
+            traceback = Traceback(
+                (exc_type, exc, exc.__traceback__), show_locals=show_locals
             )
+            if console_options is not None and controller_rich_version != RICH_VERSION:
+                transported_traceback = _render_traceback_to_string(
+                    traceback, console_options
+                )
+            else:
+                transported_traceback = traceback.extract()
+                if console_options is not None and transported_traceback is not None:
+                    excerpts = capture_source_excerpts(transported_traceback)
+            processed_exc_info = (exc_type, exc, transported_traceback)
             products = None
         else:
-            products = _handle_function_products(task, out, remote=remote)
+            products = collect_task_products(task, out, remote=remote)
             processed_exc_info = None
 
         _delete_local_files_on_remote(kwargs)
@@ -179,6 +183,7 @@ def wrap_task_in_process(  # noqa: PLR0913
         exc_info=processed_exc_info,
         stdout=captured_stdout,
         stderr=captured_stderr,
+        excerpts=excerpts,
     )
 
 
@@ -192,122 +197,13 @@ def rewrap_task_with_coiled_function(task: PTask) -> CoiledFunction:
     return cast("CoiledFunction", decorated)
 
 
-def _raise_exception_on_breakpoint(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401, ARG001
-    msg = (
-        "You cannot use 'breakpoint()' or 'pdb.set_trace()' while parallelizing the "
-        "execution of tasks with pytask-parallel. Please, remove the breakpoint or run "
-        "the task without parallelization to debug it."
-    )
-    raise RuntimeError(msg)
-
-
-def _patch_set_trace_and_breakpoint() -> None:
-    """Patch :func:`pdb.set_trace` and :func:`breakpoint`.
-
-    Patch sys.breakpointhook to intercept any call of breakpoint() and pdb.set_trace in
-    a subprocess and print a better exception message.
-
-    """
-    import pdb  # noqa: PLC0415, T100
-    import sys  # noqa: PLC0415
-
-    pdb.set_trace = _raise_exception_on_breakpoint  # ty: ignore[invalid-assignment]
-    sys.breakpointhook = _raise_exception_on_breakpoint  # ty: ignore[invalid-assignment]
-
-
 def _render_traceback_to_string(
-    exc_info: tuple[type[BaseException], BaseException, TracebackType | None],
-    show_locals: bool,  # noqa: FBT001
+    traceback: Traceback,
     console_options: ConsoleOptions,
-) -> tuple[type[BaseException], BaseException, str]:
-    """Process the exception and convert the traceback to a string."""
-    traceback = Traceback(exc_info, show_locals=show_locals)
+) -> str:
+    """Render a traceback while the worker still has access to its source files."""
     segments = console.render(cast("Any", traceback), options=console_options)
-    text = "".join(segment.text for segment in segments)
-    return exc_info[0], exc_info[1], text
-
-
-def _handle_function_products(
-    task: PTask,
-    out: Any,  # noqa: ANN401
-    *,
-    remote: bool = False,
-) -> PyTree[CarryOverPath | PythonNode | None]:
-    """Handle the products of the task.
-
-    The functions first responsibility is to push the returns of the function to the
-    defined nodes.
-
-    Its second responsibility is to carry over products from remote to local
-    environments if the product is a :class:`PPathNode` with a local path.
-
-    """
-    # Check that the return value has the correct structure.
-    if "return" in task.produces:
-        structure_out = tree_structure(out)
-        structure_return = tree_structure(cast("Any", task.produces["return"]))
-        # strict must be false when none is leaf.
-        if not structure_return.is_prefix(structure_out, strict=False):
-            msg = (
-                "The structure of the return annotation is not a subtree of "
-                "the structure of the function return.\n\nFunction return: "
-                f"{structure_out}\n\nReturn annotation: {structure_return}"
-            )
-            raise ValueError(msg)
-
-    def _save_and_carry_over_product(
-        path: tuple[Any, ...], node: PNode | PProvisionalNode
-    ) -> CarryOverPath | PythonNode | None:
-        argument = path[0]
-
-        # Handle the case when it is not a return annotation product.
-        if argument != "return":
-            if isinstance(node, PythonNode):
-                return node
-
-            # If the product was a local path and we are remote, we load the file
-            # content as bytes and carry it over.
-            if isinstance(node, PPathNode) and is_local_path(node.path) and remote:
-                return CarryOverPath(content=node.path.read_bytes())
-            return None
-
-        # If it is a return value annotation, index the return until we get the value.
-        value = out
-        for p in path[1:]:
-            value = value[p]
-
-        return _save_return_product(node, value, remote=remote)
-
-    return cast(
-        "PyTree[CarryOverPath | PythonNode | None]",
-        tree_map_with_path(
-            _save_and_carry_over_product,
-            cast("Any", task.produces),
-        ),
-    )
-
-
-def _save_return_product(
-    node: PNode | PProvisionalNode,
-    value: Any,  # noqa: ANN401
-    *,
-    remote: bool,
-) -> CarryOverPath | PythonNode | None:
-    """Save a concrete return product or defer a provisional one to collection."""
-    if isinstance(node, PProvisionalNode):
-        return None
-
-    # Python nodes must be carried back to the main process.
-    if isinstance(node, PythonNode):
-        node.save(value=value)
-        return node
-
-    # Local paths on remote workers are saved by the main process.
-    if isinstance(node, PPathNode) and is_local_path(node.path) and remote:
-        return PythonNode(value=value)
-
-    node.save(value)
-    return None
+    return "".join(segment.text for segment in segments)
 
 
 def _write_local_files_to_remote(

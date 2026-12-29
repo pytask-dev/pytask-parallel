@@ -1,0 +1,440 @@
+"""Adapt pool and distributed workers to pytask's experimental scheduler."""
+
+from __future__ import annotations
+
+import inspect
+import re
+from concurrent.futures import Executor as Pool
+from concurrent.futures import Future
+from contextlib import ExitStack
+from dataclasses import replace
+from functools import partial
+from importlib import import_module
+from typing import TYPE_CHECKING
+from typing import Any
+from typing import Generic
+from typing import TypeVar
+from uuid import NAMESPACE_URL
+from uuid import uuid4
+from uuid import uuid5
+
+import cloudpickle
+from pytask import Capacity
+from pytask import hookimpl
+
+from pytask_parallel.backends import ParallelBackend
+from pytask_parallel.backends import WorkerType
+from pytask_parallel.backends import independent_loky_executor
+from pytask_parallel.backends import registry
+from pytask_parallel.backends import set_worker_root
+from pytask_parallel.config import EXTERNAL_DASK_ERROR
+from pytask_parallel.event_loop import EventLoopRunner
+from pytask_parallel.remote import Executor
+from pytask_parallel.remote import OrchestratedBackend
+from pytask_parallel.transport import InlineTransport
+from pytask_parallel.transport import Payload
+from pytask_parallel.transport import run_remote_task
+from pytask_parallel.typing import is_coiled_function
+from pytask_parallel.utils import prepare_task_for_serialization
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from distributed import Client
+    from pytask import PTask
+    from pytask import Session
+    from pytask import TaskResult
+    from pytask import TaskWorker
+
+    from pytask_parallel.remote import WorkerBackend
+    from pytask_parallel.transport import RemoteResult
+
+
+def register_executors(config: dict[str, Any]) -> None:
+    """Register factories for experimental execution."""
+    # Importing pytask discovers this plugin while the executor may still be loading.
+    from pytask_parallel.asyncio_executor import create_asyncio_executor  # noqa: PLC0415
+
+    config["executors"].register(
+        "asyncio", create_asyncio_executor, shared_memory=True, exclusive_process=False
+    )
+    config["executors"].register(
+        "coiled", create_coiled_executor, shared_memory=False, exclusive_process=False
+    )
+    config["executors"].register(
+        "dask", create_dask_executor, shared_memory=False, exclusive_process=False
+    )
+    for kind in ParallelBackend:
+        if kind not in {ParallelBackend.NONE, ParallelBackend.DASK}:
+            backend = registry.registry.get(kind)
+            shared = backend is not None and backend.worker_type == WorkerType.THREADS
+            config["executors"].register(
+                kind.value,
+                partial(create_pool_executor, kind),
+                shared_memory=shared,
+                exclusive_process=not shared,
+            )
+
+
+@hookimpl
+def pytask_unconfigure(session: Session) -> None:
+    """Discard custom builders registered by the project."""
+    registry.reset()
+    runner = session.config.pop("_remote_runner", None)
+    if runner is not None:
+        runner.shutdown()
+
+
+@hookimpl
+def pytask_collect_task_teardown(task: PTask) -> None:
+    """Keep decorator-driven provisioning confined to legacy execution."""
+    if is_coiled_function(task):
+        msg = (
+            'Replace @coiled.function with @task(executor="compute") and '
+            'configure executors.compute with type = "coiled".'
+        )
+        raise ValueError(msg)
+
+
+_T = TypeVar("_T")
+_Arg = TypeVar("_Arg", bound="PTask | Payload")
+
+
+class _DistributedFuture(Future[_T], Generic[_T]):
+    """Bridge a distributed job without discarding results on a failed cancel."""
+
+    def __init__(self, source: Any) -> None:  # noqa: ANN401
+        super().__init__()
+        self._source = source
+        source.add_done_callback(self._complete)
+
+    def cancel(self) -> bool:
+        """Forward a request and only mark cancellation confirmed by the source."""
+        if not self.done() and not self._source.done():
+            self._source.cancel()
+        if self._source.cancelled():
+            return super().cancel()
+        return self.cancelled()
+
+    def _complete(self, done: Any) -> None:  # noqa: ANN401
+        if done.cancelled():
+            super().cancel()
+        # Notify concurrent.futures.wait even for a remote cancellation.
+        if not self.set_running_or_notify_cancel():
+            return
+        try:
+            result = done.result()
+        except BaseException as error:  # noqa: BLE001
+            self.set_exception(error)
+        else:
+            self.set_result(result)
+
+
+def _as_future(source: Any) -> Future[Any]:  # noqa: ANN401
+    """Keep native futures and their cancellation semantics intact."""
+    return source if isinstance(source, Future) else _DistributedFuture(source)
+
+
+def create_pool_executor(
+    kind: ParallelBackend,
+    session: Session,
+    *,
+    worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
+    n_workers: int | None = None,
+) -> Executor[PoolBackend] | Executor[OrchestratedBackend]:
+    """Bind the common worker and let the coordinator measure capacity."""
+    limit = n_workers if n_workers is not None else session.config["n_workers"]
+    spec = registry.registry.get(kind)
+    if spec is not None and spec.remote:
+        worker = replace(worker, shared_memory=False, exclusive_process=False)
+        return _orchestrated(
+            session,
+            RemotePoolBackend(
+                kind, session, limit, partial(run_remote_task, worker=worker)
+            ),
+            limit,
+            None,
+        )
+    if spec is not None:
+        shared = spec.worker_type == WorkerType.THREADS
+        worker = replace(worker, shared_memory=shared, exclusive_process=not shared)
+    return Executor(
+        PoolBackend(kind, session, limit, worker.run), Capacity.fixed(limit)
+    )
+
+
+class _PoolBackend(Generic[_Arg, _T]):
+    """Start a registered pool on first submission."""
+
+    def __init__(
+        self,
+        kind: ParallelBackend,
+        session: Session,
+        workers: int,
+        func: Callable[[_Arg], _T],
+    ) -> None:
+        self.func = func
+        self.session = session
+        self.kind = kind
+        self.workers = workers
+        self.pool: Pool | None = None
+
+    def initialize(self) -> None:
+        """Create the pool once before concurrent submissions."""
+        self.pool = self._create_pool()
+
+    def _create_pool(self) -> Pool:
+        set_worker_root(self.session.config["root"])
+        if (
+            self.kind == ParallelBackend.LOKY
+            and self.session.config["_named_executors"]
+        ):
+            return independent_loky_executor(self.workers)
+        return registry.get_parallel_backend(self.kind, n_workers=self.workers)
+
+    def shutdown(self) -> None:
+        """Close a provisioned pool."""
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+
+
+class PoolBackend(_PoolBackend["PTask", "TaskResult"]):
+    """Run tasks directly in a local pool."""
+
+    def submit(self, task: PTask) -> Future[TaskResult]:
+        """Initialize the pool on the first task."""
+        if self.pool is None:
+            self.pool = self._create_pool()
+        if registry.registry[self.kind].worker_type == WorkerType.PROCESSES:
+            prepare_task_for_serialization(task)
+        return _as_future(self.pool.submit(self.func, task))
+
+
+class RemotePoolBackend(_PoolBackend[Payload, "RemoteResult"]):
+    """Submit staged payloads to a registered remote pool."""
+
+    def submit(self, task: PTask, argument: Payload) -> Future[RemoteResult]:
+        """Run an already staged task."""
+        if self.pool is None:
+            msg = f"Remote pool not initialized for {task.name!r}."
+            raise RuntimeError(msg)
+        return _as_future(self.pool.submit(self.func, argument))
+
+
+def _task_key(task: PTask) -> str:
+    """Group duration estimates by definition, keeping submissions unique."""
+    func = task.function
+    name = getattr(func, "__qualname__", type(func).__qualname__)
+    source = getattr(task, "path", None) or getattr(func, "__module__", "")
+    token = uuid5(NAMESPACE_URL, f"{source}::{name}").hex[:12]
+    label = re.sub(r"\W", "_", name)
+    return f"pytask_{label}_{token}-0{uuid4().hex}"
+
+
+def _distributed_argument(argument: PTask | Payload) -> bytes | Payload:
+    """Keep staged payloads intact and send direct task definitions by value."""
+    if isinstance(argument, Payload):
+        return argument
+    # Dask may pickle a graph by reference even after registering the
+    # task module with cloudpickle. Serialize direct arguments by value.
+    prepare_task_for_serialization(argument, distributed=True)
+    return cloudpickle.dumps(argument)
+
+
+def _invoke_distributed(func: Callable[..., _T], data: bytes | Payload) -> _T:
+    """Decode direct tasks on the worker and leave staged payloads intact."""
+    return func(cloudpickle.loads(data) if isinstance(data, bytes) else data)
+
+
+class CoiledBackend(Generic[_Arg, _T]):
+    """Bind one callable per route, leaving cluster lifetime to Coiled."""
+
+    def __init__(
+        self,
+        func: Callable[[_Arg], _T],
+        options: dict[str, object],
+    ) -> None:
+        self._factory: Any = import_module("coiled").function
+        inspect.signature(self._factory).bind(**options)
+        self.func = func
+        self._options = options
+        self._function: Any = None
+
+    def initialize(self) -> None:
+        """Provision the lazy Coiled client once on the orchestration loop."""
+        self._function = self._factory(**self._options)(
+            partial(_invoke_distributed, self.func)
+        )
+        _ = self._function.client
+
+    def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
+        """Forward a unique key with a stable task prefix."""
+        data = _distributed_argument(argument)
+        job = self._function.submit(data, key=_task_key(task))
+        return _as_future(job)
+
+    def shutdown(self) -> None:
+        """Coiled manages warm starts and client cleanup."""
+
+
+def create_coiled_executor(
+    session: Session,
+    *,
+    worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
+    n_workers: int | list[int] | None = None,
+    transport: str | None = None,
+    **options: object,
+) -> Executor[OrchestratedBackend]:
+    """Configure the worker, admission limit and transport for a Coiled route."""
+    if n_workers is not None and not (
+        (type(n_workers) is int and n_workers > 0)
+        or (
+            isinstance(n_workers, list)
+            and len(n_workers) == 2  # noqa: PLR2004
+            and all(type(n) is int for n in n_workers)
+            and 0 <= n_workers[0] <= n_workers[1]
+            and n_workers[1] > 0
+        )
+    ):
+        msg = "Coiled n_workers must be a positive integer or [minimum, maximum]."
+        raise ValueError(msg)
+    # Automatic thread counts and custom worker options offer no
+    # guarantee of process-wide isolation.
+    extra = options.get("extra_kwargs")
+    exclusive = options.get("threads_per_worker", 1) == 1 and not (
+        isinstance(extra, dict) and "worker_options" in extra
+    )
+    worker = replace(worker, exclusive_process=exclusive)
+    options["n_workers"] = n_workers
+    limit = n_workers if isinstance(n_workers, int) else None
+    if transport == "direct":
+        return _orchestrated(
+            session, CoiledBackend(worker.run, options), limit, transport
+        )
+    func = partial(run_remote_task, worker=worker)
+    return _orchestrated(session, CoiledBackend(func, options), limit, transport)
+
+
+def _remote_runner(session: Session) -> EventLoopRunner:
+    if "_remote_runner" not in session.config:
+        session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
+    return session.config["_remote_runner"]
+
+
+def _orchestrated(
+    session: Session,
+    backend: WorkerBackend[Payload, RemoteResult] | WorkerBackend[PTask, TaskResult],
+    limit: int | None,
+    transport: str | None,
+) -> Executor[OrchestratedBackend]:
+    resolved = None
+    if transport != "direct":
+        resolved = (
+            InlineTransport()
+            if transport is None
+            else session.config["_transports"][transport]
+        )
+    return Executor(
+        OrchestratedBackend(
+            backend, _remote_runner(session), session.config["root"], resolved
+        ),
+        Capacity.unlimited() if limit is None else Capacity.fixed(limit),
+    )
+
+
+class DaskBackend(Generic[_Arg, _T]):
+    """Borrow a client or provision one isolated connection on first submission."""
+
+    def __init__(
+        self,
+        func: Callable[[_Arg], _T],
+        *,
+        address: str | None,
+        client: object,
+        n_workers: int | None,
+    ) -> None:
+        self.func = func
+        self.address = address
+        self.client: Any = client
+        self.n_workers = n_workers
+        self._owned = ExitStack()
+
+    def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
+        """Submit with an independent key to prevent reuse across task runs."""
+        data = _distributed_argument(argument)
+        job = self.client.submit(
+            _invoke_distributed, self.func, data, key=_task_key(task)
+        )
+        return _as_future(job)
+
+    def initialize(self) -> None:
+        """Connect once, preserving any client selected by the coordinator."""
+        if self.client is None:
+            self.client = self._connect()
+
+    def _connect(self) -> Client:
+        distributed = import_module("distributed")
+        target: Any = self.address
+        with ExitStack() as stack:
+            if target is None:
+                target = distributed.LocalCluster(
+                    n_workers=self.n_workers,
+                    threads_per_worker=1,
+                    dashboard_address=None,
+                )
+                stack.callback(target.close)
+            client = distributed.Client(target, set_as_default=False)
+            stack.callback(client.close)
+            self._owned = stack.pop_all()
+        return client
+
+    def shutdown(self) -> None:
+        """Disconnect owned clients before closing owned local clusters."""
+        self._owned.close()
+
+
+def create_dask_executor(  # noqa: PLR0913
+    session: Session,
+    *,
+    worker: TaskWorker,
+    notify_capacity_changed: Callable[[], None] | None = None,  # noqa: ARG001
+    n_workers: int | None = None,
+    transport: str | None = None,
+    address: str | None = None,
+    client: object = None,
+) -> Executor[OrchestratedBackend]:
+    """Select a Dask destination explicitly and infer filesystem access."""
+    local = client is None and address is None
+    if not local and n_workers is not None:
+        raise ValueError(EXTERNAL_DASK_ERROR)
+    distributed = import_module("distributed")
+    if address is not None and (
+        client is not None or not isinstance(address, str) or not address.strip()
+    ):
+        msg = "Use either a nonempty Dask address or a client."
+        raise ValueError(msg)
+    if isinstance(client, str) and client == "current":
+        # Capture the requesting context before handing work to staging threads.
+        try:
+            client = distributed.Client.current()
+        except ValueError as error:
+            msg = "No current Dask client. Omit client to start a local cluster."
+            raise ValueError(msg) from error
+    if client is not None and (
+        not isinstance(client, distributed.Client)
+        or getattr(client, "asynchronous", False)
+    ):
+        msg = "Expected a synchronous Dask client or 'current'."
+        raise TypeError(msg)
+    if local and n_workers is None:
+        n_workers = session.config["n_workers"]
+    if local and transport is None:
+        transport = "direct"
+    factory = partial(DaskBackend, client=client, address=address, n_workers=n_workers)
+    if transport == "direct":
+        return _orchestrated(session, factory(worker.run), n_workers, transport)
+    return _orchestrated(
+        session, factory(partial(run_remote_task, worker=worker)), n_workers, transport
+    )

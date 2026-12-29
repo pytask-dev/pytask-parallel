@@ -4,48 +4,40 @@ from __future__ import annotations
 
 import sys
 import time
+from dataclasses import dataclass
+from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
-import cloudpickle
-from _pytask.node_protocols import PPathNode
-from attrs import define
-from attrs import field
 from pytask import ExecutionReport
-from pytask import PNode
 from pytask import PTask
-from pytask import PythonNode
 from pytask import Session
+from pytask import apply_task_products
 from pytask import console
 from pytask import get_marks
 from pytask import hookimpl
-from pytask.tree_util import PyTree
-from pytask.tree_util import tree_map
-from pytask.tree_util import tree_structure
 
+from pytask_parallel.backends import ParallelBackend
 from pytask_parallel.backends import WorkerType
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
-from pytask_parallel.typing import CarryOverPath
+from pytask_parallel.tracebacks import RICH_VERSION
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import create_kwargs_for_task
-from pytask_parallel.utils import get_module
 from pytask_parallel.utils import parse_future_result
-from pytask_parallel.utils import should_pickle_module_by_value
-from pytask_parallel.utils import strip_annotation_locals
+from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
+    from concurrent.futures import Executor
     from concurrent.futures import Future
 
-    from pytask_parallel.wrappers import WrapperResult
+    from pytask import TaskResult
 
 
 def _get_task_from_dag(session: Session, task_name: str) -> PTask:
-    """Get a task from the pre- and post-pytask 0.6 DAG representations for compat."""
-    node = session.dag.nodes[task_name]
-    task = cast("Any", node)["task"] if isinstance(node, dict) else node
-
+    """Resolve a task in the current DAG."""
+    task = session.dag.nodes[task_name]
     if not isinstance(task, PTask):
         msg = f"Expected {task_name!r} to resolve to a task."
         raise TypeError(msg)
@@ -66,7 +58,6 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
 
     """
     __tracebackhide__ = True
-    reports = session.execution_reports
     running_tasks: dict[str, Future[Any]] = {}
     any_coiled_task = any(is_coiled_function(task) for task in session.tasks)
 
@@ -80,13 +71,12 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
     with session.config["_parallel_executor"]:
         sleeper = _Sleeper()
 
-        scheduler = session.scheduler
-        if scheduler is None:
+        if session.scheduler is None:
             msg = "Expected the scheduler to be initialized before executing tasks."
             raise RuntimeError(msg)
 
-        i = 0
-        while scheduler.is_active():
+        draining = False
+        while running_tasks or (not draining and session.scheduler.is_active()):
             try:
                 newly_collected_reports = []
 
@@ -99,13 +89,17 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                 # available workers since we cannot reliably detect a pending status.
                 #
                 # See #98 for more information.
-                if any_coiled_task:
+                if draining:
+                    n_new_tasks = 0
+                elif any_coiled_task:
                     n_new_tasks = 10_000
                 else:
                     n_new_tasks = session.config["n_workers"] - len(running_tasks)
 
                 ready_tasks = (
-                    list(scheduler.get_ready(n_new_tasks)) if n_new_tasks >= 1 else []
+                    list(session.scheduler.get_ready(n_new_tasks))
+                    if n_new_tasks >= 1
+                    else []
                 )
 
                 for task_name in ready_tasks:
@@ -126,7 +120,6 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                             task, sys.exc_info()
                         )
                         newly_collected_reports.append(report)
-                        scheduler.done(task_name)
 
                 if not ready_tasks:
                     sleeper.increment()
@@ -135,6 +128,7 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                     future = running_tasks[task_name]
 
                     if future.done():
+                        task = _get_task_from_dag(session, task_name)
                         wrapper_result = parse_future_result(future)
                         session.warnings.extend(wrapper_result.warning_reports)
 
@@ -148,18 +142,12 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                             )
 
                         if wrapper_result.exc_info is not None:
-                            task = _get_task_from_dag(session, task_name)
                             newly_collected_reports.append(
-                                ExecutionReport.from_task_and_exception(
-                                    task,
-                                    cast("Any", wrapper_result.exc_info),
-                                )
+                                _create_failure_report(task, wrapper_result)
                             )
                             running_tasks.pop(task_name)
-                            scheduler.done(task_name)
                         else:
-                            task = _get_task_from_dag(session, task_name)
-                            _update_carry_over_products(
+                            apply_task_products(
                                 task, wrapper_result.carry_over_products
                             )
 
@@ -176,101 +164,111 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
 
                             running_tasks.pop(task_name)
                             newly_collected_reports.append(report)
-                            scheduler.done(task_name)
 
                 for report in newly_collected_reports:
                     session.hook.pytask_execute_task_process_report(
                         session=session, report=report
                     )
                     session.hook.pytask_execute_task_log_end(
-                        session=session, task=task, report=report
+                        session=session, task=report.task, report=report
                     )
-                    reports.append(report)
+                    session.execution_reports.append(report)
+                    # Teardown can replace the scheduler when the DAG changes.
+                    session.scheduler.done(report.task.signature)
 
-                if session.should_stop:
+                if session.should_stop and not draining:
+                    # Stop submitting, but process late results through the same
+                    # teardown and reporting hooks as any other completion.
+                    draining = True
+                    for task_name, future in list(running_tasks.items()):
+                        if not future.done():
+                            future.cancel()
+                        if future.cancelled():
+                            running_tasks.pop(task_name)
+                if draining and not running_tasks:
                     break
                 sleeper.sleep()
 
             except KeyboardInterrupt:
                 break
 
-            i += 1
-
     return True
 
 
+def _create_failure_report(task: PTask, result: TaskResult) -> ExecutionReport:
+    return result.failure_report(task)
+
+
 @hookimpl
-def pytask_execute_task(session: Session, task: PTask) -> Future[WrapperResult]:
+def pytask_execute_task(session: Session, task: PTask) -> Future[TaskResult]:
     """Execute a task.
 
     The task function is wrapped according to the worker type and submitted to the
     executor.
 
     """
-    parallel_backend = registry.registry[session.config["parallel_backend"]]
+    return submit_task(
+        session,
+        task,
+        session.config["parallel_backend"],
+        session.config["_parallel_executor"],
+    )
+
+
+def submit_task(
+    session: Session, task: PTask, kind: ParallelBackend, pool: Executor
+) -> Future[TaskResult]:
+    """Stage arguments and submit through the selected pool or Coiled."""
+    parallel_backend = registry.registry[kind]
     worker_type = parallel_backend.worker_type
     remote = parallel_backend.remote
 
     kwargs = create_kwargs_for_task(task, remote=remote)
 
     if is_coiled_function(task):
-        strip_annotation_locals(task)
+        prepare_task_for_serialization(task)
         # Prevent circular import for coiled backend.
-        from pytask_parallel.wrappers import rewrap_task_with_coiled_function  # noqa: PLC0415
+        from pytask_parallel import wrappers  # noqa: PLC0415
 
-        wrapper_func = rewrap_task_with_coiled_function(task)
-
-        # Task modules are dynamically loaded and added to `sys.modules`. Thus,
-        # cloudpickle believes the module of the task function is also importable in the
-        # child process. We have to register the module as dynamic again, so that
-        # cloudpickle will pickle it with the function. See cloudpickle#417, pytask#373
-        # and pytask#374.
-        task_module = get_module(task.function, getattr(task, "path", None))
-        if task_module is not None and should_pickle_module_by_value(task_module):
-            cloudpickle.register_pickle_by_value(task_module)
+        wrapper_func = wrappers.rewrap_task_with_coiled_function(task)
 
         return cast("Any", wrapper_func).submit(
             task=task,
+            controller_rich_version=RICH_VERSION,
             console_options=console.options,
             kwargs=kwargs,
             remote=True,
             session_filterwarnings=session.config["filterwarnings"],
             show_locals=session.config["show_locals"],
-            task_filterwarnings=get_marks(task, "filterwarnings"),
+            task_filterwarnings=tuple(get_marks(task, "filterwarnings")),
         )
 
     if worker_type == WorkerType.PROCESSES:
-        strip_annotation_locals(task)
+        prepare_task_for_serialization(task)
         # Prevent circular import for loky backend.
         from pytask_parallel.wrappers import wrap_task_in_process  # noqa: PLC0415
 
-        # Task modules are dynamically loaded and added to `sys.modules`. Thus,
-        # cloudpickle believes the module of the task function is also importable in the
-        # child process. We have to register the module as dynamic again, so that
-        # cloudpickle will pickle it with the function. See cloudpickle#417, pytask#373
-        # and pytask#374.
-        task_module = get_module(task.function, getattr(task, "path", None))
-        if task_module is not None and should_pickle_module_by_value(task_module):
-            cloudpickle.register_pickle_by_value(task_module)
-
-        return session.config["_parallel_executor"].submit(
+        # An existing Dask client may run on machines without shared source files.
+        console_options = (
+            console.options if remote or kind == ParallelBackend.DASK else None
+        )
+        return pool.submit(
             wrap_task_in_process,
             task=task,
-            console_options=console.options,
+            controller_rich_version=RICH_VERSION,
+            console_options=console_options,
             kwargs=kwargs,
             remote=remote,
             session_filterwarnings=session.config["filterwarnings"],
             show_locals=session.config["show_locals"],
-            task_filterwarnings=get_marks(task, "filterwarnings"),
+            task_filterwarnings=tuple(get_marks(task, "filterwarnings")),
         )
 
     if worker_type == WorkerType.THREADS:
         # Prevent circular import for loky backend.
         from pytask_parallel.wrappers import wrap_task_in_thread  # noqa: PLC0415
 
-        return session.config["_parallel_executor"].submit(
-            wrap_task_in_thread, task=task, remote=False, **kwargs
-        )
+        return pool.submit(wrap_task_in_thread, task=task, remote=False, **kwargs)
 
     msg = f"Unknown worker type {worker_type}"
     raise ValueError(msg)
@@ -282,49 +280,7 @@ def pytask_unconfigure() -> None:
     registry.reset()
 
 
-def _update_carry_over_products(
-    task: PTask, carry_over_products: PyTree[CarryOverPath | PythonNode | None] | None
-) -> None:
-    """Update products carry over from a another process or remote worker.
-
-    The python node can be a regular one passing the value to another python node.
-
-    In other instances the python holds a string or bytes from a RemotePathNode.
-
-    """
-
-    def _update_carry_over_node(
-        x: PNode, y: CarryOverPath | PythonNode | None
-    ) -> PNode:
-        if y is None:
-            return x
-        if isinstance(x, PPathNode) and isinstance(y, CarryOverPath):
-            x.path.write_bytes(y.content)
-            return x
-        if isinstance(y, PythonNode):
-            x.save(y.load())
-            return x
-        raise NotImplementedError
-
-    # ``PTask`` exposes node trees via a recursive alias that ``ty`` cannot prove
-    # equivalent to ``PyTree``. The tree utilities accept the same runtime shapes.
-    products_tree = cast("Any", task.produces)
-    carry_over_tree = cast("Any", carry_over_products)
-    structure_carry_over_products = tree_structure(carry_over_tree)
-    structure_produces = tree_structure(products_tree)
-    # strict must be false when none is leaf.
-    if structure_produces.is_prefix(structure_carry_over_products, strict=False):
-        task.produces = cast(
-            "dict[str, Any]",
-            tree_map(
-                _update_carry_over_node,
-                products_tree,
-                carry_over_tree,
-            ),
-        )
-
-
-@define(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class _Sleeper:
     """A sleeper that always sleeps a bit and up to 1 second if you don't wake it up.
 
@@ -333,7 +289,9 @@ class _Sleeper:
 
     """
 
-    timings: list[float] = field(default=[(i / 10) ** 2 for i in range(1, 11)])
+    timings: list[float] = field(
+        default_factory=lambda: [(i / 10) ** 2 for i in range(1, 11)]
+    )
     timing_idx: int = 0
 
     def reset(self) -> None:

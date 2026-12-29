@@ -1,19 +1,28 @@
 from __future__ import annotations
 
-import os
-import sys
 import textwrap
+from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from time import time
+from unittest.mock import Mock
 
 import pytest
+from pytask import CarryOverPath
 from pytask import DirectoryNode
 from pytask import ExitCode
+from pytask import TaskOutcome
+from pytask import TaskResult
 from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
+from pytask import get_plugin_manager
+from pytask import hookimpl
+from rich.traceback import Trace
 
 from pytask_parallel import ParallelBackend
+from pytask_parallel import typing as parallel_typing
 from pytask_parallel.execute import _Sleeper
+from pytask_parallel.wrappers import WrapperResult
 from pytask_parallel.wrappers import _handle_function_products
 from tests.conftest import restore_sys_path_and_module_after_test_execution
 from tests.conftest import skip_if_deadlock
@@ -29,6 +38,11 @@ _IMPLEMENTED_BACKENDS = [
     ParallelBackend.PROCESSES,
     ParallelBackend.THREADS,
 ]
+
+
+def test_worker_result_imports():
+    assert issubclass(WrapperResult, TaskResult)
+    assert parallel_typing.CarryOverPath is CarryOverPath
 
 
 def test_provisional_return_product_is_not_saved() -> None:
@@ -95,13 +109,19 @@ def test_parallel_execution_w_cli(runner, tmp_path, parallel_backend):
 def test_stop_execution_when_max_failures_is_reached(tmp_path, parallel_backend):
     source = """
     import time
-    import pytask
+    from pathlib import Path
 
-    def task_1(): time.sleep(1)
-    def task_2(): time.sleep(2); raise NotImplementedError
+    def task_fail():
+        started = Path(__file__).with_name("started")
+        for _ in range(500):
+            if started.exists():
+                raise RuntimeError("other worker started")
+            time.sleep(0.01)
+        raise TimeoutError
 
-    @pytask.mark.try_last
-    def task_3(): time.sleep(3)
+    def task_running():
+        Path(__file__).with_name("started").touch()
+        time.sleep(1)
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
 
@@ -114,48 +134,90 @@ def test_stop_execution_when_max_failures_is_reached(tmp_path, parallel_backend)
         )
 
     assert session.exit_code == ExitCode.FAILED
-    assert len(session.tasks) == 3
     assert len(session.execution_reports) == 2
+    failed, completed = session.execution_reports
+    assert failed.task.name.endswith("task_fail")
+    assert failed.outcome == TaskOutcome.FAIL
+    assert completed.task.name.endswith("task_running")
+    assert completed.outcome == TaskOutcome.SUCCESS
+
+
+def test_failure_limit_cancels_pending_work_and_stops_submission(tmp_path, monkeypatch):
+    (tmp_path / "task_example.py").write_text(
+        "def task_1(): pass\ndef task_2(): pass\ndef task_3(): pass\n"
+    )
+    pending = Future()
+
+    def submissions():
+        # Both slots must be occupied before the first failure is observable.
+        first = Future()
+        yield first
+        first.set_exception(RuntimeError("worker failed"))
+        yield pending
+
+    submit = Mock(side_effect=submissions())
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", submit)
+    session = build(
+        paths=tmp_path, n_workers=2, parallel_backend="threads", max_failures=1
+    )
+
+    assert session.exit_code == ExitCode.FAILED
+    assert submit.call_count == 2
+    assert pending.cancelled()
+    assert len(session.execution_reports) == 1
+    assert session.execution_reports[0].outcome == TaskOutcome.FAIL
 
 
 @pytest.mark.parametrize("parallel_backend", _IMPLEMENTED_BACKENDS)
-def test_task_priorities(tmp_path, parallel_backend):
+def test_task_priorities(tmp_path, parallel_backend, monkeypatch):
     source = """
     import pytask
-    import time
 
     @pytask.mark.try_first
     def task_0():
-        time.sleep(0.1)
+        pass
 
     def task_1():
-        time.sleep(0.1)
+        pass
 
     @pytask.mark.try_last
     def task_2():
-        time.sleep(0.1)
+        pass
 
     @pytask.mark.try_first
     def task_3():
-        time.sleep(0.1)
+        pass
 
     def task_4():
-        time.sleep(0.1)
+        pass
 
     @pytask.mark.try_last
     def task_5():
-        time.sleep(0.1)
+        pass
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
+
+    # Record dispatch on the coordinator. Workers may finish in a different
+    # order, and some backends load arguments inside the worker.
+    dispatched = []
+
+    class Recorder:
+        @hookimpl(wrapper=True, tryfirst=True)
+        def pytask_execute_task_log_start(self, task):
+            dispatched.append(task.base_name)
+            return (yield)
+
+    pm = get_plugin_manager()
+    pm.register(Recorder())
+    monkeypatch.setattr("_pytask.build.get_plugin_manager", lambda: pm)
 
     with restore_sys_path_and_module_after_test_execution():
         session = build(paths=tmp_path, parallel_backend=parallel_backend, n_workers=2)
 
     assert session.exit_code == ExitCode.OK
-    first_task_name = session.execution_reports[0].task.name
-    assert first_task_name.endswith(("task_0", "task_3"))
-    last_task_name = session.execution_reports[-1].task.name
-    assert last_task_name.endswith(("task_2", "task_5"))
+    assert len(dispatched) == len(session.execution_reports) == 6
+    assert set(dispatched[:2]) == {"task_0", "task_3"}
+    assert dispatched[-1] in {"task_2", "task_5"}
 
 
 @pytest.mark.parametrize("parallel_backend", _IMPLEMENTED_BACKENDS)
@@ -181,6 +243,38 @@ def test_rendering_of_tracebacks_with_rich(
     assert "───── Traceback" in result.output
     assert ("───── locals" in result.output) is show_locals
     assert ("[0, 1, 2, 3, 4]" in result.output) is show_locals
+
+
+@pytest.mark.parametrize(
+    "parallel_backend",
+    [
+        ParallelBackend.PROCESSES,
+        pytest.param(ParallelBackend.LOKY, marks=skip_if_deadlock),
+    ],
+)
+def test_process_workers_return_structured_tracebacks(tmp_path, parallel_backend):
+    source = """
+    def task_fail():
+        worker_local = "worker failure"
+        raise ValueError(worker_local)
+    """
+    tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
+
+    session = build(
+        paths=tmp_path, parallel_backend=parallel_backend, n_workers=2, show_locals=True
+    )
+
+    assert session.exit_code == ExitCode.FAILED
+    report = session.execution_reports[0]
+    assert report.exc_info is not None
+    exc_type, exc, traceback = report.exc_info
+    assert exc_type is ValueError
+    assert str(exc) == "worker failure"
+    assert isinstance(traceback, Trace)
+    frames = traceback.stacks[0].frames
+    assert [frame.name for frame in frames] == ["task_fail"]
+    assert frames[0].locals is not None
+    assert "worker_local" in frames[0].locals
 
 
 @pytest.mark.parametrize(
@@ -277,28 +371,18 @@ def test_task_without_path_that_return(runner, tmp_path, parallel_backend):
     )
 
 
-@pytest.mark.parametrize(
-    "flag",
-    [
-        "--pdb",
-        pytest.param(
-            "--trace",
-            marks=pytest.mark.xfail(
-                sys.version_info[:2] == (3, 14) and os.environ.get("CI") == "true",
-                reason="Python 3.14 exits the CI debugger session with a failure.",
-            ),
-        ),
-        "--dry-run",
-    ],
-)
+@pytest.mark.parametrize("flag", ["--pdb", "--trace", "--dry-run"])
 @pytest.mark.parametrize("parallel_backend", _IMPLEMENTED_BACKENDS)
-def test_parallel_execution_is_deactivated(runner, tmp_path, flag, parallel_backend):
+def test_parallel_execution_is_deactivated(
+    runner, tmp_path, flag, parallel_backend, monkeypatch
+):
     tmp_path.joinpath("task_example.py").write_text("def task_example(): pass")
-    input_ = "c\n" if flag == "--trace" else None
+    # Pdb can read from the terminal instead of the CLI runner's stdin.
+    if flag == "--trace":
+        monkeypatch.setattr("pdb.Pdb.cmdloop", lambda self: self.onecmd("continue"))
     result = runner.invoke(
         cli,
         [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend, flag],
-        input=input_,
     )
     assert result.exit_code == ExitCode.OK
     assert "Started 2 workers" not in result.output
@@ -469,3 +553,56 @@ def test_parallel_execution_with_closed_file_handle(runner, tmp_path, parallel_b
         cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
     )
     assert result.exit_code == ExitCode.OK
+
+
+@pytest.mark.parametrize(
+    ("decorator", "expected"),
+    [
+        ("@pytask.mark.skip", TaskOutcome.SKIP),
+        ("", TaskOutcome.SKIP_PREVIOUS_FAILED),
+    ],
+)
+@pytest.mark.parametrize("backend", _IMPLEMENTED_BACKENDS)
+def test_parallel_cascade(tmp_path, decorator, backend, expected):
+    source = f"""
+    import pytask
+    from pathlib import Path
+
+    {decorator}
+    def task_first(produces=Path("a")):
+        raise ValueError
+
+    def task_middle(path=Path("a"), produces=Path("b")):
+        raise AssertionError
+
+    def task_last(path=Path("b")):
+        raise AssertionError
+    """
+    tmp_path.joinpath("task_chain.py").write_text(textwrap.dedent(source))
+    session = build(
+        paths=tmp_path,
+        n_workers=2,
+        parallel_backend=backend,
+    )
+    assert len(session.execution_reports) == 3
+    assert [r.outcome for r in session.execution_reports[1:]] == [expected, expected]
+
+
+def test_explain_does_not_dispatch_workers(runner, tmp_path):
+    source = """
+    from pathlib import Path
+
+    def task_first(produces=Path("a")):
+        produces.touch()
+
+    def task_second(path=Path("a")):
+        raise AssertionError
+    """
+    tmp_path.joinpath("task_flow.py").write_text(textwrap.dedent(source))
+    result = runner.invoke(
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", "threads", "--explain"],
+    )
+    assert result.exit_code == ExitCode.OK
+    assert "Preceding task" in result.output
+    assert not tmp_path.joinpath("a").exists()

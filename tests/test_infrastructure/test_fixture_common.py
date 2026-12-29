@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -193,11 +194,45 @@ def test_compose_and_docs_safety_invariants() -> None:
     compose = (INFRA / "slurm" / "compose.yml").read_text(encoding="utf-8")
     assert "127.0.0.1:${PYTASK_SLURM_SSH_PORT:-22222}:22" in compose
     assert "0.0.0.0:" not in compose
+    assert "privileged:" not in compose
+    assert "network_mode:" not in compose
+    assert "/var/run/docker.sock" not in compose
     dockerfile = (INFRA / "slurm" / "Dockerfile").read_text(encoding="utf-8")
     assert "slurmdbd" in dockerfile
     assert "openssh-server" in dockerfile
     assert "mariadb-server" in dockerfile
     assert "munge" in dockerfile
+    assert "chpasswd" not in dockerfile
+    assert "usermod -p '*'" in dockerfile
+    assert "chmod 1777 /shared" in dockerfile
+
+    sshd = (INFRA / "slurm" / "config" / "sshd_config").read_text(encoding="utf-8")
+    for required in (
+        "PermitRootLogin no",
+        "PubkeyAuthentication yes",
+        "PasswordAuthentication no",
+        "PermitEmptyPasswords no",
+        "AllowUsers pytask",
+        "PermitUserEnvironment no",
+        "AllowAgentForwarding no",
+        "AllowTcpForwarding no",
+        "X11Forwarding no",
+        "PermitTunnel no",
+    ):
+        assert required in sshd
+
+    workflow = (REPO_ROOT / ".github" / "workflows" / "infrastructure.yml").read_text(
+        encoding="utf-8"
+    )
+    docker_exec_lines = re.findall(r"docker exec[^\n]*", workflow)
+    assert docker_exec_lines
+    for line in docker_exec_lines:
+        assert "--user pytask" in line, line
+    assert "--env HOME=/home/pytask" in workflow
+    assert "uv sync --group test" in workflow
+    assert "tests/test_slurm_live.py" in workflow
+    assert "tests/test_slurm_basic_live.py" in workflow
+
     # No fixture credentials or private keys are committed.
     suspicious = [
         path

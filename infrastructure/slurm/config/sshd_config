@@ -6,11 +6,22 @@ PidFile /run/sshd-fixture.pid
 PermitRootLogin no
 PubkeyAuthentication yes
 PasswordAuthentication no
+PermitEmptyPasswords no
 KbdInteractiveAuthentication no
 UsePAM no
 StrictModes yes
 AuthorizedKeysFile .ssh/authorized_keys
 AllowUsers pytask
+PermitUserEnvironment no
+AllowAgentForwarding no
+AllowTcpForwarding no
+GatewayPorts no
+X11Forwarding no
+PermitTunnel no
+MaxAuthTries 4
+LoginGraceTime 30
+ClientAliveInterval 30
+ClientAliveCountMax 3
 PrintMotd no
 UseDNS no
 Subsystem sftp /usr/lib/openssh/sftp-server

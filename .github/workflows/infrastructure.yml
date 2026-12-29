@@ -76,7 +76,7 @@ jobs:
           uv run --group test pytest -q tests/test_infrastructure -m live
           -p no:cacheprovider
 
-      - name: Run feature Slurm live tests inside login container
+      - name: Run feature Slurm live tests as nonprivileged user in login container
         timeout-minutes: 15
         env:
           PYTASK_SLURM_PROJECT: ${{ env.PYTASK_LIVE_SLURM_PROJECT }}
@@ -97,11 +97,14 @@ jobs:
             --filter "label=com.docker.compose.service=login" \
             --format '{{.Names}}' | head -n 1)"
           test -n "$login"
-          docker exec "$login" rm -rf /shared/pytask-feature-live
-          docker exec "$login" mkdir -p /shared/pytask-feature-live
+          docker exec --user pytask --env HOME=/home/pytask "$login" \
+            rm -rf /shared/pytask-feature-live
+          docker exec --user pytask --env HOME=/home/pytask "$login" \
+            mkdir -p /shared/pytask-feature-live
           tar --exclude=.git --exclude=.venv --exclude=.pytest_cache --exclude=.pytask \
-            -cf - . | docker exec -i "$login" tar -xf - -C /shared/pytask-feature-live
-          docker exec "$login" bash -lc '
+            -cf - . | docker exec --user pytask -i "$login" \
+            tar -xf - -C /shared/pytask-feature-live
+          docker exec --user pytask --env HOME=/home/pytask "$login" bash -lc '
             set -euo pipefail
             cd /shared/pytask-feature-live
             export SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0

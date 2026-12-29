@@ -30,18 +30,28 @@ The Slurm fixture requires:
 - Usually 2-4 GiB of free RAM and about 1 GiB of disk for the Ubuntu-based image and
   fixture volumes. The fixture uses `ubuntu:24.04` plus apt packages (Slurm 23.11,
   MariaDB, OpenSSH) rather than large vendor images.
-- Network access to Docker Hub and Ubuntu apt repositories for the first image build.
-  Subsequent `up` calls reuse the cached image.
+- Network access to Docker Hub, Ubuntu apt repositories, and GitHub releases for the
+  first image build. The image installs a pinned `uv` release tarball and verifies its
+  embedded SHA-256 digest. Subsequent `up` calls reuse the cached image.
 
 The WSL2 SSH fixture additionally requires:
 
 - Windows with WSL2 and an Ubuntu-22.04+ distro (default name `Ubuntu`, override with
   `PYTASK_WSL_DISTRO`).
-- User-local `uv` inside WSL. If absent, the fixture copies a transient `uv` binary or
-  downloads the official installer into `~/.local/bin/uv`. It then installs Python 3.12
-  via `uv python install` and `asyncssh` into a fixture-local venv.
-- Network access to PyPI/uv Python builds on first setup. User-local `pixi` is installed
-  best effort into `~/.local/bin/pixi`. No `sudo` is used.
+- User-local `uv` inside WSL. Existing `~/.local/bin/uv` is reused without network
+  access, and a trusted user-owned `uv` from `PYTASK_UV_BIN` or `PATH` can be copied
+  offline. Otherwise the fixture downloads the pinned `uv` 0.14.0 GitHub release
+  tarball, verifies its embedded SHA-256 digest, and installs `uv`/`uvx` into
+  `~/.local/bin`. No unpinned installer scripts or shell pipes are used. The verified
+  archive is cached under `~/.cache/pytask-infrastructure/artifacts` for offline reuse.
+  The fixture then installs Python 3.12 via `uv python install` and `asyncssh` into a
+  fixture-local venv.
+- Network access to PyPI/uv Python builds on first setup. User-local `pixi` is reused if
+  present; otherwise pinned `pixi` 0.87.0 is installed best effort into
+  `~/.local/bin/pixi` from its checksum-verified GitHub release tarball using the same
+  cache. `infrastructure/tool_pins.py` is the source of the pinned versions and digests,
+  and `infrastructure/slurm/Dockerfile` embeds the matching `uv` version and digests. No
+  `sudo` is used.
 
 The WSL fixture works without passwordless `sudo`, does not start the system `sshd`,
 does not install system packages, and binds its asyncssh server to `127.0.0.1` inside
@@ -66,15 +76,19 @@ All of `login`, `slurmctld`, `compute1`, and `compute2` mount the same named vol
 the identical absolute path `/shared` (mode `1777`). The cluster name is `pytask-test`,
 the partition is `debug`, and accounting users/accounts `pytask` and `root` are created
 idempotently. The fixture Linux user `pytask` (UID 1001) can SSH with the generated key
-only. Password authentication and root SSH login are disabled.
+only. Password authentication and root SSH login are disabled, root and `pytask`
+passwords are locked, and SSH agent/TCP/X11 forwarding and user environment files are
+disabled in `sshd_config`. Daemons run under their required service accounts (`munge`,
+`slurm`, `mysql`), while feature-test `docker exec` sessions run as the nonprivileged
+`pytask` user with `HOME=/home/pytask` and a `pytask`-owned workspace under `/shared`.
 
 The fixture disables cgroup enforcement (`cgroup.conf` points `cgroup/v1` at a fake
 `/tmp/cgroup` mountpoint and `JobAcctGatherType=jobacct_gather/none`) so it runs without
 privileged containers or writable host cgroups. Slurm still schedules CPUs and memory
 from `slurm.conf`, and accounting states, users, accounts, arrays, and job IDs are
 recorded in MariaDB. The login/compute image also includes Python 3.12 with user-usable
-virtual environments and a `uv` binary on `PATH` so SSH remote preparation can target
-the login host as well as the WSL fixture.
+virtual environments and a checksum-verified pinned `uv` binary on `PATH` so SSH remote
+preparation can target the login host as well as the WSL fixture.
 
 ### Lifecycle Commands
 
@@ -214,8 +228,9 @@ python infrastructure\wsl_ssh\manage.py cleanup
 - `cleanup` stops the server, removes WSL fixture state
   (`/tmp/pytask-infrastructure/wsl_ssh` by default) and the workspace only if it
   contains the fixture ownership marker, then removes the Windows `wsl_ssh` key
-  directory and endpoint file. User-local `uv`, managed Python, `pixi`, and caches under
-  the WSL home are intentionally retained as reusable tooling.
+  directory and endpoint file. User-local `uv`, managed Python, `pixi`, and caches
+  (including the checksum-verified artifact cache) under the WSL home are intentionally
+  retained as reusable offline tooling.
 
 Paths overridable for parallel or disposable runs: `PYTASK_INFRA_STATE_DIR` (Windows
 keys/endpoints), `PYTASK_WSL_STATE_DIR` (WSL state), `PYTASK_WSL_SSH_PORT`,
@@ -254,7 +269,9 @@ that only need `PYTASK_LIVE_SLURM_*`, while WSL SSH tests skip clearly when
 
 - fixture-free unit tests for endpoint env loading/formatting, known-hosts entries, SSH
   option hardening, `sinfo` health parsing, bounded polling/timeouts, Compose
-  loopback-only safety invariants, and WSL controller validation/removal guards;
+  loopback-only safety invariants, pinned tool versions/digests and checksum/extraction
+  helpers, SSH hardening, nonprivileged feature-test workflow commands, and WSL
+  controller validation/removal guards;
 - live Slurm smoke tests (marked `live`) covering SSH identity, node health,
   `sbatch`/`squeue`/`sacct`, shared `/shared` visibility, job user/account/env, arrays,
   `scancel`, and accounting queries;
@@ -305,8 +322,10 @@ Feature-specific live tests in owning PRs should:
   (`tests/test_slurm_live.py` or `tests/test_slurm_basic_live.py`), a follow-up step
   copies the checkout into the fixture's `login` container, installs the branch and
   pinned pytask there, and runs `pytest -m live` inside the submission host with
-  `PYTASK_LIVE_SLURM=1` and `/shared` configured. On the infrastructure branch itself
-  that step skips because no feature tests are present; once this workflow is on `main`,
+  `PYTASK_LIVE_SLURM=1` and `/shared` configured. All `docker exec` commands in this
+  step run as the nonprivileged `pytask` user with `HOME=/home/pytask` and a
+  `pytask`-owned workspace under `/shared`. On the infrastructure branch itself that
+  step skips because no feature tests are present; once this workflow is on `main`,
   relevant feature PRs automatically exercise their live Slurm tests.
 - Cleanup runs in an `if: always()` step with a bounded timeout. On failure, bounded
   fixture logs are collected and uploaded as an artifact. The job has a 30-minute

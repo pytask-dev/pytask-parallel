@@ -22,22 +22,45 @@ RUN apt-get update \
         slurmdbd \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -LsSf --retry 3 --retry-delay 2 --max-time 120 \
-        https://astral.sh/uv/install.sh -o /tmp/uv-install.sh \
-    && env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh /tmp/uv-install.sh \
-    && rm -f /tmp/uv-install.sh \
-    && uv --version
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+        x86_64) \
+            uv_target="x86_64-unknown-linux-gnu"; \
+            uv_sha256="5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9" \
+            ;; \
+        aarch64|arm64) \
+            uv_target="aarch64-unknown-linux-gnu"; \
+            uv_sha256="8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef" \
+            ;; \
+        *) \
+            printf 'Unsupported architecture for pinned uv: %s\n' "$arch" >&2; \
+            exit 1 \
+            ;; \
+    esac; \
+    uv_archive="/tmp/uv-${uv_target}.tar.gz"; \
+    curl -fsSL --retry 3 --retry-delay 2 --max-time 120 \
+        "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-${uv_target}.tar.gz" \
+        -o "$uv_archive"; \
+    printf '%s  %s\n' "$uv_sha256" "$uv_archive" > /tmp/uv-archive.sha256; \
+    sha256sum -c /tmp/uv-archive.sha256; \
+    tar -xzf "$uv_archive" -C /tmp; \
+    install -m 0755 "/tmp/uv-${uv_target}/uv" /usr/local/bin/uv; \
+    install -m 0755 "/tmp/uv-${uv_target}/uvx" /usr/local/bin/uvx; \
+    rm -rf "$uv_archive" "/tmp/uv-${uv_target}" /tmp/uv-archive.sha256; \
+    uv --version
 
 RUN useradd --create-home --shell /bin/bash --uid 1001 pytask \
-    && echo "pytask:$(head -c 32 /dev/urandom | base64 | tr -d '\n')" | chpasswd \
-    && echo "root:$(head -c 32 /dev/urandom | base64 | tr -d '\n')" | chpasswd \
+    && usermod -p '*' root \
+    && usermod -p '*' pytask \
     && install -d -m 0755 -o pytask -g pytask /home/pytask \
     && install -d -m 0700 -o pytask -g pytask /home/pytask/.ssh \
     && install -d -m 0755 -o slurm -g slurm \
         /var/log/slurm \
         /var/spool/slurmctld \
         /run/slurm \
-    && install -d -m 0755 -o root -g root /var/spool/slurmd /shared /opt/fixture-ssh \
+    && install -d -m 0755 -o root -g root /var/spool/slurmd /shared \
+    && install -d -m 0700 -o root -g root /opt/fixture-ssh \
     && install -d -m 0755 -o munge -g munge /run/munge /var/log/munge /var/lib/munge \
     && chmod 1777 /shared \
     && dd if=/dev/urandom of=/etc/munge/munge.key bs=1024 count=1 status=none \

@@ -2,9 +2,11 @@
 """Linux-side controller for the nonprivileged WSL2 SSH fixture.
 
 This script runs inside WSL using the system Python 3.10 interpreter and only
-depends on the Python standard library. It prepares a user-local Python 3.12
-toolchain with uv, installs asyncssh into an isolated virtual environment,
-starts the SSH endpoint on 127.0.0.1, and manages its lifecycle.
+depends on the Python standard library plus the repository's stdlib-only
+``infrastructure.tool_pins`` helper. It prepares a user-local Python 3.12
+toolchain with pinned/checksum-verified uv and pixi, installs asyncssh into an
+isolated virtual environment, starts the SSH endpoint on 127.0.0.1, and manages
+its lifecycle.
 """
 
 from __future__ import annotations
@@ -25,6 +27,16 @@ from datetime import datetime
 from datetime import timezone
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from infrastructure.tool_pins import UV_VERSION  # noqa: E402
+from infrastructure.tool_pins import ToolArtifactError  # noqa: E402
+from infrastructure.tool_pins import artifact_for  # noqa: E402
+from infrastructure.tool_pins import ensure_cached_artifact  # noqa: E402
+from infrastructure.tool_pins import install_artifact_binaries  # noqa: E402
 
 DEFAULT_PORT = 22223
 DEFAULT_STATE_DIR = "/tmp/pytask-infrastructure/wsl_ssh"
@@ -101,7 +113,27 @@ def _tail(path: Path, limit: int = 4000) -> str:
     return text[-limit:]
 
 
+def _artifact_cache_dir() -> Path:
+    return Path.home() / ".cache" / "pytask-infrastructure" / "artifacts"
+
+
+def _install_pinned_tool(tool: str, timeout: float) -> dict[str, Path]:
+    artifact = artifact_for(tool)
+    cache_dir = _artifact_cache_dir()
+    archive = ensure_cached_artifact(
+        artifact,
+        cache_dir,
+        timeout=min(timeout, 180.0),
+    )
+    bin_dir = Path.home() / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(bin_dir, 0o755)
+    return install_artifact_binaries(artifact, archive, bin_dir)
+
+
 def _find_or_install_uv(state_dir: Path, timeout: float) -> Path:
+    del state_dir
     local_uv = Path.home() / ".local" / "bin" / "uv"
     if local_uv.is_file() and os.access(local_uv, os.X_OK):
         return local_uv
@@ -134,74 +166,32 @@ def _find_or_install_uv(state_dir: Path, timeout: float) -> Path:
             tmp.replace(local_uv)
             return local_uv
 
-    installer = state_dir / "install-uv.sh"
-    curl = shutil.which("curl")
-    if curl is None:
+    try:
+        installed = _install_pinned_tool("uv", timeout)
+    except (ToolArtifactError, OSError) as exc:
         msg = (
-            "uv is not installed in WSL and curl is unavailable to install it "
-            "user-locally into ~/.local/bin/uv."
+            f"Could not install pinned uv {UV_VERSION} into {local_uv.parent}; "
+            "provide a trusted local uv or allow access to GitHub releases.\n"
+            f"{exc}"
         )
+        raise ControlError(msg) from exc
+    uv = installed.get("uv")
+    if uv is None or not (uv.is_file() and os.access(uv, os.X_OK)):
+        msg = f"Pinned uv {UV_VERSION} extraction did not create {local_uv}."
         raise ControlError(msg)
-    _run(
-        [
-            curl,
-            "-fsSL",
-            "--max-time",
-            "60",
-            "https://astral.sh/uv/install.sh",
-            "-o",
-            str(installer),
-        ],
-        timeout=min(timeout, 90.0),
-    )
-    env = os.environ.copy()
-    env["UV_INSTALL_DIR"] = str(local_uv.parent)
-    env["UV_NO_MODIFY_PATH"] = "1"
-    _run(["/bin/sh", str(installer)], timeout=min(timeout, 120.0), env=env)
-    installer.unlink(missing_ok=True)
-    if not (local_uv.is_file() and os.access(local_uv, os.X_OK)):
-        msg = f"uv installer did not create {local_uv}."
-        raise ControlError(msg)
-    return local_uv
+    return uv
 
 
 def _ensure_pixi(state_dir: Path, timeout: float) -> None:
     """Best-effort user-local pixi installation for environment-management tests."""
+    del state_dir
     pixi = Path.home() / ".local" / "bin" / "pixi"
     if pixi.is_file() and os.access(pixi, os.X_OK):
         return
-    curl = shutil.which("curl")
-    if curl is None:
-        return
-    installer = state_dir / "install-pixi.sh"
     try:
-        _run(
-            [
-                curl,
-                "-fsSL",
-                "--max-time",
-                "60",
-                "https://pixi.sh/install.sh",
-                "-o",
-                str(installer),
-            ],
-            timeout=min(timeout, 90.0),
-        )
-        env = os.environ.copy()
-        env.update(
-            {
-                "PIXI_HOME": str(Path.home() / ".local" / "share" / "pixi"),
-                "PIXI_BIN_DIR": str(pixi.parent),
-                "PIXI_NO_PATH_UPDATE": "1",
-                "PIXI_NO_TELEMETRY": "1",
-                "DO_NOT_TRACK": "1",
-            }
-        )
-        _run(["/bin/sh", str(installer)], timeout=min(timeout, 120.0), env=env)
-    except ControlError:
+        _install_pinned_tool("pixi", timeout)
+    except (ControlError, ToolArtifactError, OSError):
         pass
-    finally:
-        installer.unlink(missing_ok=True)
 
 
 def _ensure_symlink(link: Path, target: Path) -> None:

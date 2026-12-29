@@ -35,9 +35,11 @@ python infrastructure\wsl_ssh\manage.py cleanup
 
 Default endpoint: `tobia@127.0.0.1:22223` (overridable user/distro), Linux workspace
 `/home/tobia/pytask-infra-workspaces/default`, user-local Python 3.12/`uv`/`pixi`,
-dedicated keys with pinned host key, no `sudo` or system `sshd`. Metadata is written to
-`<state_root>/endpoints/ssh.json`. Use `endpoint --env` (POSIX) or load the JSON `env`
-map into PowerShell environment variables.
+dedicated keys with pinned host key, no `sudo` or system `sshd`. `uv` and `pixi` are
+pinned and SHA-256-verified GitHub release artifacts when installed; existing
+user-local tools and the verified artifact cache are reused offline. Metadata is
+written to `<state_root>/endpoints/ssh.json`. Use `endpoint --env` (POSIX) or load the
+JSON `env` map into PowerShell environment variables.
 
 ## Tests
 

@@ -9,9 +9,7 @@ import shlex
 import shutil
 import sys
 from concurrent.futures import Future
-from contextlib import contextmanager
 from functools import partial
-from importlib import import_module
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import Event
@@ -35,19 +33,20 @@ from pytask import TaskResult
 from pytask import console
 from pytask import get_task_resources
 
+from pytask_parallel.slurm_cli import SlurmCLI
+from pytask_parallel.slurm_cli import SlurmDatabase
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
-    from collections.abc import Iterator
-    from types import ModuleType
 
     from pytask import PTask
     from pytask import TaskWorker
 
-# Serialize native calls even across multiple named executors.
+# Serialize calls even across multiple named executors.
 _RPC = Lock()
+_SLURM_CLIENT: SlurmCLI | None = None
 _PROGRESS = {
     "SUBMITTED": TaskExecutionStatus.SUBMITTED,
     "PENDING": TaskExecutionStatus.QUEUED,
@@ -71,19 +70,15 @@ _FAILURES = {
 _TERMINAL = _FAILURES | {"COMPLETED"}
 
 
-@contextmanager
-def _filter_slurm_environment(export: list[str] | None) -> Iterator[None]:
-    """Prevent PySlurm merging inherited SLURM_* variables into an allowlist."""
-    if export is None:
-        yield
-        return
-    saved = {
-        key: os.environ.pop(key) for key in list(os.environ) if key.startswith("SLURM_")
-    }
-    try:
-        yield
-    finally:
-        os.environ.update(saved)
+def _get_slurm_client() -> SlurmCLI:
+    global _SLURM_CLIENT  # noqa: PLW0603
+    if _SLURM_CLIENT is None:
+        _SLURM_CLIENT = SlurmCLI()
+    return _SLURM_CLIENT
+
+
+def _get_slurm_db() -> SlurmDatabase:
+    return _get_slurm_client().db
 
 
 def _read_job_record(path: Path) -> dict[str, Any] | None:
@@ -167,7 +162,7 @@ def _check_records(
     records: dict[str, tuple[int | None, Path, float]], *, accounting: bool
 ) -> None:
     try:
-        rows = import_module("pyslurm").Jobs.load()
+        rows = _get_slurm_client().Jobs.load()
     except Exception as error:
         name, (_, path, _) = next(iter(records.items()))
         msg = f"Cannot verify earlier Slurm job {name} in {path}: {error}"
@@ -215,7 +210,7 @@ def _history_rows(rows: object) -> list[object]:
 
 
 def _history_ids(
-    db: ModuleType, pairs: set[tuple[int, str]]
+    db: SlurmDatabase, pairs: set[tuple[int, str]]
 ) -> dict[tuple[int | None, str], str]:
     try:
         rows = db.Jobs.load(db.JobFilter(ids=sorted({n for n, _ in pairs})))
@@ -232,7 +227,7 @@ def _history_ids(
 
 
 def _history_names(
-    db: ModuleType, records: dict[str, float | None]
+    db: SlurmDatabase, records: dict[str, float | None]
 ) -> dict[tuple[int | None, str], str]:
     try:
         kwargs: dict[str, Any] = {"names": sorted(records)}
@@ -259,7 +254,7 @@ def _history(
     if not records:
         return {}
     try:
-        db = import_module("pyslurm.db")
+        db = _get_slurm_db()
     except Exception as error:  # noqa: BLE001
         logging.getLogger(__name__).debug("Slurm accounting unavailable: %s", error)
         return {}
@@ -331,7 +326,7 @@ def _write_record(directory: Path, fields: dict[str, Any]) -> None:
 class SlurmJob(Future[TaskResult]):
     """Request cancellation immediately, keeping capacity until Slurm confirms."""
 
-    def __init__(self, client: ModuleType, number: int, directory: Path) -> None:
+    def __init__(self, client: SlurmCLI, number: int, directory: Path) -> None:
         super().__init__()
         self._lock = RLock()
         self.client = client
@@ -562,7 +557,7 @@ class SlurmMonitor:
                     target=self._monitor, name="pytask-slurm", daemon=True
                 )
             with _RPC:
-                self.client = import_module("pyslurm")
+                self.client = _get_slurm_client()
             self.thread.start()
 
     def _monitor(self) -> None:
@@ -750,7 +745,6 @@ class SlurmBackend:
             publish(TaskProgress(TaskExecutionStatus.STAGING))
         options = job_options(task, self.options)
         environment["PYTASK_SLURM_WORKER"] = "1"
-        # PySlurm requests the CPUs but does not set the sbatch worker variable.
         environment["SLURM_CPUS_PER_TASK"] = str(options.get("cpus_per_task", 1))
         prepare_task_for_serialization(argument, distributed=True)
         directory = Path(mkdtemp(dir=self.directory))
@@ -778,14 +772,13 @@ class SlurmBackend:
         except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
             raise
-        with _RPC, _filter_slurm_environment(self.export):
+        with _RPC:
             try:
                 description = self.monitor.client.JobSubmitDescription(
                     name=name,
                     script=f"#!/bin/sh\nexec {command}\n",
                     working_directory=str(self.working_directory),
                     standard_output=str(directory / "job.log"),
-                    # PySlurm can see an empty native environment.
                     environment=environment,
                     is_requeueable=False,
                     **options,
@@ -798,7 +791,7 @@ class SlurmBackend:
             try:
                 number = description.submit()
             except (TypeError, ValueError):
-                # PySlurm validates options inside submit(), before its RPC.
+                # Local option validation failed before sbatch was called.
                 shutil.rmtree(directory, ignore_errors=True)
                 raise
             except Exception as error:

@@ -1,0 +1,288 @@
+"""Run Slurm commands through timeout-bounded subprocesses."""
+
+from __future__ import annotations
+
+import getpass
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
+
+_DEFAULT_TIMEOUT = 30.0
+_SQUEUE_FORMAT = "%i|%j|%T|%r"
+_SQUEUE_FIELD_COUNT = 4
+_SACCT_FIELD_COUNT = 3
+_OPTION_FLAGS = {
+    "partitions": "--partition",
+    "account": "--account",
+    "qos": "--qos",
+    "time_limit": "--time",
+    "cpus_per_task": "--cpus-per-task",
+    "memory_per_node": "--mem",
+    "gpus": "--gpus",
+}
+
+
+class SlurmCommandError(RuntimeError):
+    """A Slurm command failed or timed out."""
+
+
+@dataclass(frozen=True)
+class SlurmJobInfo:
+    """State fields read from a Slurm controller or accounting row."""
+
+    name: str
+    state: str
+    state_reason: str | None = None
+
+
+class SlurmJobFilter:
+    """Selected fields for a Slurm accounting query."""
+
+    def __init__(
+        self,
+        *,
+        ids: Sequence[int] = (),
+        names: Sequence[str] = (),
+        start_time: float | None = None,
+    ) -> None:
+        self.ids = tuple(ids)
+        self.names = tuple(names)
+        self.start_time = start_time
+
+
+def _parse_squeue(output: str) -> dict[int, SlurmJobInfo]:
+    jobs = {}
+    for line in output.splitlines():
+        parts = line.split("|", _SQUEUE_FIELD_COUNT - 1)
+        if len(parts) != _SQUEUE_FIELD_COUNT:
+            continue
+        raw_id, name, state, reason = (part.strip() for part in parts)
+        try:
+            number = int(raw_id)
+        except ValueError:
+            continue
+        pending_reason = (
+            reason if state == "PENDING" and reason not in ("", "None") else None
+        )
+        jobs[number] = SlurmJobInfo(name, state, pending_reason or None)
+    return jobs
+
+
+def _parse_sacct(output: str) -> dict[int, SlurmJobInfo]:
+    jobs = {}
+    for line in output.splitlines():
+        parts = line.split("|")
+        if len(parts) < _SACCT_FIELD_COUNT:
+            continue
+        raw_id, name, raw_state = (part.strip() for part in parts[:_SACCT_FIELD_COUNT])
+        try:
+            number = int(raw_id)
+        except ValueError:
+            continue
+        state = raw_state.split()[0].rstrip("+") if raw_state else ""
+        if state:
+            jobs[number] = SlurmJobInfo(name, state)
+    return jobs
+
+
+class SlurmCLI:
+    """Execute Slurm commands without holding the Python GIL during waits."""
+
+    def __init__(
+        self,
+        timeout: float = _DEFAULT_TIMEOUT,
+        *,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        user: str | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.user = user or getpass.getuser()
+        self._runner = runner or subprocess.run
+        self.Jobs: _JobsAPI = _JobsAPI(self)
+        self.Job: _JobAPI = _JobAPI(self)
+        self.db: SlurmDatabase = SlurmDatabase(self)
+        self.JobSubmitDescription: Callable[..., JobSubmitDescription] = partial(
+            JobSubmitDescription, self
+        )
+
+    def _execute(
+        self,
+        args: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> str:
+        command = list(args)
+        try:
+            completed = self._runner(
+                command,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self.timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as error:
+            msg = f"Slurm command timed out after {self.timeout}s: {' '.join(command)}"
+            raise SlurmCommandError(msg) from error
+        except OSError as error:
+            msg = f"Cannot execute Slurm command {command[0]!r}: {error}"
+            raise SlurmCommandError(msg) from error
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()
+            msg = (
+                f"Slurm command failed with status {completed.returncode}: "
+                f"{' '.join(command)}"
+            )
+            if detail:
+                msg += f": {detail}"
+            raise SlurmCommandError(msg)
+        return completed.stdout or ""
+
+    def _load_jobs(self) -> dict[int, SlurmJobInfo]:
+        output = self._execute(
+            [
+                "squeue",
+                "--noheader",
+                f"--format={_SQUEUE_FORMAT}",
+                "--states=all",
+                f"--user={self.user}",
+            ]
+        )
+        return _parse_squeue(output)
+
+    def _load_job(self, number: int) -> SlurmJobInfo | None:
+        output = self._execute(
+            [
+                "squeue",
+                "--noheader",
+                f"--format={_SQUEUE_FORMAT}",
+                "--states=all",
+                f"--user={self.user}",
+                f"--jobs={number}",
+            ]
+        )
+        return _parse_squeue(output).get(number)
+
+    def _cancel_job(self, number: int) -> None:
+        self._execute(["scancel", str(number)])
+
+
+class _JobsAPI:
+    def __init__(self, client: SlurmCLI) -> None:
+        self._client = client
+
+    def load(self) -> dict[int, SlurmJobInfo]:
+        return self._client._load_jobs()  # noqa: SLF001
+
+
+class _JobAPI:
+    def __init__(self, client: SlurmCLI) -> None:
+        self._client = client
+
+    def load(self, number: int) -> SlurmJobInfo | None:
+        return self._client._load_job(number)  # noqa: SLF001
+
+    def __call__(self, number: int) -> _JobHandle:
+        return _JobHandle(self._client, number)
+
+
+class _JobHandle:
+    def __init__(self, client: SlurmCLI, number: int) -> None:
+        self._client = client
+        self.number = number
+
+    def cancel(self) -> None:
+        self._client._cancel_job(self.number)  # noqa: SLF001
+
+
+class JobSubmitDescription:
+    """Translate a submission description into an sbatch command."""
+
+    def __init__(self, client: SlurmCLI, **kwargs: object) -> None:
+        self.client = client
+        self.name = str(kwargs.pop("name", ""))
+        self.script = str(kwargs.pop("script", ""))
+        self.working_directory = str(kwargs.pop("working_directory", ""))
+        self.standard_output = str(kwargs.pop("standard_output", ""))
+        environment = kwargs.pop("environment", None)
+        self.environment = dict(environment) if environment is not None else None
+        self.is_requeueable = bool(kwargs.pop("is_requeueable", True))
+        self.options = dict(kwargs)
+        for key in self.options:
+            if key not in _OPTION_FLAGS:
+                msg = f"Unsupported Slurm submission option {key!r}."
+                raise ValueError(msg)
+        self.script_path = Path(self.standard_output).with_name("job.sh")
+        self.script_path.write_text(self.script, encoding="utf-8")
+
+    def submit(self) -> int:
+        """Submit the prepared batch script and return its Slurm job ID."""
+        args = [
+            "sbatch",
+            "--parsable",
+            f"--job-name={self.name}",
+            f"--chdir={self.working_directory}",
+            f"--output={self.standard_output}",
+            "--export=ALL",
+        ]
+        if not self.is_requeueable:
+            args.append("--no-requeue")
+        for key, value in self.options.items():
+            args.append(f"{_OPTION_FLAGS[key]}={value}")
+        args.append(str(self.script_path))
+        output = self.client._execute(args, env=self.environment)  # noqa: SLF001
+        for line in output.splitlines():
+            token = line.strip()
+            if not token:
+                continue
+            raw_id = token.split(";", 1)[0].strip()
+            try:
+                return int(raw_id)
+            except ValueError as error:
+                msg = f"Invalid sbatch response: {token!r}"
+                raise SlurmCommandError(msg) from error
+        msg = "sbatch returned no job ID."
+        raise SlurmCommandError(msg)
+
+
+class SlurmDatabase:
+    """Minimal accounting API backed by sacct."""
+
+    JobFilter = SlurmJobFilter
+
+    def __init__(self, client: SlurmCLI) -> None:
+        self._client = client
+        self.Jobs: _AccountingJobsAPI = _AccountingJobsAPI(client)
+
+
+class _AccountingJobsAPI:
+    def __init__(self, client: SlurmCLI) -> None:
+        self._client = client
+
+    def load(self, job_filter: SlurmJobFilter | None = None) -> dict[int, SlurmJobInfo]:
+        args = [
+            "sacct",
+            "--noheader",
+            "--parsable2",
+            "--allocations",
+            "--format=JobID,JobName,State",
+        ]
+        if job_filter is not None:
+            if job_filter.ids:
+                ids = ",".join(str(number) for number in job_filter.ids)
+                args.append(f"--jobs={ids}")
+            if job_filter.names:
+                args.append(f"--name={','.join(job_filter.names)}")
+            if job_filter.start_time is not None:
+                start = datetime.fromtimestamp(job_filter.start_time)  # noqa: DTZ006
+                args.append(f"--starttime={start.strftime('%Y-%m-%dT%H:%M:%S')}")
+        output = self._client._execute(args)  # noqa: SLF001
+        return _parse_sacct(output)

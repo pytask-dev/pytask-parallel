@@ -21,10 +21,10 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   `allocation_teardown_timeout` and POSIX signal handling. Admin commands validate
   shared work-directory privacy and report cleanup failures; staging, assignment,
   submission-cancellation and worker-session cache races are hardened.
-- Pin development pytask to the worker lifecycle branch (`4c53d1d`) and reuse
-  persistent `WorkerSession` setup hooks, state, resources and teardown across tasks in
-  persistent Slurm allocation workers through an explicit owned session registry over
-  the shared worker session adapter. Short-lived Slurm jobs keep one-shot sessions.
+- Pin development pytask to the worker lifecycle branch (`4c53d1d`) and reuse persistent
+  `WorkerSession` setup hooks, state, resources and teardown across tasks in persistent
+  Slurm allocation workers through an explicit owned session registry over the shared
+  worker session adapter. Short-lived Slurm jobs keep one-shot sessions.
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
 - Add lazy [environment provisioning](environment_provisioning.md) for opt-in executors

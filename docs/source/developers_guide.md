@@ -28,8 +28,12 @@ handle = resolve_runtime(session.config, environment)
 ```
 
 Registration is scoped to the build. The default policy uses the existing interpreter.
-The optional directory setting excludes executor scratch files from snapshots. Only call
-`handle.prepare()` on first use when the handle is present.
+Policy lookup also understands nested executor deployment configuration (for example a
+`dask` executor with `deployment.type = "ssh"` resolves `dask:ssh`), so a factory's
+environment default follows the selected deployment without running host probes or
+provisioning during configuration. The optional directory setting excludes executor
+scratch files from snapshots. Only call `handle.prepare()` on first use when the handle
+is present.
 
 The executor calls `plan_launch` with its prepared runtime, working directory and
 exported environment. The resulting `ProcessLaunch` supplies the interpreter command,
@@ -49,3 +53,12 @@ materializes inputs and calls the same execution function before collecting prod
 Both paths remap failure frames before serializing results. The process worker publishes
 a complete `result` by renaming a temporary file. Job directories must be private and
 trusted because unpickling can execute code.
+
+Persistent workers use the shared `pytask_parallel.workers.session` adapter instead of
+branch-specific caches. Core `pytask.WorkerSession` owns synchronization, cached setup
+failures and teardown; the adapter only maps a deserialized callable's runtime identity
+and worker policy to a session. Owned workers create an explicit `PersistentSessions`
+registry with `owned_sessions()` and close it themselves, while deserialized distributed
+callables use the worker-side fallback registry. `WorkerInvocation(persistent=True)`
+reuses the same session for direct and staged tasks; a setup failure requests a fresh
+worker session/process, and incompatible runtimes fail before decoding task data.

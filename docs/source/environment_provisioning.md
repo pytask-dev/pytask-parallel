@@ -145,6 +145,5 @@ path dependencies that are not copied into the preparation context must be expre
 through the source snapshot.
 
 Current limits: preparation runs on the coordinator only and uses the prepare host
-platform; shared-filesystem directory environments are the default. The Dask SSH
-executor integration will use the same `RuntimeHandle` / `Activation` contract once
-available.
+platform; shared-filesystem directory environments are the default. Remote executor
+integrations consume the same pure `RuntimeHandle` / `Activation` contract.

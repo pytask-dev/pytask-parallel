@@ -11,7 +11,11 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   dependency on attrs.
 - Add lazy [environment provisioning](environment_provisioning.md) for opt-in executors
   with `uv.lock`, `pixi.lock`, or prebuilt Apptainer images and content-addressed source
-  snapshots. ({issue}`246`)
+  snapshots, resolving environment policy from nested deployment configuration without
+  side effects during validation. ({issue}`246`)
+- Add a shared worker session/invocation adapter over pytask's `WorkerSession` for
+  persistent workers, with explicit owned-worker registries and deserialized-callable
+  fallback semantics instead of branch-specific session copies.
 
 ## 0.6.0 - 2026-12-26
 

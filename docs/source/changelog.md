@@ -18,6 +18,19 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   ({issue}`246`)
 - Add shared worker bootstrap, runtime identity validation, a process entry point and
   staged-invocation helpers for executor-owned workers. ({pull}`251`)
+- Add the `pytask env` CLI group and `pytask_parallel.environments.management` API for
+  store inventory, dry-run and eager preparation, inspection with redacted activation
+  summaries, doctor diagnostics with worker import probes, failed-preparation cleanup,
+  and lease/lock-aware garbage collection. ({issue}`246`)
+- Harden environment management: revalidate cleanup candidates under locks, redact
+  preparation metadata and error logs, catch worker probe failures, honor store
+  overrides and named executor policies, protect active cache/tmp data, detect PID
+  reuse, reject direct store symlinks and report multi-store cleanup errors.
+  ({issue}`246`)
+- Share environment store-path and prepared-environment validation between build and
+  management commands, reject unsafe store overrides and store layout links, serialize
+  lease ownership updates and reaping under the store guard, and load Dask SSH executor
+  environment policies. ({issue}`246`)
 
 ## 0.6.0 - 2026-12-26
 

@@ -12,12 +12,16 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import Self
 
 from pytask_parallel.environments.activation import build_activation
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.providers import provider_for
+from pytask_parallel.environments.providers.base import append_log
 from pytask_parallel.environments.runner import LocalRunner
+from pytask_parallel.environments.runner import redact_text
 from pytask_parallel.environments.store import LocalDirectoryStore
+from pytask_parallel.environments.store import StoreLease
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import PreparedWorkspace
 from pytask_parallel.environments.types import TargetPlatform
@@ -25,10 +29,12 @@ from pytask_parallel.environments.types import WorkspaceSpec
 from pytask_parallel.environments.types import WorkspaceSync
 from pytask_parallel.environments.types import digest_json
 from pytask_parallel.environments.types import local_target_platform
+from pytask_parallel.environments.validation import validate_prepared_environment
 from pytask_parallel.environments.workspace import snapshot_workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
     from pytask_parallel.environments.types import Activation
@@ -53,13 +59,52 @@ class PreparedRuntime:
         )
 
 
-@dataclass(frozen=True)
+@dataclass
 class RuntimeHandle:
     """Lazy request passed from an executor to its backend."""
 
     manager: RuntimeManager
     environment: EnvironmentSpec
     workspace: WorkspaceSpec
+    _job_lease: StoreLease | None = None
+
+    def pin(
+        self,
+        target: TargetPlatform | Callable[[], TargetPlatform] | None = None,
+    ) -> StoreLease | None:
+        """Acquire a renewed lease protecting a queued job's env and source."""
+        resolved = self.manager.resolve_target(self.environment, target)
+        env_spec = self.environment.with_target(resolved)
+        effective_workspace = self.manager._effective_workspace(  # noqa: SLF001
+            env_spec, self.workspace
+        )
+        store_root = self.manager._store_root(env_spec)  # noqa: SLF001
+        key = (
+            None
+            if env_spec.provider == "existing"
+            else self.manager.environment_key(env_spec, resolved)
+        )
+        has_source_snapshot = effective_workspace.sync != "off"
+        if key is None and not has_source_snapshot:
+            return None
+        lease = self._job_lease
+        if lease is None or lease.released:
+            lease = self.manager.acquire_lease(
+                store_root,
+                kind="job",
+                label=f"job-{env_spec.name}",
+                envs=(key,) if key is not None else (),
+            )
+            self._job_lease = lease
+        elif key is not None:
+            lease.add_environment(key)
+        if has_source_snapshot:
+            prepared_workspace = self.manager.ensure_workspace(
+                effective_workspace, store_root=store_root
+            )
+            if prepared_workspace.digest:
+                lease.add_source(prepared_workspace.digest)
+        return lease
 
     def prepare(
         self,
@@ -68,9 +113,32 @@ class RuntimeHandle:
         cancel: Event | None = None,
     ) -> PreparedRuntime:
         """Prepare the runtime on the first backend initialization."""
-        return self.manager.ensure_runtime(
-            self.environment, self.workspace, target=target, cancel=cancel
+        resolved = self.manager.resolve_target(self.environment, target)
+        lease = self.pin(resolved)
+        runtime = self.manager.ensure_runtime(
+            self.environment,
+            self.workspace,
+            target=resolved,
+            cancel=cancel,
         )
+        if lease is not None and runtime.workspace.digest:
+            lease.add_source(runtime.workspace.digest)
+        return runtime
+
+    def close(self) -> None:
+        """Release the queued job lease held by this handle."""
+        lease = self._job_lease
+        self._job_lease = None
+        if lease is not None:
+            lease.release()
+
+    def __enter__(self) -> Self:
+        """Return this handle for context-manager use."""
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Release the queued job lease when leaving a context manager."""
+        self.close()
 
 
 class RuntimeManager:
@@ -87,6 +155,8 @@ class RuntimeManager:
         self._environments: dict[
             tuple[Path, str, Path, tuple[str, ...]], PreparedEnvironment
         ] = {}
+        self._leases: dict[Path, StoreLease] = {}
+        self._job_leases: list[StoreLease] = []
         self._lock = threading.Lock()
 
     @staticmethod
@@ -97,6 +167,57 @@ class RuntimeManager:
         if not store.is_absolute():
             store = root / store
         return store.resolve()
+
+    def _lease_for(self, store_root: Path) -> StoreLease:
+        """Return the shared renewed lease protecting this manager's outputs."""
+        resolved = Path(store_root).resolve()
+        with self._lock:
+            lease = self._leases.get(resolved)
+        if lease is not None and not lease.released:
+            return lease
+        store = self.store(resolved)
+        created = store.acquire_lease(kind="runtime", label="runtime-manager")
+        with self._lock:
+            existing = self._leases.get(resolved)
+            if existing is not None and not existing.released:
+                created.release()
+                return existing
+            self._leases[resolved] = created
+            return created
+
+    def acquire_lease(
+        self,
+        store_root: Path,
+        *,
+        kind: str = "job",
+        label: str = "",
+        envs: Iterable[str] = (),
+        sources: Iterable[str] = (),
+    ) -> StoreLease:
+        """Acquire a separately released lease for queued work or a runtime handle."""
+        store = self.store(store_root)
+        lease = store.acquire_lease(kind=kind, label=label, envs=envs, sources=sources)
+        with self._lock:
+            self._job_leases.append(lease)
+        return lease
+
+    def close(self) -> None:
+        """Release all runtime and job leases owned by this manager."""
+        with self._lock:
+            leases = list(self._leases.values())
+            self._leases.clear()
+            jobs = list(self._job_leases)
+            self._job_leases.clear()
+        for lease in [*leases, *jobs]:
+            lease.release()
+
+    def __enter__(self) -> Self:
+        """Return this manager for context-manager use."""
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Release all leases when leaving a context manager."""
+        self.close()
 
     def store(self, root: Path) -> LocalDirectoryStore:
         """Return the shared store for one root path."""
@@ -147,7 +268,9 @@ class RuntimeManager:
             else:
                 store = self.store(store_root)
                 store.ensure()
-                prepared = snapshot_workspace(spec, store)
+                prepared = snapshot_workspace(
+                    spec, store, lease=self._lease_for(store_root)
+                )
         except BaseException as error:
             future.set_exception(error)
             raise
@@ -195,6 +318,7 @@ class RuntimeManager:
         key = self.environment_key(spec, target)
         store = self.store(store_root)
         store.ensure()
+        self._lease_for(store.root).add_environment(key)
         source_roots = tuple(spec.source_roots)
         cache_key = (store.root, key, spec.root, source_roots)
         with self._lock:
@@ -278,12 +402,21 @@ class RuntimeManager:
                     cancel=cancel or Event(),
                     log=log_path,
                 )
+                prepared = replace(prepared, source_roots=spec.source_roots)
+                self._check_prepared(prepared, store, key, log_path)
+                store.write_env_metadata(key, prepared.to_metadata())
+                store.mark_env_ready(key)
             except ProvisioningError:
                 store.remove_env(key)
                 raise
             except Exception as error:
                 store.remove_env(key)
-                msg = f"Preparing {spec.provider} environment failed: {error}"
+                safe_error = redact_text(str(error))
+                append_log(
+                    log_path,
+                    f"[prepare failed: {type(error).__name__}: {safe_error}]",
+                )
+                msg = f"Preparing {spec.provider} environment failed: {safe_error}"
                 code = "PYTASK-ENV-130"
                 raise ProvisioningError(
                     code,
@@ -292,32 +425,13 @@ class RuntimeManager:
                     log_path=log_path,
                     remediation="Inspect the preparation log and retry.",
                 ) from error
-            prepared = replace(prepared, source_roots=spec.source_roots)
-            self._check_prepared(prepared, store, key, log_path)
-            store.write_env_metadata(key, prepared.to_metadata())
-            store.mark_env_ready(key)
+            except BaseException as error:
+                store.remove_env(key)
+                append_log(log_path, f"[prepare aborted: {type(error).__name__}]")
+                raise
             return prepared
 
-    @staticmethod
-    def _is_within(path: Path, root: Path) -> bool:
-        try:
-            return path.resolve().is_relative_to(root.resolve())
-        except OSError:
-            return False
-
-    def _is_uv_interpreter(self, prepared: PreparedEnvironment, env_dir: Path) -> bool:
-        """Allow only the base interpreter link created by uv on Unix."""
-        python = prepared.executable
-        return (
-            prepared.provider == "uv"
-            and python is not None
-            and python == prepared.root / "bin" / "python"
-            and self._is_within(python.parent, env_dir)
-            and python.is_symlink()
-            and str(python.resolve()) == prepared.metadata.get("base_interpreter")
-        )
-
-    def _check_prepared(  # noqa: C901
+    def _check_prepared(
         self,
         prepared: PreparedEnvironment,
         store: LocalDirectoryStore,
@@ -325,35 +439,8 @@ class RuntimeManager:
         log_path: Path,
     ) -> None:
         env_dir = store.env_dir(key)
-        valid = self._is_within(prepared.root, env_dir) and Path(prepared.root).exists()
-        if prepared.executable is not None:
-            valid = (
-                valid
-                and prepared.executable.is_file()
-                and (
-                    self._is_within(prepared.executable, env_dir)
-                    or self._is_uv_interpreter(prepared, env_dir)
-                )
-            )
-        if valid:
-            for prefix in prepared.path_prefixes:
-                if not self._is_within(prefix, env_dir):
-                    valid = False
-                    break
-        if valid and prepared.provider in {"uv", "pixi"} and not prepared.launch_prefix:
-            valid = False
-        if valid and prepared.launch_prefix:
-            first = prepared.launch_prefix[0]
-            if prepared.provider == "image":
-                valid = first in {"apptainer", "singularity"}
-            elif prepared.executable is None:
-                valid = False
-            else:
-                prefix_executable = Path(first)
-                valid = prefix_executable.resolve() == prepared.executable.resolve()
-        if valid and prepared.provider == "existing" and prepared.launch_prefix:
-            valid = False
-        if not valid:
+        issues = validate_prepared_environment(prepared, env_dir)
+        if issues:
             store.remove_env(key)
             msg = (
                 f"Prepared environment {prepared.key} is incomplete or points "
@@ -364,6 +451,7 @@ class RuntimeManager:
                 code,
                 msg,
                 phase="verify",
+                details="; ".join(issues),
                 log_path=log_path,
                 remediation=(
                     "Check the prepare log or ensure the environment path is shared."
@@ -414,6 +502,49 @@ class RuntimeManager:
         )
         return replace(workspace, exclude=exclude)
 
+    def _effective_workspace(
+        self, environment: EnvironmentSpec, workspace: WorkspaceSpec
+    ) -> WorkspaceSpec:
+        """Resolve sync policy, store exclusions and local image exclusions."""
+        sync: WorkspaceSync = workspace.sync
+        if sync == "auto":
+            sync = "off" if environment.provider == "existing" else "snapshot"
+        effective_workspace = WorkspaceSpec(
+            root=workspace.root,
+            sync=sync,
+            respect_gitignore=workspace.respect_gitignore,
+            use_pytaskignore=workspace.use_pytaskignore,
+            include=workspace.include,
+            exclude=workspace.exclude,
+            max_bytes=workspace.max_bytes,
+        )
+        store_root = self._store_root(environment)
+        effective_workspace = self._workspace_with_store_excludes(
+            effective_workspace, store_root
+        )
+        if (
+            environment.provider == "image"
+            and environment.image_uri
+            and "://" not in environment.image_uri
+        ):
+            try:
+                root = effective_workspace.root.resolve()
+                image_path = Path(environment.image_uri)
+                if not image_path.is_absolute():
+                    image_path = environment.root / image_path
+                relative_image = image_path.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                relative_image = ""
+            if relative_image:
+                effective_workspace = replace(
+                    effective_workspace,
+                    exclude=(
+                        *effective_workspace.exclude,
+                        relative_image,
+                    ),
+                )
+        return effective_workspace
+
     def ensure_runtime(
         self,
         environment: EnvironmentSpec,
@@ -427,46 +558,8 @@ class RuntimeManager:
         del base_env
         resolved_target = self.resolve_target(environment, target)
         env_spec = environment.with_target(resolved_target)
-
-        # The default workspace policy snapshots code for managed environments
-        # and preserves the old shared-filesystem behavior for fallback envs.
-        sync: WorkspaceSync = workspace.sync
-        if sync == "auto":
-            sync = "off" if env_spec.provider == "existing" else "snapshot"
-        effective_workspace = WorkspaceSpec(
-            root=workspace.root,
-            sync=sync,
-            respect_gitignore=workspace.respect_gitignore,
-            use_pytaskignore=workspace.use_pytaskignore,
-            include=workspace.include,
-            exclude=workspace.exclude,
-            max_bytes=workspace.max_bytes,
-        )
+        effective_workspace = self._effective_workspace(env_spec, workspace)
         store_root = self._store_root(env_spec)
-        effective_workspace = self._workspace_with_store_excludes(
-            effective_workspace, store_root
-        )
-        if (
-            env_spec.provider == "image"
-            and env_spec.image_uri
-            and "://" not in env_spec.image_uri
-        ):
-            try:
-                root = effective_workspace.root.resolve()
-                image_path = Path(env_spec.image_uri)
-                if not image_path.is_absolute():
-                    image_path = env_spec.root / image_path
-                relative_image = image_path.resolve().relative_to(root).as_posix()
-            except (OSError, ValueError):
-                relative_image = ""
-            if relative_image and relative_image not in effective_workspace.exclude:
-                effective_workspace = replace(
-                    effective_workspace,
-                    exclude=(
-                        *effective_workspace.exclude,
-                        relative_image,
-                    ),
-                )
         prepared_workspace = self.ensure_workspace(
             effective_workspace, store_root=store_root
         )

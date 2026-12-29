@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.management import clean_store
 from pytask_parallel.environments.store import LocalDirectoryStore
 
 
@@ -594,3 +597,155 @@ def test_fresh_ownerless_lock_waits_for_short_grace(tmp_path):
     with pytest.raises(ProvisioningError), store.lock(key, timeout=0.15):
         pass
     assert lock_dir.is_dir()
+
+
+def test_reap_stale_lease_serializes_refresh(tmp_path, monkeypatch):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    lease = store.acquire_lease(kind="job", heartbeat=False, ttl=1.0)
+    try:
+        data = json.loads(lease.path.read_text(encoding="utf-8"))
+        data.update(
+            host="elsewhere.invalid",
+            pid=999_999_999,
+            created=1000.0,
+            updated=1000.0,
+            ttl=1.0,
+        )
+        lease.path.write_text(json.dumps(data), encoding="utf-8")
+        refresh_started = threading.Event()
+        refresh_done = threading.Event()
+        original_rename = Path.rename
+        threads: list[threading.Thread] = []
+
+        def refresh() -> None:
+            refresh_started.set()
+            lease.refresh(now=2000.0)
+            refresh_done.set()
+
+        def blocking_rename(self, target):
+            if self == lease.path:
+                thread = threading.Thread(target=refresh)
+                threads.append(thread)
+                thread.start()
+                assert refresh_started.wait(2.0)
+                assert not refresh_done.wait(0.2)
+            return original_rename(self, target)
+
+        monkeypatch.setattr(Path, "rename", blocking_rename)
+
+        reaped = store.reap_stale_leases(now=2000.0)
+        assert len(threads) == 1
+        threads[0].join(timeout=5.0)
+        thread = threads[0]
+        assert not thread.is_alive()
+        assert reaped == [lease.token]
+        assert refresh_done.is_set()
+        assert json.loads(lease.path.read_text(encoding="utf-8"))["updated"] == 2000.0
+    finally:
+        lease.release()
+
+
+def _make_junction(link: Path, target: Path) -> None:
+    cmd = shutil.which("cmd.exe") or shutil.which("cmd")
+    if cmd is None:
+        pytest.skip("cmd.exe is unavailable for creating a Windows junction")
+    result = subprocess.run(  # noqa: S603
+        [cmd, "/c", "mklink", "/J", str(link), str(target)],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        pytest.skip(f"cannot create Windows junction: {result.stderr.strip()}")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows junctions")
+def test_windows_junction_store_entries_are_rejected_and_preserved(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    sentinel = target / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    root_link = tmp_path / "store-link"
+    _make_junction(root_link, target)
+    with pytest.raises(ProvisioningError) as root_error:
+        LocalDirectoryStore(root_link).ensure()
+    assert root_error.value.code == "PYTASK-STORE-300"
+
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    env_target = tmp_path / "env-target"
+    env_target.mkdir()
+    env_sentinel = env_target / "keep.txt"
+    env_sentinel.write_text("keep", encoding="utf-8")
+    env_link = store.envs_dir / "linked"
+    _make_junction(env_link, env_target)
+    with pytest.raises(ProvisioningError) as env_error:
+        store.env_dir("linked")
+    assert env_error.value.code == "PYTASK-STORE-306"
+    with pytest.raises(ProvisioningError):
+        store.remove_env("linked")
+    assert env_sentinel.exists()
+    assert sentinel.exists()
+
+    layout_store = LocalDirectoryStore(tmp_path / "layout-store")
+    layout_store.ensure()
+    layout_target = tmp_path / "layout-target"
+    layout_target.mkdir()
+    layout_sentinel = layout_target / "keep.txt"
+    layout_sentinel.write_text("keep", encoding="utf-8")
+    layout_store.envs_dir.rmdir()
+    _make_junction(layout_store.envs_dir, layout_target)
+    with pytest.raises(ProvisioningError) as layout_error:
+        layout_store.ensure()
+    assert layout_error.value.code == "PYTASK-STORE-300"
+    with pytest.raises(ProvisioningError):
+        clean_store(layout_store, dry_run=True)
+    assert layout_sentinel.exists()
+
+
+def test_lease_operations_preserve_record_ownership(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    lease = store.acquire_lease(kind="job", heartbeat=False, ttl=1.0)
+    lease_path = lease.path
+    data = json.loads(lease_path.read_text(encoding="utf-8"))
+    assert data["token"] == lease.token
+    data["token"] = "foreign-token"  # noqa: S105
+    lease_path.write_text(json.dumps(data), encoding="utf-8")
+    try:
+        with pytest.raises(ProvisioningError) as exc_info:
+            lease.refresh()
+        assert exc_info.value.code == "PYTASK-STORE-304"
+        with pytest.raises(ProvisioningError) as exc_info:
+            lease.add_environment("env-key")
+        assert exc_info.value.code == "PYTASK-STORE-304"
+        lease.release()
+        assert lease_path.exists()
+        store.remove_lease(lease.token)
+        assert lease_path.exists()
+    finally:
+        lease_path.unlink(missing_ok=True)
+
+
+def test_store_rejects_symlinked_layout_directory(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    envs_dir = store.root / "envs"
+    envs_dir.rmdir()
+    try:
+        envs_dir.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    with pytest.raises(ProvisioningError) as exc_info:
+        store.ensure()
+    assert exc_info.value.code == "PYTASK-STORE-300"
+    with pytest.raises(ProvisioningError):
+        clean_store(store, dry_run=True)
+    assert sentinel.exists()

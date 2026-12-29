@@ -18,6 +18,7 @@ from pytask_parallel.environments.types import ProviderSelection
 from pytask_parallel.environments.types import ResolveContext
 from pytask_parallel.environments.types import Selection
 from pytask_parallel.environments.types import WorkspaceSpec
+from pytask_parallel.environments.validation import resolve_store_path
 
 _ENV_KEYS = {
     "type",
@@ -84,39 +85,7 @@ def expand_configured_path(value: str, root: Path) -> Path:
 
 
 def _resolve_store(value: object, root: Path) -> Path:
-    if value is None:
-        return root / ".pytask" / "store"
-    if not isinstance(value, str) or not value:
-        msg = "Environment store must be a nonempty path string."
-        raise TypeError(msg)
-    path = expand_configured_path(value, root)
-    resolved_root = root.resolve()
-    lexical = Path(os.path.normpath(path))
-    try:
-        relative = lexical.relative_to(resolved_root)
-    except ValueError:
-        relative = None
-    if relative is not None:
-        current = resolved_root
-        for part in relative.parts:
-            if part == "..":
-                current = current.parent
-                continue
-            current = current / part
-            if current.is_symlink():
-                msg = (
-                    f"Environment store path {path} must not contain symlinks "
-                    "inside the project."
-                )
-                raise ValueError(msg)
-    resolved = path.resolve()
-    if resolved == resolved_root:
-        msg = (
-            "Environment store must be a dedicated subdirectory, not the project "
-            "root itself."
-        )
-        raise ValueError(msg)
-    return resolved
+    return resolve_store_path(value, root)
 
 
 def _selection_from_spec(spec: dict[str, Any]) -> Selection:

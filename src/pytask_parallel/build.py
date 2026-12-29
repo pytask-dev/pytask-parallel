@@ -26,6 +26,9 @@ class _BackendChoice(EnumChoice):
 @hookimpl
 def pytask_extend_command_line_interface(cli: click.Group) -> None:
     """Extend the command line interface."""
+    from pytask_parallel.environments.cli import env_group  # noqa: PLC0415
+
+    cli.add_command(env_group)
     additional_parameters = [
         click.Option(
             ["-n", "--n-workers"],

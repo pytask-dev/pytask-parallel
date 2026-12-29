@@ -66,6 +66,14 @@ class _HashLike(Protocol):
         ...
 
 
+class LeaseLike(Protocol):
+    """Lease operation required to pin a source snapshot during GC."""
+
+    def add_source(self, digest: str) -> None:
+        """Protect one source snapshot digest from garbage collection."""
+        ...
+
+
 class ArtifactStoreLike(Protocol):
     """Artifact store operations required to publish workspace snapshots."""
 
@@ -855,9 +863,11 @@ def _prepared_workspace(
     )
 
 
-def snapshot_workspace(  # noqa: C901
+def snapshot_workspace(  # noqa: C901, PLR0912
     spec: WorkspaceSpec,
     store: ArtifactStoreLike,
+    *,
+    lease: LeaseLike | None = None,
 ) -> PreparedWorkspace:
     """Snapshot a live workspace tree into an artifact store.
 
@@ -933,10 +943,12 @@ def snapshot_workspace(  # noqa: C901
                 )
             )
 
-        if _artifacts_ready():
+        if lease is None and _artifacts_ready():
             return _prepared_workspace(root, store, digest)
         with store.lock(f"source-{digest}"):
             if _artifacts_ready():
+                if lease is not None:
+                    lease.add_source(digest)
                 return _prepared_workspace(root, store, digest)
             if store.source_ready(digest):
                 store.remove_source(digest)
@@ -944,6 +956,8 @@ def snapshot_workspace(  # noqa: C901
                 destination = Path(store.source_dir(digest))
                 _materialize_source(destination, build)
                 store.mark_source_ready(digest)
+                if lease is not None:
+                    lease.add_source(digest)
             except ProvisioningError:
                 _cleanup_failed_source(store, digest)
                 raise

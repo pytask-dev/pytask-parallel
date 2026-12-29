@@ -28,33 +28,68 @@ __all__ = [
     "CommandResult",
     "CommandRunner",
     "LocalRunner",
+    "redact_environment",
     "redact_text",
     "tail_file",
 ]
 
 _SENSITIVE_FLAGS = frozenset(
     {
+        "--access-key",
         "--api-key",
         "--auth-token",
-        "--index-url",
+        "--client-secret",
         "--extra-index-url",
+        "--index-url",
+        "--key",
         "--password",
+        "--passwd",
+        "--private-key",
+        "--secret",
         "--token",
     }
 )
 _URL_CREDENTIALS = re.compile(r"(://)[^/@\s]+@")
 _URL_QUERY_SECRETS = re.compile(
-    r"(?i)([?&](?:token|password|passwd|key|secret|auth)=)[^&\s]+"
+    r"(?i)([?&#;](?:[^=&#;\s]*[_-])?"
+    r"(?:token|password|passwd|key|secret|auth|credential|signature)"
+    r"(?:[_-][^=&#;\s]*)?=)[^&#;\s]+"
+)
+_SENSITIVE_ARGUMENT_PATTERN = re.compile(
+    r"(?i)(--(?:api[-_]?key|auth[-_]?token|password|passwd|token|secret|key|"
+    r"access[-_]?key|private[-_]?key|client[-_]?secret)(?:=|\s+))(\S+)"
+)
+_SENSITIVE_ENV_PATTERN = re.compile(
+    r"(?i)(?:^|_)(?:token|secret|password|passwd|credential|key|apikey|"
+    r"accesskey|privatekey|auth|cookie|signature)(?:_|$)"
 )
 
 
 def _redact_text(text: str) -> str:
-    return _URL_QUERY_SECRETS.sub(r"\1***", _URL_CREDENTIALS.sub(r"\1***@", text))
+    redacted = _URL_CREDENTIALS.sub(r"\1***@", text)
+    redacted = _URL_QUERY_SECRETS.sub(r"\1***", redacted)
+    return _SENSITIVE_ARGUMENT_PATTERN.sub(r"\1***", redacted)
 
 
 def redact_text(text: str) -> str:
-    """Redact credentials from user-visible text and logs."""
+    """Redact credentials and secret argument values from user-visible text."""
     return _redact_text(text)
+
+
+def _is_sensitive_environment_variable(name: str) -> bool:
+    return _SENSITIVE_ENV_PATTERN.search(name) is not None
+
+
+def redact_environment(environment: Mapping[str, object]) -> dict[str, str]:
+    """Redact secret environment variables and credential values."""
+    redacted: dict[str, str] = {}
+    for key, value in sorted(environment.items(), key=lambda item: str(item[0])):
+        name = str(key)
+        if _is_sensitive_environment_variable(name):
+            redacted[name] = "***"
+        else:
+            redacted[name] = redact_text(str(value))
+    return redacted
 
 
 @dataclass(frozen=True)
@@ -90,7 +125,7 @@ def _append_log(log: Path | None, text: str) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
         descriptor = os.open(log, flags, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(_redact_text(text))
+            stream.write(redact_text(text))
             if text and not text.endswith("\n"):
                 stream.write("\n")
     except OSError:
@@ -115,7 +150,7 @@ def _redact_argv(argv: Sequence[str]) -> list[str]:
             if key in _SENSITIVE_FLAGS:
                 redacted.append(f"{key}=***")
                 continue
-        redacted.append(_URL_CREDENTIALS.sub(r"\1***@", argument))
+        redacted.append(redact_text(argument))
     return redacted
 
 
@@ -265,7 +300,7 @@ class LocalRunner:
                     process.wait(timeout=5)
             reader.join(timeout=5)
 
-        redacted_output = _redact_text("".join(chunks))
+        redacted_output = redact_text("".join(chunks))
         output = redacted_output
         if output:
             _append_log(log, output)

@@ -118,14 +118,15 @@ are installed afterward.
 
 Prepared environments, caches and snapshots live in the configured store (default
 `.pytask/store`, relative to the project root). The store also contains tool caches
-(`cache/uv`, `cache/pixi`, `pixi-home`, `apptainer-cache`) and logs at `logs/<key>.log`;
-logs are retained when preparation fails and the partial environment is removed. The
-store is per-user and grows without automatic garbage collection; delete old keys
-manually or point `store` at scratch space. On a shared filesystem, the store must be
-visible at the same absolute path on the coordinator/submission host and compute nodes.
-On Unix, uv environments link to a base Python interpreter that must also be accessible
-at the same path on compute nodes. Local image files configured inside the project are
-excluded from source snapshots.
+(`cache/uv`, `cache/pixi`, `pixi-home`, `apptainer-cache`), cross-process leases in
+`leases/` and logs at `logs/<key>.log`; logs are retained when preparation fails and the
+partial environment is removed. Active builds, source snapshots and queued jobs hold
+renewed leases and per-item locks. The store is per-user and does not shrink
+automatically; use `pytask env clean` (described below) or point `store` at scratch
+space. On a shared filesystem, the store must be visible at the same absolute path on
+the coordinator/submission host and compute nodes. On Unix, uv environments link to a
+base Python interpreter that must also be accessible at the same path on compute nodes.
+Local image files configured inside the project are excluded from source snapshots.
 
 ## Project code
 
@@ -186,3 +187,99 @@ provisioning consume the same pure `RuntimeHandle` / `Activation` contract; remo
 preparation layers are added by their owning executor integrations.
 Apptainer/Singularity images are a separate experimental provider described above and do
 not share the uv/Pixi provider adapters.
+
+platform; shared-filesystem directory environments are the default. Executors
+opting into provisioning consume the same pure `RuntimeHandle` / `Activation`
+contract; remote host preparation layers are added by their owning executor
+integrations.
+
+
+## Managing environments with `pytask env`
+
+The `pytask env` command group loads project configuration from `pyproject.toml`
+(`[tool.pytask.ini_options]`) like `pytask build`, but never collects or executes
+project tasks. Commands accept `--root`/`--path`, `--config`, and `--store` overrides
+and read the project from the current directory by default. Store paths and `--store`
+overrides follow the same rules as build configuration: they must resolve to a dedicated
+directory (not the project root) and must not traverse symlinks inside the project.
+Existing stores whose root or layout directories are symlinks, junctions or reparse
+points are rejected consistently by prepare, inspect, list, doctor and clean.
+
+```console
+pytask env list [--json]
+pytask env prepare [NAME]... [--dry-run] [--json]
+pytask env inspect <NAME|KEY> [--json]
+pytask env doctor [--no-probes] [--json]
+pytask env clean [--dry-run] [--older-than 7d] [--max-size 10G] [--all] [--json]
+```
+
+- `list` reports environments (key, provider, status, size, timestamps, active
+  lease/lock), source snapshots (digest, manifest entry count, archive presence), logs,
+  tool caches, locks, leases and scratch files plus total usage.
+- `prepare` resolves configured environment names, targets, keys, stores and paths.
+  `--dry-run` only computes the plan: it invokes no subprocess, package manager, network
+  request or installation, and does not create the store. Real preparation reuses the
+  runtime manager, key locks and caching; failures remove partial
+  environment directories while retaining logs and error details. `--store` overrides
+  the store for every selected environment, including `auto`; JSON metadata and error
+  output are redacted like `inspect`.
+- `inspect` accepts a configured environment name, a stored environment key or a source
+  snapshot digest (optionally prefixed with `env:` or `source:`). It reports metadata,
+  provider, selection, key inputs, paths, readiness/corruption issues, cache-hit state,
+  source map, logs and an activation summary. Activation environment variables, flags,
+  URLs, query parameters and log tails have credentials redacted.
+- `doctor` checks lockfile/provider detection, required tool availability, store
+  permissions and writable scratch space, environment and snapshot integrity (including
+  manifest digests, missing entries and extra files), prepare-host platform
+  compatibility, activation paths/source maps, and worker probes. Worker probes verify
+  that the interpreter/activation command exists and can import `pytask`,
+  `pytask_parallel` and `cloudpickle`, plus `distributed` when a Dask executor is
+  configured. Probe timeouts and runner errors are reported as failed checks rather than
+  configuration errors. `--no-probes` skips only the subprocess import checks. An
+  ambiguous pair of lockfiles is a warning when all configured environments pin explicit
+  providers. `--store` restricts store checks and worker checks to the given store.
+- `clean` removes garbage and unreferenced cached data safely. With no policy flags it
+  removes partial/corrupt environments and snapshots, temporary scratch entries, stale
+  locks/leases, abandoned lease tombstones and old orphaned logs, while keeping ready
+  environments and snapshots. `--older-than` selects old complete entries, `--all`
+  selects all unreferenced complete entries, and `--max-size`/`--target-size` evicts the
+  oldest eligible entries until the store fits the byte budget. Category flags
+  (`--envs`, `--sources`, `--logs`, `--cache`, `--tmp` and their `--no-*` forms)
+  individually enable or disable categories without changing other defaults. `--dry-run`
+  performs the exact same selection without deleting anything. `--recent-grace` adjusts
+  the age window that protects recently active entries.
+
+`list`, `inspect` and `doctor` (and `prepare`/`clean`) support `--json` for scripting.
+Exit code `0` means success (including a successful dry run and a healthy doctor), `1`
+signals an unhealthy diagnostic or failed preparation/cleanup, and `2` signals a
+configuration, validation or lookup error.
+
+### Garbage collection safety and limits
+
+Every process that prepares or uses a store holds a lease file in `leases/` with a
+heartbeat and the protected environment keys and source digests; `RuntimeManager` renews
+the lease while a build is alive and releases it on `close()`. Queued jobs can pin the
+same resources through `RuntimeHandle.pin()` or `RuntimeManager.acquire_lease()`.
+Preparation and snapshot creation hold per-item `env-<key>` / `source-<digest>` locks.
+Lease reads, writes, ownership-checked updates, releases and stale reaping are
+serialized under the store guard so concurrent refreshes cannot resurrect or remove
+another owner's record. Cleanup takes an exclusive store cleanup lock, reaps leases
+only after their TTL expires
+(using same-host PID liveness plus process-start tokens to detect PID reuse), and then
+re-checks leases, locks and each candidate under a non-blocking per-item lock. A
+candidate whose status, size or modification time changed between scanning and locking
+is skipped as recently recreated; locked, leased, recently active or currently
+referenced entries are never removed. Stale lease/lock reaping failures are reported as
+still active rather than removed. Cleanup only deletes paths inside the store layout;
+direct symlinks under `envs/` or `sources/` and entries with invalid names are rejected
+or skipped. Temporary scratch cleanup and tool-cache cleanup are skipped while active
+leases or preparation locks exist; cache recency uses the newest modification time in
+the cache tree. Stale locks and leases are removed only after their age thresholds, and
+entries whose owner PID and start token match a live same-host process remain protected.
+Cleanup cannot make an environment or snapshot referenced by a future job safe after it
+has already been deleted, so jobs must acquire their lease before cleanup can run; the
+TTL/recent-activity window is not a substitute for a long-lived lease. Tool caches are
+only removed when `--cache` (or `include_cache=True`) is explicitly enabled, because
+they can be shared by concurrent preparations. The public API lives in
+`pytask_parallel.environments.management` and is re-exported from
+`pytask_parallel.environments`.

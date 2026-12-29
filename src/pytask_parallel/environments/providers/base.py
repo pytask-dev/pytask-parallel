@@ -140,12 +140,13 @@ def spec_from_context(  # noqa: PLR0913
 
 
 def append_log(log: Path, text: str) -> None:
-    """Append a short diagnostic note to a provisioning log."""
+    """Append a redacted diagnostic note to a provisioning log."""
+    safe_text = redact_text(text)
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a", encoding="utf-8") as stream:
-            stream.write(text)
-            if text and not text.endswith("\n"):
+            stream.write(safe_text)
+            if safe_text and not safe_text.endswith("\n"):
                 stream.write("\n")
     except OSError:
         return

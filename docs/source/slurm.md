@@ -76,9 +76,10 @@ unchanged task.
   polling and status intervals share one monitor within a build.
 - `status_interval` defaults to 60 seconds and controls how often controller state is
   queried. Queries use `squeue` for only the tracked job IDs and are reused between
-  refreshes. When a refresh shows no state changes, the next query interval grows by 10
-  seconds up to 180 seconds, then resets when a state changes or a job completes. Set
-  `status_interval = 0` to query on every poll.
+  refreshes. When a refresh shows no state changes, the next query interval grows by
+  10 seconds up to 180 seconds or the configured status interval if larger, then
+  resets when a state changes or a job completes. Set `status_interval = 0` to query
+  on every poll.
 - `result_timeout` allows 300 seconds by default for a completed or missing job's result
   to appear, or for controller access to recover. After that grace period a job without
   a result fails as unknown instead of being checked indefinitely. It does not limit

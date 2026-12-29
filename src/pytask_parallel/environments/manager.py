@@ -342,12 +342,14 @@ class RuntimeManager:
             first = prepared.launch_prefix[0]
             if prepared.provider == "image":
                 valid = first in {"apptainer", "singularity"}
-            else:
+            elif prepared.executable is not None:
                 prefix_executable = Path(first)
                 valid = (
-                    prepared.executable is not None
-                    and prefix_executable.resolve() == prepared.executable.resolve()
+                    prefix_executable.resolve() == prepared.executable.resolve()
                 )
+            else:
+                prefix = Path(first)
+                valid = prefix.is_absolute() and prefix.is_file()
         if valid and prepared.provider == "existing" and prepared.launch_prefix:
             valid = False
         if not valid:

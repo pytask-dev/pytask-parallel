@@ -217,9 +217,7 @@ def _remove_tree(path: Path) -> None:  # noqa: C901, PLR0912, PLR0915
         except FileNotFoundError:
             return
         except OSError as error:
-            _handle_remove_error(
-                lambda target: Path(target).unlink(), str(path), error
-            )
+            _handle_remove_error(lambda target: Path(target).unlink(), str(path), error)
             if _lexists(path):
                 msg = f"Could not remove file {path}: {error}"
                 raise OSError(msg) from error

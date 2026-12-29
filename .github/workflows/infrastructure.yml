@@ -1,0 +1,97 @@
+name: infrastructure
+
+on:
+  pull_request:
+    branches:
+    - '**'
+    paths:
+    - 'infrastructure/**'
+    - 'tests/**'
+    - 'src/**'
+    - '.github/workflows/infrastructure.yml'
+    - 'pyproject.toml'
+  push:
+    branches:
+    - main
+    paths:
+    - 'infrastructure/**'
+    - 'tests/**'
+    - 'src/**'
+    - '.github/workflows/infrastructure.yml'
+    - 'pyproject.toml'
+  schedule:
+  - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: infrastructure-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  slurm-live:
+    name: Slurm fixture live tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PYTASK_INFRA_STATE_DIR: ${{ runner.temp }}/pytask-infrastructure
+      PYTASK_LIVE_SLURM_EXTENDED: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          python-version: '3.12'
+
+      - name: Run fixture unit tests
+        timeout-minutes: 5
+        run: >-
+          uv run --group test pytest -q tests/test_infrastructure -m "not live"
+          -p no:cacheprovider
+
+      - name: Start Slurm fixture
+        timeout-minutes: 15
+        run: >-
+          uv run --no-project python infrastructure/slurm/manage.py up
+          --timeout 300 --build-timeout 900
+
+      - name: Export fixture environment
+        run: >-
+          uv run --no-project python infrastructure/slurm/manage.py endpoint --github-env
+          >> "$GITHUB_ENV"
+
+      - name: Run live fixture tests
+        timeout-minutes: 10
+        env:
+          PYTASK_LIVE_SLURM: '1'
+        run: >-
+          uv run --group test pytest -q tests -m live -p no:cacheprovider
+
+      - name: Collect fixture logs on failure
+        if: failure()
+        timeout-minutes: 2
+        run: >-
+          uv run --no-project python infrastructure/slurm/manage.py logs --tail 300
+          > fixture-logs.txt || true
+
+      - name: Upload fixture logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: slurm-fixture-logs
+          path: fixture-logs.txt
+          if-no-files-found: ignore
+
+      - name: Clean up Slurm fixture
+        if: always()
+        timeout-minutes: 5
+        run: >-
+          uv run --no-project python infrastructure/slurm/manage.py cleanup

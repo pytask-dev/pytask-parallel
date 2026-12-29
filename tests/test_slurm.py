@@ -1544,8 +1544,9 @@ def test_invalid_native_option_value(tmp_path, key):
     task.markers.append(Mark(name="slurm", args=(), kwargs={key: 1}))
     with pytest.raises(ValueError, match="nonempty string"):
         slurm.job_options(task, {})
+    options: dict[str, Any] = {key: 1}
     with pytest.raises(ValueError, match="nonempty string"):
-        create_slurm_executor(Mock(), worker=Mock(), **{key: 1})
+        create_slurm_executor(Mock(), worker=Mock(), **options)
 
 
 def test_native_override(tmp_path):

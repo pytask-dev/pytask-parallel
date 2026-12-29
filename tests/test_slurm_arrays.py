@@ -96,7 +96,7 @@ def test_experiment_stage_errors_leave_no_directories(tmp_path, monkeypatch):
     executor.shutdown()
     monkeypatch.setattr(
         slurm_arrays,
-        "prepare_task_for_serialization",
+        "write_invocation",
         Mock(side_effect=RuntimeError("cannot serialize")),
     )
     with pytest.raises(RuntimeError, match="cannot serialize"):

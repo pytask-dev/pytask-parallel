@@ -10,7 +10,6 @@ import re
 import shlex
 import shutil
 import stat
-import sys
 from concurrent.futures import Future
 from contextlib import suppress
 from functools import partial
@@ -41,7 +40,8 @@ from pytask import get_task_resources
 from pytask_parallel.slurm_cli import SlurmCLI
 from pytask_parallel.slurm_cli import SlurmDatabase
 from pytask_parallel.slurm_cli import SlurmSubmissionError
-from pytask_parallel.utils import prepare_task_for_serialization
+from pytask_parallel.workers.bootstrap import plan_launch
+from pytask_parallel.workers.serialization import write_invocation
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -49,6 +49,9 @@ if TYPE_CHECKING:
 
     from pytask import PTask
     from pytask import TaskWorker
+
+    from pytask_parallel.environments.manager import PreparedRuntime
+    from pytask_parallel.environments.manager import RuntimeHandle
 
 # Serialize calls even across multiple named executors.
 _RPC = Lock()
@@ -980,12 +983,15 @@ class SlurmBackend:
         export: list[str] | None = None,
         launcher: list[str] | None = None,
         working_directory: Path | None = None,
+        runtime: RuntimeHandle | None = None,
     ) -> None:
         self.accounting = accounting
         self.report_progress = report_progress
         self.notify_capacity_changed = notify_capacity_changed
         self.export = export
         self.launcher = launcher or []
+        self.runtime = runtime
+        self._prepared: PreparedRuntime | None = None
         self.worker = worker
         self.directory = directory
         self.options = options
@@ -1000,7 +1006,9 @@ class SlurmBackend:
         monitor.acquire()
 
     def initialize(self) -> None:
-        """Prepare shared storage before accepting submissions."""
+        """Prepare shared storage and any lazy runtime before submissions."""
+        if self.runtime is not None:
+            self._prepared = self.runtime.prepare()
         _ensure_private_directory(self.directory)
         self.monitor.initialize()
 
@@ -1026,7 +1034,8 @@ class SlurmBackend:
         options = job_options(task, self.options)
         environment["PYTASK_SLURM_WORKER"] = "1"
         environment["SLURM_CPUS_PER_TASK"] = str(options.get("cpus_per_task", 1))
-        prepare_task_for_serialization(argument, distributed=True)
+        launch = plan_launch(self._prepared, self.working_directory, environment)
+        environment.update(launch.environment)
         directory = Path(mkdtemp(dir=self.directory))
         name = _make_job_name(directory.name, task.name)
         record = {
@@ -1036,21 +1045,9 @@ class SlurmBackend:
             "created_at": time(),
         }
         try:
-            fd = os.open(
-                directory / "input", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-            )
-            with os.fdopen(fd, "wb") as stream:
-                # Restore package imports resolved during collection.
-                cloudpickle.dump(list(sys.path), stream)
-                cloudpickle.dump((self.worker, argument), stream)
+            write_invocation(directory, launch.bootstrap, self.worker, argument)
             command = shlex.join(
-                [
-                    *self.launcher,
-                    sys.executable,
-                    "-m",
-                    "pytask_parallel.slurm_worker",
-                    str(directory),
-                ]
+                [*self.launcher, *launch.process_command, str(directory)]
             )
         except BaseException:
             _remove_directory(directory)
@@ -1060,7 +1057,7 @@ class SlurmBackend:
                 description = self.monitor.client.JobSubmitDescription(
                     name=name,
                     script=f"#!/bin/sh\nexec {command}\n",
-                    working_directory=str(self.working_directory),
+                    working_directory=launch.bootstrap.working_directory,
                     standard_output=str(directory / "job.log"),
                     environment=environment,
                     is_requeueable=False,

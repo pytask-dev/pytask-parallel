@@ -26,6 +26,15 @@ working directory, dependencies, products and job files. Install your task depen
 and both pytask packages in that environment. The backend runs the submitting
 interpreter directly, without activating a shell profile or staging files.
 
+Alternatively, use the experimental {ref}`environment-provisioning`: with a `uv.lock` or
+`pixi.lock` in the project root, Slurm tasks automatically prepare a frozen dependency
+environment and a working-tree source snapshot on first submission and activate them
+offline on compute nodes. Set `environment = "existing"` on the executor to keep using
+your preinstalled environment. To select a named environment, set
+`environment = "project"` on the Slurm executor and define
+`[tool.pytask.ini_options.environments.project]`. Custom `work_dir` directories inside
+the project are excluded from source snapshots.
+
 ## Submit your first task
 
 Save this configuration in `pyproject.toml`. Replace `debug` with a partition you can

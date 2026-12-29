@@ -35,7 +35,8 @@ from pytask_parallel.workers.serialization import serialize_argument
 from pytask_parallel.workers.serialization import write_invocation
 
 
-def test_process_runs_with_bootstrap_source_paths(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_process_runs_with_bootstrap_source_paths(tmp_path, legacy):
     original = tmp_path / "original"
     original.mkdir()
     (original / "helper.py").write_text("VALUE = 'live'\n", encoding="utf-8")
@@ -56,11 +57,24 @@ def test_process_runs_with_bootstrap_source_paths(tmp_path):
     )
     directory = tmp_path / "job"
     directory.mkdir()
-    module = "pytask_parallel.workers.process"
-    bootstrap = WorkerBootstrap(
-        "test", (str(source),), {str(original): str(source)}, str(original)
-    )
-    write_invocation(directory, bootstrap, TaskWorker(), task)
+    if legacy:
+        module = "pytask_parallel.slurm_worker"
+        with (directory / "input").open("wb") as stream:
+            cloudpickle.dump(
+                {
+                    "sys_path": [str(source)],
+                    "source_map": {str(original): str(source)},
+                    "cwd": str(original),
+                },
+                stream,
+            )
+            cloudpickle.dump((TaskWorker(), task), stream)
+    else:
+        module = "pytask_parallel.workers.process"
+        bootstrap = WorkerBootstrap(
+            "test", (str(source),), {str(original): str(source)}, str(original)
+        )
+        write_invocation(directory, bootstrap, TaskWorker(), task)
     result = subprocess.run(  # noqa: S603
         [sys.executable, "-m", module, str(directory)],
         cwd=original,
@@ -144,7 +158,8 @@ def test_unknown_version_fails_before_reading_input(tmp_path):
         run(tmp_path)
 
 
-def test_process_bootstraps_before_unpickling(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_process_bootstraps_before_unpickling(tmp_path, monkeypatch, legacy):
     source = tmp_path / "source"
     source.mkdir()
     (source / "snapshot_only.py").write_text(
@@ -155,9 +170,15 @@ def test_process_bootstraps_before_unpickling(tmp_path, monkeypatch):
     task = TaskWithoutPath(
         name="compute", function=import_module("snapshot_only").compute
     )
-    launch = plan_launch(None, tmp_path, {})
-    write_invocation(tmp_path, launch.bootstrap, TaskWorker(), task)
-    command = launch.process_command
+    if legacy:
+        command = (sys.executable, "-m", "pytask_parallel.slurm_worker")
+        with (tmp_path / "input").open("wb") as stream:
+            cloudpickle.dump(list(sys.path), stream)
+            cloudpickle.dump((TaskWorker(), task), stream)
+    else:
+        launch = plan_launch(None, tmp_path, {})
+        write_invocation(tmp_path, launch.bootstrap, TaskWorker(), task)
+        command = launch.process_command
     result = subprocess.run(  # noqa: S603
         [*command, str(tmp_path)],
         cwd=tmp_path,
@@ -170,7 +191,7 @@ def test_process_bootstraps_before_unpickling(tmp_path, monkeypatch):
     assert (tmp_path / "out").read_text(encoding="utf-8") == "ok"
     assert (tmp_path / "result").is_file()
     assert not list(tmp_path.glob(".result.*.tmp"))
-    if os.name == "posix":
+    if os.name == "posix" and not legacy:
         for name in ("bootstrap.json", "input", "result"):
             assert (tmp_path / name).stat().st_mode & 0o077 == 0
 

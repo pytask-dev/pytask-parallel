@@ -6,7 +6,6 @@ import os
 import shlex
 import shutil
 import subprocess
-import sys
 from concurrent.futures import Future
 from concurrent.futures import wait
 from itertools import groupby
@@ -19,19 +18,18 @@ from threading import Thread
 from time import monotonic
 from typing import TYPE_CHECKING
 
-import cloudpickle
 from pytask import Capacity
 from pytask import ExecutionStateUnknownError
 
 from pytask_parallel.slurm import SlurmJob
 from pytask_parallel.slurm import job_options
 from pytask_parallel.slurm_cli import SlurmCLI
-from pytask_parallel.utils import prepare_task_for_serialization
+from pytask_parallel.workers.bootstrap import plan_launch
+from pytask_parallel.workers.serialization import write_invocation
 
 if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Sequence
-    from types import ModuleType
 
     from pytask import PTask
     from pytask import TaskResult
@@ -41,7 +39,7 @@ if TYPE_CHECKING:
 class Element(SlurmJob):
     """One admission slot, result directory and cancellation request per task."""
 
-    def __init__(self, client: ModuleType, root: Path, task: PTask) -> None:
+    def __init__(self, client: SlurmCLI, root: Path, task: PTask) -> None:
         options = job_options(task, {})
         super().__init__(client, 0, Path(mkdtemp(dir=root)))
         self.options = options
@@ -115,7 +113,8 @@ class ArrayExecutor:
         if size < 1 or window < 0:
             raise ValueError((size, window))
         self.client = SlurmCLI()
-        self.root = root
+        self.root = root.resolve()
+        self.launch = plan_launch(None, self.root, os.environ)
         self.worker = worker
         self.size = size
         self.window = window
@@ -134,10 +133,7 @@ class ArrayExecutor:
     def _stage(self, task: PTask) -> Element:
         job = Element(self.client, self.root, task)
         try:
-            prepare_task_for_serialization(task, distributed=True)
-            with (job.directory / "input").open("wb") as stream:
-                cloudpickle.dump(list(sys.path), stream)
-                cloudpickle.dump((self.worker, task), stream)
+            write_invocation(job.directory, self.launch.bootstrap, self.worker, task)
         except BaseException:
             shutil.rmtree(job.directory, ignore_errors=True)
             raise
@@ -207,15 +203,12 @@ class ArrayExecutor:
         script = ["#!/bin/sh", 'case "${SLURM_ARRAY_TASK_ID:-1}" in']
         for index, job in enumerate(jobs, 1):
             script.append(f"{index}) dir={shlex.quote(str(job.directory))} ;;")
-        python = shlex.quote(sys.executable)
+        command = shlex.join(self.launch.process_command)
         script.extend(
             [
                 "*) exit 2 ;;",
                 "esac",
-                (
-                    f'exec {python} -m pytask_parallel.slurm_worker "$dir" '
-                    '>"$dir/job.log" 2>&1'
-                ),
+                f'exec {command} "$dir" >"$dir/job.log" 2>&1',
             ]
         )
         options = {"time_limit": "00:02:00", "cpus_per_task": 1} | jobs[0].options

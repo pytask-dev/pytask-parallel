@@ -32,6 +32,7 @@ from pytask_parallel.backends import set_worker_root
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
 from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.manager import resolve_runtime
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import Executor
 from pytask_parallel.remote import OrchestratedBackend
@@ -81,6 +82,9 @@ def register_executors(config: dict[str, Any]) -> None:
     config["executors"].register(
         "dask", create_dask_executor, shared_memory=False, exclusive_process=False
     )
+    register_environment_support(
+        config, "slurm", default="auto", work_dir_option="work_dir"
+    )
     config["executors"].register(
         "slurm",
         create_slurm_executor,
@@ -102,7 +106,7 @@ def register_executors(config: dict[str, Any]) -> None:
 
 @hookimpl
 def pytask_unconfigure(session: Session) -> None:
-    """Discard custom builders registered by the project."""
+    """Discard custom builders and per-build runtime state."""
     registry.reset()
     manager = session.config.pop("_environment_manager", None)
     if manager is not None:
@@ -117,6 +121,7 @@ def pytask_unconfigure(session: Session) -> None:
     session.config.pop("_slurm_checked", None)
     session.config.pop("_slurm_timeouts", None)
     reset_slurm_client()
+    session.config.pop("_environment_manager", None)
     runner = session.config.pop("_remote_runner", None)
     if runner is not None:
         runner.shutdown()
@@ -497,6 +502,7 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
     report_progress: Callable[[str, TaskProgress], None] | None = None,
     export: list[str] | None = None,
     launcher: list[str] | None = None,
+    environment: str | None = None,
     **job_defaults: object,
 ) -> Executor[OrchestratedBackend]:
     """Bind a named Slurm resource profile to a shared-filesystem worker."""
@@ -571,6 +577,7 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
     monitor_key = (poll_interval, status_interval)
     if monitor_key not in monitors:
         monitors[monitor_key] = SlurmMonitor(poll_interval, status_interval)
+    runtime = resolve_runtime(session.config, environment)
     backend = SlurmBackend(
         worker,
         directory,
@@ -585,6 +592,7 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
         export=export,
         launcher=launcher,
         working_directory=session.config["root"],
+        runtime=runtime,
     )
     return Executor(
         OrchestratedBackend(

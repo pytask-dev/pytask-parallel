@@ -248,6 +248,31 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
 
     config["_environments"] = resolved
     config["_workspace_spec"] = workspace
+    _ignore_internal_paths(config, root, resolved)
+
+
+def _ignore_internal_paths(
+    config: dict[str, Any],
+    root: Path,
+    resolved: dict[str, Any],
+) -> None:
+    raw_ignore = config.get("ignore", ())
+    if isinstance(raw_ignore, (str, Path)):
+        ignore = [str(raw_ignore)]
+    else:
+        ignore = [str(pattern) for pattern in raw_ignore]
+    patterns = [".pytask"]
+    for spec in resolved.values():
+        try:
+            relative = spec.store.resolve().relative_to(root.resolve()).as_posix()
+        except (OSError, ValueError):
+            continue
+        if relative and relative != ".":
+            patterns.append(relative)
+    for pattern in patterns:
+        if pattern not in ignore:
+            ignore.append(pattern)
+    config["ignore"] = ignore
 
 
 def _configure_executor(

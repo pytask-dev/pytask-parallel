@@ -85,6 +85,32 @@ def test_registered_executor_auto_detects_uv(tmp_path):
     assert config["_workspace_spec"].root == tmp_path.resolve()
 
 
+def test_configure_environments_ignores_project_store_paths(tmp_path):
+    write_uv(tmp_path)
+    config = config_for(tmp_path)
+    config["ignore"] = ["existing-pattern"]
+    configure_environments(config)
+
+    assert config["ignore"][0] == "existing-pattern"
+    assert ".pytask" in config["ignore"]
+
+    config = config_for(
+        tmp_path, environments={"custom": {"type": "uv", "store": ".envstore"}}
+    )
+    config["ignore"] = ("existing-pattern",)
+    configure_environments(config)
+    assert ".envstore" in config["ignore"]
+
+    outside = tmp_path.parent / "external-store"
+    config = config_for(
+        tmp_path, environments={"custom": {"type": "uv", "store": str(outside)}}
+    )
+    config["ignore"] = []
+    configure_environments(config)
+    assert ".envstore" not in config["ignore"]
+    assert str(outside) not in config["ignore"]
+
+
 def test_registered_executor_auto_detects_pixi_and_skips_work_dir(tmp_path):
     write_pixi(tmp_path)
     config = config_for(tmp_path)

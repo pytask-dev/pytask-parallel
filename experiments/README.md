@@ -1,9 +1,9 @@
 # Slurm experiments
 
-The Slurm-backed experiment drivers use `pytask_parallel.slurm_cli.SlurmCLI` and the Slurm CLI; the local benchmark uses a mock client. Run
-the following commands in an environment containing this checkout and the pinned pytask.
-The local benchmark uses a fake controller, writes payloads to temporary storage and
-never submits a job.
+The Slurm-backed experiment drivers use `pytask_parallel.slurm_cli.SlurmCLI` and the
+Slurm CLI; the local benchmark uses a mock client. Run the following commands in an
+environment containing this checkout and the pinned pytask. The local benchmark uses a
+fake controller, writes payloads to temporary storage and never submits a job.
 
 ```sh
 python -m experiments.slurm_local

@@ -760,8 +760,11 @@ def test_restart_accounting_resolves_idless_array_and_reports_ambiguity(
     monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
     client.Jobs.load.return_value = {}
     directory = tmp_path / "jobs"
+    directory.mkdir(mode=0o700, parents=True)
+    if os.name == "posix":
+        directory.chmod(0o700)
     element = directory / "element-1"
-    element.mkdir(parents=True)
+    element.mkdir(mode=0o700)
     (element / "job.json").write_text(
         json.dumps(
             {

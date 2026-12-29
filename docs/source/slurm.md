@@ -128,8 +128,10 @@ request. Configure the following optional settings directly on the executor.
 - `accounting = true` looks up missing controller records in Slurm's accounting database
   in batches, split into queries of at most 100 IDs or names. A failed chunk aborts the
   query as unavailable instead of returning partial history, so unresolved jobs are
-  retried rather than treated as absent. Internal lookups query either IDs or names;
-  when a caller supplies both large lists, results are merged by job ID. Known IDs are
+  retried rather than treated as absent. A failed accounting query is recorded only for
+  unresolved jobs; healthy jobs and array siblings with a known controller state keep
+  their state and are not poisoned. Internal lookups query either IDs or names; when a
+  caller supplies both large lists, results are merged by job ID. Known IDs are
   matched by ID and unique job name. Records without an ID are looked up by unique job
   name and creation time. Slurm returns `Submit` timestamps in the cluster's local time
   without an offset; run the coordinator with the same timezone when relying on idless
@@ -151,22 +153,26 @@ request. Configure the following optional settings directly on the executor.
   image and mounts expose the same interpreter and project paths. Each list item is one
   argument. Shell expressions are not expanded.
 
-All advanced options are validated before contacting Slurm. Omitting them preserves the
-one-job-per-task behavior of earlier versions. The option table is:
+All advanced options are validated before contacting Slurm. `batch_window` other than
+its default requires `array_size > 1`; `max_tasks_per_allocation`,
+`allocation_idle_timeout` and `allocation_teardown_timeout` other than their defaults
+require `allocation = "persistent"`. Omitting options preserves the one-job-per-task
+behavior of earlier versions. The option table is:
 
-| Option                     | Default      | Purpose                                                        |
-| -------------------------- | ------------ | -------------------------------------------------------------- |
-| `array_size`               | `1`          | Maximum compatible tasks per Slurm array (`1` disables arrays) |
-| `batch_window`             | `0.05`       | Seconds to wait for more compatible tasks before flushing      |
-| `array_concurrency`        | `null`       | Optional `%N` limit passed in `sbatch --array`                 |
-| `max_pending_arrays`       | `null`       | Maximum submitted arrays whose elements are not all finished   |
-| `max_submissions`          | `null`       | Maximum `sbatch` submissions per `submission_window`           |
-| `submission_window`        | `60`         | Rolling window in seconds for `max_submissions`                |
-| `min_submission_interval`  | `0`          | Minimum seconds between consecutive `sbatch` calls             |
-| `allocation`               | `"per_task"` | `"per_task"` or `"persistent"` worker allocation reuse         |
-| `max_tasks_per_allocation` | `null`       | Tasks before a persistent worker exits and is replaced         |
-| `allocation_idle_timeout`  | `300`        | Seconds an idle persistent worker stays alive                  |
-| `reconcile`                | `"check"`    | `"check"` or `"clean"` safe terminal records at build startup  |
+| Option                        | Default      | Purpose                                                        |
+| ----------------------------- | ------------ | -------------------------------------------------------------- |
+| `array_size`                  | `1`          | Maximum compatible tasks per Slurm array (`1` disables arrays) |
+| `batch_window`                | `0.05`       | Seconds to wait for more compatible tasks before flushing      |
+| `array_concurrency`           | `null`       | Optional `%N` limit passed in `sbatch --array`                 |
+| `max_pending_arrays`          | `null`       | Maximum submitted arrays whose elements are not all finished   |
+| `max_submissions`             | `null`       | Maximum `sbatch` submissions per `submission_window`           |
+| `submission_window`           | `60`         | Rolling window in seconds for `max_submissions`                |
+| `min_submission_interval`     | `0`          | Minimum seconds between consecutive `sbatch` calls             |
+| `allocation`                  | `"per_task"` | `"per_task"` or `"persistent"` worker allocation reuse         |
+| `max_tasks_per_allocation`    | `null`       | Tasks before a persistent worker exits and is replaced         |
+| `allocation_idle_timeout`     | `300`        | Seconds an idle persistent worker stays alive                  |
+| `allocation_teardown_timeout` | `10`         | Seconds to wait for persistent worker session teardown         |
+| `reconcile`                   | `"check"`    | `"check"` or `"clean"` safe terminal records at build startup  |
 
 ## Arrays and batching
 
@@ -234,10 +240,13 @@ Submission rate limits apply to `sbatch` calls (one per ordinary job or array):
 Limits are evaluated in FIFO order across compatible and incompatible groups, so tasks
 are not starved by later arrivals. When a limit blocks a group, its tasks stay buffered
 and capacity-accounted; when elements finish or are cancelled, the next group proceeds.
-The limiter is a pure state machine with an injectable clock, so tests do not need to
-sleep. Defaults disable all throttling. Explicit `flush()` and final shutdown drain
-submit buffered groups immediately so a shutdown cannot be held indefinitely by a rate
-limit; ongoing scheduling respects the configured limits.
+New persistent allocation submissions also obey `max_submissions` and
+`min_submission_interval`; assigning a task to an existing allocation does not consume
+submission capacity and is not delayed by the limiter. The limiter is a pure state
+machine with an injectable clock, so tests do not need to sleep. Defaults disable all
+throttling. Explicit `flush()` and final shutdown drain submit buffered groups
+immediately so a shutdown cannot be held indefinitely by a rate limit; ongoing
+scheduling respects the configured limits.
 
 ## Persistent allocations
 
@@ -251,6 +260,7 @@ n_workers = 4
 allocation = "persistent"
 max_tasks_per_allocation = 20
 allocation_idle_timeout = 300
+allocation_teardown_timeout = 10
 ```
 
 pytask submits a persistent allocation job per compatible resource request only when no
@@ -266,8 +276,11 @@ diagnostics and recovery. Each allocation holds at most one active task, which b
 shared-storage queue and memory use; parallelism comes from multiple allocations.
 `max_tasks_per_allocation` limits reuse and `allocation_idle_timeout` lets an idle
 allocation exit cleanly so resources are not held forever. Task results clean their
-directories as usual; a normal allocation stop removes its allocation directory, while
-failures and unknown states preserve them.
+directories as usual. A normal allocation stop removes its allocation directory only
+after a valid `stopped` marker confirms a clean stop with no worker session teardown
+errors; missing, malformed, symlinked or unreadable markers and teardown failures
+preserve the allocation directory and its diagnostics. Invalid markers never override
+an active controller state or authorize cleanup.
 
 Each allocation worker keeps one reusable pytask `WorkerSession` per runtime ID and
 `TaskWorker` policy through the shared worker session cache. Worker setup hooks and
@@ -282,8 +295,20 @@ preserves the allocation directory and marks its record with a teardown error in
 of deleting diagnostics.
 A replacement allocation runs in a fresh worker process with a fresh session. Sessions
 are keyed by runtime ID and worker policy, and tasks whose bootstrap runtime differs
-from the allocation runtime fail before decoding. Short-lived per-task and array jobs
-keep the default one-shot session lifecycle.
+from the allocation runtime fail before decoding. The allocation compatibility key
+also includes the bootstrap runtime ID, so tasks using a different provisioned runtime
+or snapshot start a separate allocation instead of reusing an incompatible worker.
+Short-lived per-task and array jobs keep the default one-shot session lifecycle.
+
+`allocation_teardown_timeout` bounds how long coordinator shutdown waits for a worker
+to finish closing sessions after observing the stop marker. On POSIX systems the
+persistent worker installs `SIGTERM` and `SIGINT` handlers while running so an external
+stop interruption runs the same session teardown and writes the `stopped` marker;
+subsequent signals during teardown are ignored and the previous handlers are restored
+before exit. Windows has no equivalent signal handler. If a fresh worker heartbeat or a
+`state.json` in `stopping`/`stopped` shows that session teardown is still active when
+the timeout expires, shutdown leaves the allocation running and preserves its directory
+instead of calling `scancel` during teardown; inspect it with `pytask slurm` afterwards.
 
 Task exceptions are ordinary per-task `TaskResult` failures and do not kill the
 allocation, so later tasks can reuse it. Infrastructure failures have explicit
@@ -295,8 +320,14 @@ semantics:
 - A missing controller record or controller outage past `result_timeout` fails the task
   as `ExecutionStateUnknownError`, records the allocation state as `UNKNOWN`, preserves
   all files and blocks the next startup until reconciled.
-- A clean worker stop without a task result fails that task as `RuntimeError` and cleans
-  the confirmed stopped allocation; a later submission starts a fresh allocation.
+- A `COMPLETED` controller state or valid `stopped` marker without a task result keeps
+  polling for the result up to `result_timeout`, then fails the active task as a normal
+  `RuntimeError`; the allocation directory is removed only when a valid marker confirms
+  a clean stop, and a later submission starts a fresh allocation.
+- If the allocation is `CANCELLED` externally while a task is active without a task
+  cancellation request, the task fails as `ExecutionStateUnknownError` and all files
+  are preserved. If cancellation was requested for the task, confirmed cancellation is
+  handled cooperatively as described below.
 - Cancelling a persistent task writes a `cancel` marker. If the worker has not started
   the task it acknowledges with `cancelled` and the future is cancelled; if the task is
   already running, a completed result still wins. If cancellation is unconfirmed past
@@ -361,7 +392,9 @@ mismatched controller and accounting records.
 
 The `pytask slurm` command group works without a running build and reads only records
 directly below `--work-dir` (default `.pytask/slurm`). It never follows symlinked job
-directories or records. JSON output is available with `--json` for scripts.
+directories or records, and every admin entry validates `--work-dir` with the same
+symlink, ownership and permission rules as the build restart check before reading any
+records. JSON output is available with `--json` for scripts.
 
 ```console
 pytask slurm jobs --work-dir .pytask/slurm
@@ -440,8 +473,9 @@ same guard runs. Active and uncertain records still block the build; profiles sh
 
 `pytask slurm reconcile` classifies every record without changing files for
 `--action report` (the default), or removes safe records with `--action clean` and moves
-them under `work_dir/.reconciled/` with `--action archive`. It uses the same evidence as
-the restart guard:
+them under `work_dir/.reconciled/` with `--action archive`. If a clean or archive
+operation fails, the record reports `applied = "error"` with a diagnostic and the files
+stay in place. It uses the same evidence as the restart guard:
 
 - **terminal with valid result**: the record/controller/accounting proves the job ended
   and `result` is a readable `TaskResult`. Safe to clean or archive. Reconciliation

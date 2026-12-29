@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import logging
+import os
+import signal
 import subprocess
 import sys
 import time
+from threading import Event
 from threading import Thread
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 from unittest.mock import Mock
 
 import cloudpickle
@@ -24,15 +29,19 @@ from pytask import TaskWorker
 from pytask import hookimpl
 
 from pytask_parallel import slurm
+from pytask_parallel import slurm_persistent
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.workers import bootstrap as bootstrap_module
+from pytask_parallel.workers import persistent as persistent_worker
+from pytask_parallel.workers import session as session_module
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
 from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.persistent import run as run_persistent_worker
 from pytask_parallel.workers.serialization import serialize_argument
 from pytask_parallel.workers.session import close_worker_sessions
 from pytask_parallel.workers.session import run_persistent_task
+from pytask_parallel.workers.session import run_persistent_task_async
 from pytask_parallel.workers.session import worker_session_key
 
 if TYPE_CHECKING:
@@ -50,8 +59,16 @@ def _clear_worker_sessions():
 
 
 class RecordingPlugin:
-    def __init__(self, *, fail_teardown: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_teardown: bool = False,
+        teardown_started: Event | None = None,
+        release_teardown: Event | None = None,
+    ) -> None:
         self.fail_teardown = fail_teardown
+        self.teardown_started = teardown_started
+        self.release_teardown = release_teardown
         self.events: list[tuple[Any, ...]] = []
         self.sessions: list[Any] = []
 
@@ -83,6 +100,10 @@ class RecordingPlugin:
     @hookimpl
     def pytask_worker_teardown(self, session: Any) -> None:
         self.events.append(("teardown", id(session), session.state["counter"]))
+        if self.teardown_started is not None:
+            self.teardown_started.set()
+        if self.release_teardown is not None:
+            assert self.release_teardown.wait(5)
         if self.fail_teardown:
             msg = "teardown boom"
             raise RuntimeError(msg)
@@ -419,7 +440,11 @@ def test_persistent_allocation_failure_fails_active_task_and_starts_new(tmp_path
         backend.shutdown()
 
 
-def test_persistent_completed_allocation_without_result_fails_task(tmp_path):
+def test_persistent_completed_allocation_without_result_fails_task(
+    tmp_path, monkeypatch
+):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
     client = Mock()
     calls: list[dict] = []
     _submitter(client, calls)
@@ -430,12 +455,685 @@ def test_persistent_completed_allocation_without_result_fails_task(tmp_path):
         allocation = backend._persistent._allocations[0]  # noqa: SLF001
         client.Jobs.load.return_value = _rows(allocation.name, 700, "COMPLETED")
         monitor.poll()
+        assert not job.done()
+        with pytest.raises(TimeoutError):
+            job.result(timeout=0)
+        assert allocation.directory.exists()
+        clock[0] = 200.0
+        monitor.poll()
         with pytest.raises(RuntimeError, match="COMPLETED without a result"):
             job.result(timeout=0)
-        assert not allocation.directory.exists()
+        assert allocation.closed
+        assert allocation.directory.exists()
         assert job.directory.exists()
+        record = json.loads((allocation.directory / "job.json").read_text())
+        assert record["state"] == "COMPLETED"
+        assert "missing valid stopped marker" in record["error"]
     finally:
         backend.shutdown()
+
+
+def test_persistent_completed_allocation_result_within_grace_succeeds(
+    tmp_path, monkeypatch
+):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    try:
+        task = _task(tmp_path, "job")
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "COMPLETED")
+        monitor.poll()
+        assert not job.done()
+        _write_result(job.directory, "late")
+        clock[0] = 110.0
+        monitor.poll()
+        assert job.result(timeout=0).stdout == "late"
+        assert allocation.closed
+        assert allocation.directory.exists()
+        assert not job.directory.exists()
+    finally:
+        backend.shutdown()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "{",
+        json.dumps({"reason": "stopped", "tasks_completed": -1, "time": 0}),
+        json.dumps({"reason": "stopped", "tasks_completed": "1", "time": 0}),
+        json.dumps(
+            {"reason": "stopped", "tasks_completed": 1, "teardown_errors": "boom"}
+        ),
+    ],
+)
+def test_persistent_invalid_stopped_marker_preserves_active_allocation(
+    tmp_path, caplog, marker
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    try:
+        task = _task(tmp_path, "job")
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        marker_path = allocation.directory / "stopped"
+        marker_path.write_text(marker, encoding="utf-8")
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        with caplog.at_level(logging.WARNING):
+            monitor.poll()
+        assert not job.done()
+        assert not allocation.closed
+        assert allocation.current is job
+        assert marker_path.exists()
+        assert marker_path.read_text(encoding="utf-8") == marker
+        assert "Ignoring invalid stopped marker" in caplog.text
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            marker = allocation.directory / "stopped"
+            if marker.is_symlink():
+                marker.unlink()
+            marker.write_text(
+                json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+                encoding="utf-8",
+            )
+        backend.shutdown()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlink support")
+def test_persistent_symlink_stopped_marker_preserves_active_allocation(
+    tmp_path, caplog
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    try:
+        task = _task(tmp_path, "job")
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        target = tmp_path / "target-stopped"
+        target.write_text(
+            json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+            encoding="utf-8",
+        )
+        marker_path = allocation.directory / "stopped"
+        marker_path.symlink_to(target)
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        with caplog.at_level(logging.WARNING):
+            monitor.poll()
+        assert not job.done()
+        assert not allocation.closed
+        assert allocation.current is job
+        assert marker_path.is_symlink()
+        assert target.exists()
+        assert "Ignoring invalid stopped marker" in caplog.text
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            marker = allocation.directory / "stopped"
+            if marker.is_symlink():
+                marker.unlink()
+            marker.write_text(
+                json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+                encoding="utf-8",
+            )
+        backend.shutdown()
+
+
+def test_persistent_reused_allocation_survives_task_record_write_failure(
+    tmp_path, monkeypatch
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    try:
+        first_task = _task(tmp_path, "one")
+        first = backend.submit(first_task, first_task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        _write_result(first.directory, "one")
+        monitor.poll()
+        assert first.result(timeout=0).stdout == "one"
+        assert allocation.current is None
+        real_write = slurm._write_record  # noqa: SLF001
+
+        def failing_write(directory, fields, *, filename="job.json"):
+            if filename == "task.json":
+                msg = "disk full"
+                raise OSError(msg)
+            return real_write(directory, fields, filename=filename)
+
+        monkeypatch.setattr(slurm, "_write_record", failing_write)
+        second_task = _task(tmp_path, "two")
+        with pytest.raises(OSError, match="disk full"):
+            backend.submit(second_task, second_task)
+        assert not allocation.closed
+        assert allocation.directory.exists()
+        assert allocation in backend._persistent._allocations  # noqa: SLF001
+        assert set(tmp_path.iterdir()) == {allocation.directory}
+        monkeypatch.setattr(slurm, "_write_record", real_write)
+        third_task = _task(tmp_path, "three")
+        third = backend.submit(third_task, third_task)
+        assert third.number == 700
+        assert len(calls) == 1
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            (allocation.directory / "stopped").write_text(
+                json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+                encoding="utf-8",
+            )
+        backend.shutdown()
+
+
+def test_persistent_assignment_is_atomic_with_monitor_update(  # noqa: PLR0915
+    tmp_path, monkeypatch
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    _monitor, backend = _backend(tmp_path, client)
+    assignment_paused = Event()
+    release_assignment = Event()
+    assignment_paths: list[Path] = []
+    real_write_json = slurm_persistent._write_json  # noqa: SLF001
+
+    def paused_write(path, value):
+        if path.parent.name == "inbox" and not release_assignment.is_set():
+            assignment_paths.append(path)
+            assignment_paused.set()
+            assert release_assignment.wait(5)
+        real_write_json(path, value)
+
+    monkeypatch.setattr(slurm_persistent, "_write_json", paused_write)
+    submitted: list[Any] = []
+    submit_errors: list[BaseException] = []
+    update_errors: list[BaseException] = []
+    task = _task(tmp_path, "race")
+
+    def submit() -> None:
+        try:
+            submitted.append(backend.submit(task, task))
+        except BaseException as error:  # noqa: BLE001
+            submit_errors.append(error)
+
+    submit_thread = Thread(target=submit)
+    submit_thread.start()
+    update_thread: Thread | None = None
+    try:
+        assert assignment_paused.wait(5)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        assert allocation.job is not None
+        job_directory = tmp_path / assignment_paths[0].stem
+        _write_result(job_directory, "raced")
+        update_entered = Event()
+        update_finished = Event()
+        original_update = backend._persistent.update_allocation  # noqa: SLF001
+
+        def wrapped_update(*args, **kwargs):
+            update_entered.set()
+            return original_update(*args, **kwargs)
+
+        def update() -> None:
+            try:
+                allocation.job.update("COMPLETED", 30)
+            except BaseException as error:  # noqa: BLE001
+                update_errors.append(error)
+            finally:
+                update_finished.set()
+
+        monkeypatch.setattr(
+            backend._persistent,  # noqa: SLF001
+            "update_allocation",
+            wrapped_update,
+        )
+        update_thread = Thread(target=update)
+        update_thread.start()
+        assert update_entered.wait(5)
+        assert not update_finished.wait(0.05)
+        release_assignment.set()
+        submit_thread.join(timeout=5)
+        update_thread.join(timeout=5)
+        assert not submit_thread.is_alive()
+        assert not update_thread.is_alive()
+        assert submit_errors == []
+        assert update_errors == []
+        assert len(submitted) == 1
+        job = submitted[0]
+        assert job.result(timeout=0).stdout == "raced"
+        assert allocation.current is None
+        assert allocation.closed
+    finally:
+        release_assignment.set()
+        submit_thread.join(timeout=5)
+        if update_thread is not None:
+            update_thread.join(timeout=5)
+        backend.shutdown()
+
+
+def test_persistent_external_cancellation_fails_unknown_and_preserves_files(tmp_path):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    try:
+        task = _task(tmp_path, "job")
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "CANCELLED")
+        monitor.poll()
+        with pytest.raises(ExecutionStateUnknownError, match="cancelled externally"):
+            job.result(timeout=0)
+        assert job.directory.exists()
+        assert allocation.closed
+        assert allocation.directory.exists()
+        assert allocation.current is None
+    finally:
+        backend.shutdown()
+
+
+@pytest.mark.parametrize("worker_state", ["stopping", "running"])
+def test_persistent_close_preserves_allocation_with_fresh_heartbeat(
+    tmp_path, worker_state
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client, allocation_teardown_timeout=0.05)
+    task = _task(tmp_path, "job")
+    job = backend.submit(task, task)
+    allocation = backend._persistent._allocations[0]  # noqa: SLF001
+    client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+    _write_result(job.directory, "done")
+    monitor.poll()
+    assert job.result(timeout=0).stdout == "done"
+    (allocation.directory / "state.json").write_text(
+        json.dumps({"state": worker_state, "heartbeat": time.time()}),
+        encoding="utf-8",
+    )
+    client.Job.load.return_value = SimpleNamespace(
+        name=allocation.name, state="RUNNING"
+    )
+    backend.shutdown()
+    assert allocation.closed
+    assert allocation.directory.exists()
+    client.Job.assert_not_called()
+    client.Job.return_value.cancel.assert_not_called()
+
+
+def test_persistent_shutdown_preserves_allocation_during_slow_teardown(
+    tmp_path, monkeypatch
+):
+    teardown_started = Event()
+    release_teardown = Event()
+    plugin = RecordingPlugin(
+        teardown_started=teardown_started, release_teardown=release_teardown
+    )
+    _install_plugin(monkeypatch, plugin)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = _write_task_module(tmp_path)
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client, allocation_teardown_timeout=0.1)
+    thread: Thread | None = None
+    worker_errors: list[BaseException] = []
+    shutdown_thread: Thread | None = None
+    try:
+        task = Task(
+            base_name="one",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_one,
+        )
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        thread, worker_errors = _start_worker(allocation.directory, tmp_path)
+        _wait_for_file(job.directory / "result")
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        monitor.poll()
+        assert job.result(timeout=5).exc_info is None
+        client.Job.load.return_value = SimpleNamespace(
+            name=allocation.name, state="RUNNING"
+        )
+        shutdown_thread = Thread(target=backend.shutdown)
+        shutdown_thread.start()
+        assert teardown_started.wait(5)
+        shutdown_thread.join(timeout=5)
+        assert not shutdown_thread.is_alive()
+        assert allocation.closed
+        assert allocation.directory.exists()
+        assert not (allocation.directory / "stopped").exists()
+        client.Job.assert_not_called()
+        client.Job.return_value.cancel.assert_not_called()
+    finally:
+        release_teardown.set()
+        if shutdown_thread is not None:
+            shutdown_thread.join(timeout=5)
+        if thread is not None:
+            thread.join(timeout=5)
+        backend.shutdown()
+    assert thread is not None
+    assert not thread.is_alive()
+    assert worker_errors == []
+    stopped = json.loads((allocation.directory / "stopped").read_text())
+    assert stopped["reason"] == "stopped"
+    assert stopped["teardown_errors"] == []
+    assert allocation.directory.exists()
+
+
+def test_persistent_worker_stop_signal_handler_is_idempotent():
+    requested = Event()
+    closing = [False]
+    handler = persistent_worker._stop_signal_handler(requested, closing)  # noqa: SLF001
+    with pytest.raises(KeyboardInterrupt):
+        handler(signal.SIGTERM, None)
+    assert requested.is_set()
+    handler(signal.SIGTERM, None)
+    requested_after_close = Event()
+    closing_after_close = [True]
+    handler_after_close = persistent_worker._stop_signal_handler(  # noqa: SLF001
+        requested_after_close, closing_after_close
+    )
+    handler_after_close(signal.SIGINT, None)
+    assert not requested_after_close.is_set()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX signals")
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_persistent_worker_installs_and_restores_signal_handlers(signum):
+    requested = Event()
+    closing = [False]
+    previous = signal.getsignal(signum)
+    installed = persistent_worker._install_stop_handlers(  # noqa: SLF001
+        requested, closing
+    )
+    try:
+        assert installed
+        assert signal.getsignal(signum) is not previous
+        with pytest.raises(KeyboardInterrupt):
+            os.kill(os.getpid(), signum)
+        assert requested.is_set()
+    finally:
+        persistent_worker._restore_stop_handlers(installed)  # noqa: SLF001
+    assert signal.getsignal(signum) is previous
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX SIGTERM")
+def test_persistent_worker_process_handles_sigterm_and_tears_down(tmp_path):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    _monitor, backend = _backend(tmp_path, client, working_directory=tmp_path)
+    process = None
+    try:
+        task = _task(tmp_path, "sigterm")
+        backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        argv = [
+            sys.executable,
+            "-m",
+            "pytask_parallel.workers.persistent",
+            str(allocation.directory),
+            str(tmp_path),
+        ]
+        process = subprocess.Popen(  # noqa: S603
+            argv, cwd=tmp_path, env=calls[0]["environment"]
+        )
+        _wait_for_file(allocation.directory / "state.json")
+        time.sleep(0.2)
+        process.terminate()
+        process.wait(timeout=5)
+        assert process.returncode == 0
+        stopped = json.loads((allocation.directory / "stopped").read_text())
+        assert stopped["reason"] == "signal"
+        teardown = json.loads((allocation.directory / "teardown.json").read_text())
+        assert teardown["ok"] is True
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        backend.shutdown()
+
+
+def test_persistent_limiter_throttles_new_allocations_only(tmp_path):
+    client = Mock()
+    submitted_at: list[float] = []
+
+    def description(**_kwargs):
+        submitted_at.append(time.monotonic())
+        number = 700 + len(submitted_at) - 1
+        return SimpleNamespace(submit=lambda: number)
+
+    client.JobSubmitDescription.side_effect = description
+    monitor, backend = _backend(tmp_path, client, min_submission_interval=0.05)
+    try:
+        first_task = _task(tmp_path, "a")
+        first = backend.submit(first_task, first_task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        limiter = backend._persistent._limiter  # noqa: SLF001
+        assert limiter is not None
+        assert len(limiter._times) == 1  # noqa: SLF001
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        _write_result(first.directory, "one")
+        monitor.poll()
+        assert first.result(timeout=0).stdout == "one"
+        second_task = _task(tmp_path, "b")
+        second = backend.submit(second_task, second_task)
+        assert second.number == 700
+        assert len(submitted_at) == 1
+        assert len(limiter._times) == 1  # noqa: SLF001
+        third_task = _task(tmp_path, "c", cpus=2)
+        third = backend.submit(third_task, third_task)
+        assert third.number == 701
+        assert len(submitted_at) == 2
+        assert submitted_at[1] - submitted_at[0] >= 0.04
+        assert len(limiter._times) == 1  # noqa: SLF001
+        assert limiter._times[0] >= submitted_at[0]  # noqa: SLF001
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            if allocation.directory.exists():
+                (allocation.directory / "stopped").write_text(
+                    json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+                    encoding="utf-8",
+                )
+        backend.shutdown()
+
+
+def test_persistent_runtime_bootstrap_change_uses_separate_allocation(
+    tmp_path, monkeypatch
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    original_plan = slurm.plan_launch
+    plan_calls = [0]
+
+    def plan(runtime, working_directory, base_env):
+        launch = original_plan(runtime, working_directory, base_env)
+        plan_calls[0] += 1
+        if plan_calls[0] == 2:
+            source = launch.bootstrap
+            changed = WorkerBootstrap(
+                "other-runtime",
+                source.import_paths,
+                source.source_map,
+                source.working_directory,
+                source.replace_paths,
+            )
+            return bootstrap_module.ProcessLaunch(
+                launch.argv_prefix, launch.environment, changed
+            )
+        return launch
+
+    monkeypatch.setattr(slurm, "plan_launch", plan)
+    try:
+        first_task = _task(tmp_path, "a")
+        first = backend.submit(first_task, first_task)
+        first_allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        client.Jobs.load.return_value = _rows(first_allocation.name, 700, "RUNNING")
+        _write_result(first.directory, "one")
+        monitor.poll()
+        assert first.result(timeout=0).stdout == "one"
+        second_task = _task(tmp_path, "b")
+        second = backend.submit(second_task, second_task)
+        assert len(calls) == 2
+        assert second.number == 701
+        allocations = backend._persistent._allocations  # noqa: SLF001
+        assert len(allocations) == 2
+        second_allocation = next(
+            item for item in allocations if item is not first_allocation
+        )
+        assert first_allocation.key != second_allocation.key
+        assert first_allocation.key[-1] != second_allocation.key[-1]
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            if allocation.directory.exists():
+                (allocation.directory / "stopped").write_text(
+                    json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+                    encoding="utf-8",
+                )
+        backend.shutdown()
+
+
+def test_persistent_worker_state_serializes_heartbeat_writes(tmp_path, monkeypatch):
+    state = persistent_worker._State(tmp_path)  # noqa: SLF001
+    state._data["state"] = "idle"  # noqa: SLF001
+    first_started = Event()
+    release_first = Event()
+    writes: list[dict[str, object]] = []
+    real_write = persistent_worker._write_json  # noqa: SLF001
+
+    def paused_write(path, value):
+        writes.append(dict(value))
+        if len(writes) == 1:
+            first_started.set()
+            assert release_first.wait(5)
+        real_write(path, value)
+
+    class OneHeartbeat(Event):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def wait(self, timeout: float | None = None) -> bool:
+            del timeout
+            self.calls += 1
+            return self.calls > 1
+
+    monkeypatch.setattr(persistent_worker, "_write_json", paused_write)
+    state._stop = OneHeartbeat()  # noqa: SLF001
+    heartbeat_thread = Thread(target=state._heartbeat)  # noqa: SLF001
+    heartbeat_thread.start()
+    update_done = Event()
+    update_thread: Thread | None = None
+    try:
+        assert first_started.wait(5)
+        update_thread = Thread(
+            target=lambda: (
+                state.update(state="stopping", current_task=None),
+                update_done.set(),
+            )
+        )
+        update_thread.start()
+        assert not update_done.wait(0.1)
+        release_first.set()
+        heartbeat_thread.join(timeout=5)
+        update_thread.join(timeout=5)
+        assert not heartbeat_thread.is_alive()
+        assert not update_thread.is_alive()
+        assert update_done.is_set()
+        assert [item["state"] for item in writes] == ["idle", "stopping"]
+        final = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+        assert final["state"] == "stopping"
+    finally:
+        release_first.set()
+        heartbeat_thread.join(timeout=5)
+        if update_thread is not None:
+            update_thread.join(timeout=5)
+
+
+class _PauseLock:
+    def __init__(self) -> None:
+        self.waiting = Event()
+        self.allow = Event()
+
+    def acquire(self, *, blocking: bool = True):
+        if not blocking:
+            return True
+        self.waiting.set()
+        assert self.allow.wait(5)
+        return True
+
+    def release(self) -> None:
+        pass
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *_args):
+        self.release()
+        return False
+
+
+def _run_session_close_race(monkeypatch, *, asynchronously: bool) -> None:
+    plugin = RecordingPlugin()
+    _install_plugin(monkeypatch, plugin)
+    worker = TaskWorker()
+    runtime = "race-runtime"
+    key = worker_session_key(worker, runtime)
+    entry = session_module._get_entry(worker, runtime)  # noqa: SLF001
+    gate = _PauseLock()
+    entry.lock = cast("Any", gate)
+    results: list[TaskResult] = []
+    errors: list[BaseException] = []
+    task = TaskWithoutPath(name="race", function=lambda: 1)
+
+    def run() -> None:
+        try:
+            if asynchronously:
+                result = asyncio.run(run_persistent_task_async(worker, runtime, task))
+            else:
+                result = run_persistent_task(worker, runtime, task)
+            results.append(result)
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    thread = Thread(target=run)
+    thread.start()
+    try:
+        assert gate.waiting.wait(5)
+        with session_module._LOCK:  # noqa: SLF001
+            assert session_module._SESSIONS.pop(key) is entry  # noqa: SLF001
+        entry.session.close()
+        gate.allow.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert errors == []
+        assert len(results) == 1
+        assert results[0].exc_info is None
+        replacement = session_module._get_entry(worker, runtime)  # noqa: SLF001
+        assert replacement is not entry
+        assert not replacement.session.closed
+        assert len(plugin.sessions) == 1
+        assert replacement.session is plugin.sessions[0]
+    finally:
+        gate.allow.set()
+        thread.join(timeout=5)
+
+
+def test_persistent_sync_session_cache_recovers_from_close_race(monkeypatch):
+    _run_session_close_race(monkeypatch, asynchronously=False)
+
+
+def test_persistent_async_session_cache_recovers_from_close_race(monkeypatch):
+    _run_session_close_race(monkeypatch, asynchronously=True)
 
 
 def test_persistent_missing_controller_blocks_after_grace(tmp_path, monkeypatch):

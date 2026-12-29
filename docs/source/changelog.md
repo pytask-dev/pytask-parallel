@@ -15,6 +15,12 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 - Add advanced Slurm options: opt-in compatible task arrays and batching, submission
   throttling and array concurrency limits, persistent allocation reuse, plus
   `pytask slurm` inspection, cancellation and reconciliation with safe startup cleanup.
+  Persistent allocations require valid stopped markers for cleanup, honor
+  `result_timeout` before failing completed allocations, throttle new allocation
+  submissions, and preserve in-progress worker teardown with a configurable
+  `allocation_teardown_timeout` and POSIX signal handling. Admin commands validate
+  shared work-directory privacy and report cleanup failures; staging, assignment,
+  submission-cancellation and worker-session cache races are hardened.
 - Pin development pytask to worker lifecycle commit `9e57dc9` and reuse persistent
   `WorkerSession` setup hooks, state, resources and teardown across tasks in persistent
   Slurm allocation workers via the shared worker session cache. Short-lived Slurm jobs

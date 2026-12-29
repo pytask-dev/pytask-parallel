@@ -311,6 +311,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
 ) -> dict[str, Any]:
     """Classify every job and persistent-task record below a work directory."""
     work_dir = Path(work_dir)
+    slurm_api.validate_work_dir(work_dir)
     current_time = time.time() if now is None else now
     entries = _discover(work_dir)
     reports = {
@@ -406,17 +407,17 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
                 if error is not None:
                     accounting_error = accounting_error or error
                 for entry, job in normal_records:
-                    matched = any(
-                        name == job.name and (number is None or number == job.number)
-                        for number, name in history
+                    state = next(
+                        (
+                            state
+                            for (number, name), state in history.items()
+                            if name == job.name and number == job.number
+                        ),
+                        None,
                     )
-                    if matched:
+                    if state is not None:
                         terminal_evidence[id(entry)] = True
-                        report = reports[id(entry)]
-                        for (number, _), state in history.items():
-                            if number is not None:
-                                report["controller_state"] = state
-                                break
+                        reports[id(entry)]["controller_state"] = state
             if array_records:
                 history_array, error = slurm_api._history_array(  # noqa: SLF001
                     [job for _, job in array_records], db=db
@@ -554,7 +555,7 @@ def _archive_target(source: Path, archive_dir: Path) -> Path:
         suffix += 1
 
 
-def reconcile_jobs(  # noqa: C901
+def reconcile_jobs(  # noqa: C901, PLR0912
     work_dir: Path,
     *,
     client: Any = None,  # noqa: ANN401
@@ -567,6 +568,7 @@ def reconcile_jobs(  # noqa: C901
         msg = "Slurm reconcile action must be 'report', 'clean' or 'archive'."
         raise ValueError(msg)
     work_dir = Path(work_dir)
+    slurm_api.validate_work_dir(work_dir)
     report = inspect_jobs(work_dir, client=client, accounting=accounting, now=now)
     report["action"] = action
     if action == "report":
@@ -592,8 +594,13 @@ def reconcile_jobs(  # noqa: C901
         directory = Path(item["directory"])
         try:
             if action == "clean":
-                slurm_api._remove_directory(directory)  # noqa: SLF001
-                item["applied"] = "clean"
+                if slurm_api._remove_directory(directory):  # noqa: SLF001
+                    item["applied"] = "clean"
+                else:
+                    item["applied"] = "error"
+                    item["diagnostics"].append(
+                        f"Cannot clean record {directory}: directory removal failed."
+                    )
             elif archive_dir is not None:
                 target = _archive_target(directory, archive_dir)
                 directory.rename(target)
@@ -926,9 +933,7 @@ def cancel_jobs(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = "Cancellation requires yes=True or dry_run=True."
         raise ValueError(msg)
     work_dir = Path(work_dir)
-    if work_dir.is_symlink():
-        msg = f"Invalid symlinked Slurm work_dir {work_dir}."
-        raise RuntimeError(msg)
+    slurm_api.validate_work_dir(work_dir)
     entries = _discover(work_dir)
     if client is None:
         client = slurm_api._get_slurm_client()  # noqa: SLF001

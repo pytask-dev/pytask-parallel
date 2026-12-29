@@ -52,6 +52,9 @@ from pytask_parallel.workers.invocation import invoke_distributed
 from pytask_parallel.workers.serialization import serialize_argument
 
 _MIN_SLURM_POLL_INTERVAL = 0.001
+_DEFAULT_BATCH_WINDOW = 0.05
+_DEFAULT_ALLOCATION_IDLE_TIMEOUT = 300.0
+_DEFAULT_ALLOCATION_TEARDOWN_TIMEOUT = 10.0
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -508,7 +511,7 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
     launcher: list[str] | None = None,
     environment: str | None = None,
     array_size: int = 1,
-    batch_window: float = 0.05,
+    batch_window: float = _DEFAULT_BATCH_WINDOW,
     array_concurrency: int | None = None,
     max_submissions: int | None = None,
     submission_window: float = 60.0,
@@ -516,7 +519,8 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
     max_pending_arrays: int | None = None,
     allocation: str = "per_task",
     max_tasks_per_allocation: int | None = None,
-    allocation_idle_timeout: float = 300.0,
+    allocation_idle_timeout: float = _DEFAULT_ALLOCATION_IDLE_TIMEOUT,
+    allocation_teardown_timeout: float = _DEFAULT_ALLOCATION_TEARDOWN_TIMEOUT,
     reconcile: str = "check",
     **job_defaults: object,
 ) -> Executor[OrchestratedBackend]:
@@ -621,12 +625,35 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
             "Slurm allocation_idle_timeout must be a positive finite number of seconds."
         )
         raise ValueError(msg)
+    if (
+        type(allocation_teardown_timeout) not in (float, int)
+        or not isfinite(allocation_teardown_timeout)
+        or allocation_teardown_timeout <= 0
+    ):
+        msg = (
+            "Slurm allocation_teardown_timeout must be a positive finite number "
+            "of seconds."
+        )
+        raise ValueError(msg)
     if reconcile not in ("check", "clean"):
         msg = "Slurm reconcile must be 'check' or 'clean'."
         raise ValueError(msg)
     if allocation == "persistent" and array_size > 1:
         msg = "Slurm array_size cannot be combined with persistent allocations."
         raise ValueError(msg)
+    if array_size <= 1 and batch_window != _DEFAULT_BATCH_WINDOW:
+        msg = "Slurm batch_window requires array_size greater than one."
+        raise ValueError(msg)
+    if allocation != "persistent":
+        if max_tasks_per_allocation is not None:
+            msg = "Slurm max_tasks_per_allocation requires allocation='persistent'."
+            raise ValueError(msg)
+        if allocation_idle_timeout != _DEFAULT_ALLOCATION_IDLE_TIMEOUT:
+            msg = "Slurm allocation_idle_timeout requires allocation='persistent'."
+            raise ValueError(msg)
+        if allocation_teardown_timeout != _DEFAULT_ALLOCATION_TEARDOWN_TIMEOUT:
+            msg = "Slurm allocation_teardown_timeout requires allocation='persistent'."
+            raise ValueError(msg)
     validate_job_options(job_defaults)
     for value in (export, launcher):
         if value is not None and (
@@ -702,6 +729,7 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
         allocation=allocation,
         max_tasks_per_allocation=max_tasks_per_allocation,
         allocation_idle_timeout=allocation_idle_timeout,
+        allocation_teardown_timeout=allocation_teardown_timeout,
     )
     return Executor(
         OrchestratedBackend(

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     from pytask_parallel.workers.bootstrap import WorkerBootstrap
 
-_STOP_TIMEOUT = 2.0
+_HEARTBEAT_STALE = 5.0
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -58,27 +58,70 @@ def _write_json(path: Path, value: object) -> None:
     _atomic_write(path, json.dumps(value).encode("utf-8"))
 
 
-def _stopped_errors(directory: Path) -> tuple[bool, list[str]]:
-    """Return whether the worker stopped and any recorded teardown failures."""
+def _stopped_state(directory: Path) -> tuple[str, list[str], str | None]:
+    """Classify the stopped marker as missing, valid or invalid."""
     path = directory / "stopped"
     try:
         raw = slurm_api._read_regular_bytes(path, "stopped marker")  # noqa: SLF001
     except ExecutionStateUnknownError as error:
-        return True, [str(error)]
+        return "invalid", [], str(error)
     if raw is None:
-        return False, []
+        return "missing", [], None
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return True, ["Invalid stopped marker"]
-    if not isinstance(data, dict):
-        return True, ["Invalid stopped marker"]
+        return "invalid", [], "Invalid stopped marker"
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("reason"), str)
+        or not data["reason"].strip()
+        or type(data.get("tasks_completed")) is not int
+        or data["tasks_completed"] < 0
+    ):
+        return "invalid", [], "Invalid stopped marker"
     errors = data.get("teardown_errors", [])
     if not isinstance(errors, list) or not all(
         isinstance(error, str) for error in errors
     ):
-        return True, ["Invalid worker session teardown errors"]
-    return True, errors
+        return "invalid", [], "Invalid worker session teardown errors"
+    return "valid", errors, None
+
+
+def _worker_state(directory: Path) -> tuple[str | None, float | None]:
+    path = directory / "state.json"
+    try:
+        raw = slurm_api._read_regular_bytes(path, "worker state")  # noqa: SLF001
+    except ExecutionStateUnknownError:
+        return None, None
+    if raw is None:
+        return None, None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    state = data.get("state")
+    heartbeat = data.get("heartbeat")
+    if not isinstance(state, str):
+        state = None
+    if type(heartbeat) is not int and type(heartbeat) is not float:
+        heartbeat = None
+    return state, heartbeat
+
+
+def _worker_heartbeat_fresh(directory: Path) -> bool:
+    _, heartbeat = _worker_state(directory)
+    return heartbeat is not None and time() - heartbeat <= _HEARTBEAT_STALE
+
+
+def _worker_teardown_active(directory: Path) -> bool:
+    state, heartbeat = _worker_state(directory)
+    return (
+        state in {"stopping", "stopped"}
+        and heartbeat is not None
+        and time() - heartbeat <= _HEARTBEAT_STALE
+    )
 
 
 class PersistentAllocationJob(slurm_api.SlurmJob):
@@ -141,7 +184,9 @@ class PersistentAllocation:
     closed: bool = False
     retired: bool = False
     missing_since: float | None = None
+    completed_since: float | None = None
     failures: list[str] = field(default_factory=list)
+    stopped_marker_error: str | None = None
 
 
 class PersistentManager:
@@ -153,10 +198,14 @@ class PersistentManager:
         *,
         max_tasks: int | None,
         idle_timeout: float,
+        teardown_timeout: float = 10.0,
+        limiter: slurm_api.SubmissionLimiter | None = None,
     ) -> None:
         self.backend = backend
         self.max_tasks = max_tasks
         self.idle_timeout = idle_timeout
+        self.teardown_timeout = teardown_timeout
+        self._limiter = limiter
         self._lock = RLock()
         self._allocations: list[PersistentAllocation] = []
         self._submit_lock = Lock()
@@ -178,9 +227,10 @@ class PersistentManager:
             process_command,
             tuple(self.backend.launcher),
             launch.bootstrap.working_directory,
+            launch.bootstrap.runtime_id,
         )
 
-    def submit(  # noqa: PLR0913, PLR0917
+    def submit(  # noqa: PLR0913, PLR0915, PLR0917
         self,
         task: PTask,
         argument: PTask,
@@ -218,6 +268,7 @@ class PersistentManager:
                 options, resources, environment, launch.process_command, launch
             )
             allocation = self._idle_allocation(key)
+            created_allocation = allocation is None
             if allocation is None:
                 allocation = self._prepare_allocation(options, environment, launch, key)
             job = slurm_api.SlurmJob(
@@ -249,9 +300,11 @@ class PersistentManager:
                 )
             except BaseException:
                 slurm_api._remove_directory(directory)  # noqa: SLF001
-                self._discard_unused_allocation(allocation)
+                if created_allocation:
+                    self._discard_unused_allocation(allocation)
                 raise
             if not allocation.submitted:
+                self._acquire_submission_slot()
                 outcome, error = self._submit_allocation(allocation)
                 if outcome == "definite":
                     slurm_api._remove_directory(directory)  # noqa: SLF001
@@ -287,7 +340,7 @@ class PersistentManager:
                     or allocation.current is not None
                 ):
                     continue
-                if _stopped_errors(allocation.directory)[0]:
+                if _stopped_state(allocation.directory)[0] != "missing":
                     continue
                 return allocation
         return None
@@ -339,13 +392,27 @@ class PersistentManager:
             self._allocations.append(allocation)
         return allocation
 
+    def _acquire_submission_slot(self) -> None:
+        limiter = self._limiter
+        if limiter is None:
+            return
+        while True:
+            delay = limiter.delay()
+            if delay <= 0:
+                limiter.record()
+                return
+            time_sleep(delay)
+
     def _discard_unused_allocation(self, allocation: PersistentAllocation) -> None:
+        remove = False
         with self._lock:
             if allocation.current is None and not allocation.submitted:
                 allocation.closed = True
-            if allocation in self._allocations and allocation.closed:
-                self._allocations.remove(allocation)
-        slurm_api._remove_directory(allocation.directory)  # noqa: SLF001
+                remove = True
+                if allocation in self._allocations:
+                    self._allocations.remove(allocation)
+        if remove:
+            slurm_api._remove_directory(allocation.directory)  # noqa: SLF001
 
     def _submit_allocation(
         self, allocation: PersistentAllocation
@@ -403,18 +470,24 @@ class PersistentManager:
     def _assign(
         self, allocation: PersistentAllocation, job: slurm_api.SlurmJob
     ) -> None:
-        if allocation.closed or allocation.current is not None:
-            msg = "Slurm allocation is not idle."
-            raise RuntimeError(msg)
-        assignment = {
-            "task": job.directory.name,
-            "created_at": time(),
-        }
-        _write_json(
-            allocation.directory / "inbox" / f"{job.directory.name}.json",
-            assignment,
-        )
         with self._lock:
+            if (
+                allocation.closed
+                or allocation.retired
+                or not allocation.submitted
+                or allocation.current is not None
+                or _stopped_state(allocation.directory)[0] != "missing"
+            ):
+                msg = "Slurm allocation is not idle."
+                raise RuntimeError(msg)
+            assignment = {
+                "task": job.directory.name,
+                "created_at": time(),
+            }
+            _write_json(
+                allocation.directory / "inbox" / f"{job.directory.name}.json",
+                assignment,
+            )
             allocation.current = job
             job.number = allocation.number or 0
             job.record_state(allocation_id=allocation.number, state="QUEUED")
@@ -455,24 +528,34 @@ class PersistentManager:
                 self._refresh_task(allocation, current)
                 current = allocation.current
             now = slurm_api.monotonic()
-            if state == "COMPLETED":
-                allocation_job.completed = True
-                if current is not None:
-                    self._fail_task(
-                        allocation,
-                        current,
-                        f"Slurm allocation {allocation.number} "
-                        "COMPLETED without a result",
-                        unknown=False,
-                    )
-                _, teardown_errors = _stopped_errors(allocation.directory)
-                self._close_stopped_allocation(allocation, None, teardown_errors)
-                return
+            stopped_status, teardown_errors, stopped_diagnostic = _stopped_state(
+                allocation.directory
+            )
+            if (
+                stopped_status == "invalid"
+                and allocation.stopped_marker_error != stopped_diagnostic
+            ):
+                allocation.stopped_marker_error = stopped_diagnostic
+                logging.getLogger(__name__).warning(
+                    "Ignoring invalid stopped marker for Slurm allocation %s: %s",
+                    allocation.number or allocation.name,
+                    stopped_diagnostic,
+                )
+            stopped_valid = stopped_status == "valid"
             if state in slurm_api._FAILURES:  # noqa: SLF001
                 if current is not None:
-                    if current.requested and state == "CANCELLED":
-                        current.record_state(state="CANCELLED")
-                        current.update("CANCELLED", grace)
+                    if state == "CANCELLED":
+                        if current.requested:
+                            current.record_state(state="CANCELLED")
+                            current.update("CANCELLED", grace)
+                        else:
+                            self._fail_task(
+                                allocation,
+                                current,
+                                f"Slurm allocation {allocation.number} "
+                                "was cancelled externally",
+                                unknown=True,
+                            )
                     else:
                         self._fail_task(
                             allocation,
@@ -486,11 +569,34 @@ class PersistentManager:
                     record_state=state,
                 )
                 return
+            terminal = (
+                state == "COMPLETED"
+                or (state is None and allocation_job.completed)
+                or stopped_valid
+            )
+            if terminal:
+                if state == "COMPLETED" or stopped_valid:
+                    allocation_job.completed = True
+                if allocation.completed_since is None:
+                    allocation.completed_since = now
+                if current is not None:
+                    if now - allocation.completed_since < grace:
+                        return
+                    reason = (
+                        f"Slurm allocation {allocation.number} "
+                        "COMPLETED without a result"
+                        if state == "COMPLETED"
+                        else "Slurm worker stopped without a result"
+                    )
+                    self._fail_task(allocation, current, reason, unknown=False)
+                self._close_stopped_allocation(
+                    allocation,
+                    teardown_errors,
+                    stopped_status,
+                    stopped_diagnostic,
+                )
+                return
             if state is None:
-                stopped, teardown_errors = _stopped_errors(allocation.directory)
-                if stopped:
-                    self._close_stopped_allocation(allocation, current, teardown_errors)
-                    return
                 if allocation_job.missing_since is None:
                     allocation_job.missing_since = now
                 if now - allocation_job.missing_since >= grace:
@@ -509,34 +615,43 @@ class PersistentManager:
                     )
                 return
             allocation_job.missing_since = None
-            stopped, teardown_errors = _stopped_errors(allocation.directory)
-            if stopped:
-                self._close_stopped_allocation(allocation, current, teardown_errors)
 
     def _close_stopped_allocation(
         self,
         allocation: PersistentAllocation,
-        current: slurm_api.SlurmJob | None,
         teardown_errors: list[str],
+        stopped_status: str,
+        stopped_diagnostic: str | None,
     ) -> None:
-        if current is not None:
-            self._fail_task(
+        if stopped_status == "valid":
+            if teardown_errors:
+                logging.getLogger(__name__).warning(
+                    "Slurm allocation %s worker session teardown failed: %s",
+                    allocation.number,
+                    "; ".join(teardown_errors),
+                )
+            self._close_allocation(
                 allocation,
-                current,
-                "Slurm worker stopped without a result",
-                unknown=False,
+                clean=not teardown_errors,
+                record_state="COMPLETED",
+                error="worker session teardown failed" if teardown_errors else None,
             )
-        if teardown_errors:
-            logging.getLogger(__name__).warning(
-                "Slurm allocation %s worker session teardown failed: %s",
-                allocation.number,
-                "; ".join(teardown_errors),
-            )
+            return
+        error = (
+            "missing valid stopped marker"
+            if stopped_status == "missing"
+            else f"invalid stopped marker: {stopped_diagnostic}"
+        )
+        logging.getLogger(__name__).warning(
+            "Preserving Slurm allocation %s diagnostics: %s",
+            allocation.number or allocation.name,
+            error,
+        )
         self._close_allocation(
             allocation,
-            clean=not teardown_errors,
+            clean=False,
             record_state="COMPLETED",
-            error="worker session teardown failed" if teardown_errors else None,
+            error=error,
         )
 
     def _refresh_task(
@@ -658,21 +773,30 @@ class PersistentManager:
                         "Cannot write stop marker for Slurm allocation %s",
                         allocation.directory,
                     )
-            deadline = system_monotonic() + _STOP_TIMEOUT
+            deadline = system_monotonic() + self.teardown_timeout
             while system_monotonic() < deadline:
                 if all(
-                    _stopped_errors(allocation.directory)[0] or allocation.job is None
+                    allocation.job is None
+                    or _stopped_state(allocation.directory)[0] == "valid"
+                    or not (
+                        _worker_teardown_active(allocation.directory)
+                        or _worker_heartbeat_fresh(allocation.directory)
+                    )
                     for allocation in allocations
                 ):
                     break
-                time_sleep(0.02)
+                time_sleep(min(0.02, max(0.0, deadline - system_monotonic())))
             for allocation in allocations:
                 self._close_after_shutdown(allocation)
             with self._lock:
                 self._allocations.clear()
 
-    def _close_after_shutdown(self, allocation: PersistentAllocation) -> None:
-        stopped, teardown_errors = _stopped_errors(allocation.directory)
+    def _close_after_shutdown(  # noqa: C901
+        self, allocation: PersistentAllocation
+    ) -> None:
+        stopped_status, teardown_errors, stopped_diagnostic = _stopped_state(
+            allocation.directory
+        )
         with self._lock:
             if allocation.closed:
                 return
@@ -684,10 +808,27 @@ class PersistentManager:
                     "Slurm allocation closed before task finished",
                     unknown=True,
                 )
-            if stopped and not had_task:
-                self._close_stopped_allocation(allocation, None, teardown_errors)
+            if stopped_status == "valid" and not had_task:
+                self._close_stopped_allocation(
+                    allocation, teardown_errors, stopped_status, stopped_diagnostic
+                )
                 return
             job = allocation.job
+            if _worker_teardown_active(allocation.directory) or _worker_heartbeat_fresh(
+                allocation.directory
+            ):
+                logging.getLogger(__name__).warning(
+                    "Leaving Slurm allocation %s running to finish worker teardown.",
+                    allocation.number or allocation.name,
+                )
+                if job is not None:
+                    job.closed = True
+                    with slurm_api._RPC:  # noqa: SLF001
+                        current = self.backend.monitor.jobs.get(job.identity)
+                        if current is not None and current[0] is job:
+                            del self.backend.monitor.jobs[job.identity]
+                allocation.closed = True
+                return
             if job is not None:
                 with slurm_api._RPC:  # noqa: SLF001
                     try:

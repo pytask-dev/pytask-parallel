@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
+from typing import cast
 from unittest.mock import Mock
 
 import cloudpickle
@@ -589,6 +590,8 @@ def test_submission_settings_validation(tmp_path):
         {"array_size": True},
         {"batch_window": -1},
         {"batch_window": float("nan")},
+        {"array_size": 1, "batch_window": 0.1},
+        {"batch_window": 0},
         {"array_concurrency": 0},
         {"array_concurrency": 1},
         {"max_submissions": 0},
@@ -597,7 +600,14 @@ def test_submission_settings_validation(tmp_path):
         {"max_pending_arrays": 0},
         {"allocation": "unknown"},
         {"max_tasks_per_allocation": 0},
+        {"max_tasks_per_allocation": 2},
+        {"allocation": "per_task", "allocation_idle_timeout": 60},
+        {"allocation": "per_task", "allocation_teardown_timeout": 5},
         {"allocation_idle_timeout": 0},
+        {"allocation_teardown_timeout": 0},
+        {"allocation_teardown_timeout": -1},
+        {"allocation_teardown_timeout": float("nan")},
+        {"allocation_teardown_timeout": True},
         {"reconcile": "unknown"},
         {"array_size": 2, "allocation": "persistent"},
     ]
@@ -821,4 +831,163 @@ def test_cancel_during_async_submission_holds_capacity_then_cancels(tmp_path):
         assert job.cancelled()
     finally:
         release.set()
+        backend.shutdown()
+
+
+def test_persistent_options_forward_teardown_timeout(tmp_path, monkeypatch):
+    from pytask_parallel import adapters  # noqa: PLC0415
+
+    check = Mock()
+    monkeypatch.setattr(adapters, "check_previous_jobs", check)
+    session = Mock(config={"root": tmp_path})
+    executor = adapters.create_slurm_executor(
+        session,
+        worker=Mock(),
+        work_dir="jobs",
+        allocation="persistent",
+        max_tasks_per_allocation=5,
+        allocation_idle_timeout=12,
+        allocation_teardown_timeout=3,
+    )
+    backend = executor.backend.worker_backend
+    assert isinstance(backend, SlurmBackend)
+    try:
+        assert backend.max_tasks_per_allocation == 5
+        assert backend.allocation_idle_timeout == 12
+        assert backend.allocation_teardown_timeout == 3
+    finally:
+        backend.shutdown()
+        adapters.pytask_unconfigure(session)
+
+
+def test_closed_submission_manager_removes_staged_payload(tmp_path):
+    client = Mock()
+    _monitor, backend = _backend(tmp_path, client, array_size=2, batch_window=1.0)
+    backend.shutdown()
+    before = set(tmp_path.iterdir())
+    task = _task(tmp_path, "closed")
+    with pytest.raises(RuntimeError, match="closed Slurm executor"):
+        backend.submit(task, task)
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_cancel_sending_job_checks_state_under_condition_lock(tmp_path):
+    manager = slurm._SubmissionManager(  # noqa: SLF001
+        Mock(),
+        array_size=2,
+        batch_window=1.0,
+        array_concurrency=None,
+        max_pending_arrays=None,
+        limiter=SubmissionLimiter(),
+    )
+    job = slurm.SlurmJob(Mock(), 0, tmp_path / "job")
+    job.record = {"name": "ours", "state": "SUBMITTED"}
+    lock_owned: list[bool] = []
+
+    class SendingGroup:
+        def __init__(self) -> None:
+            self.key = ("same",)
+            self.jobs = [job]
+
+        @property
+        def sending(self) -> bool:
+            condition = cast("Any", manager.condition)
+            lock_owned.append(condition._is_owned())  # noqa: SLF001
+            return True
+
+    job._batch_group = SendingGroup()  # noqa: SLF001
+    job.batcher = manager
+    job.submitted = False
+    assert manager.cancel_job(job) is False
+    assert lock_owned == [True]
+    assert job.requested
+    assert list(job._batch_group.jobs) == [job]  # noqa: SLF001
+
+
+def test_cancel_during_send_group_preserves_snapshot_and_payload(tmp_path, monkeypatch):
+    client = Mock()
+    submitted: list[dict] = []
+    _submitter(client, submitted)
+    monitor, backend = _backend(tmp_path, client, array_size=2, batch_window=10.0)
+    send_started = Event()
+    release_send = Event()
+    captured: list[Any] = []
+    original_send = backend._send_group  # noqa: SLF001
+
+    def paused_send(jobs):
+        captured.append(jobs)
+        send_started.set()
+        assert release_send.wait(5)
+        return original_send(jobs)
+
+    monkeypatch.setattr(backend, "_send_group", paused_send)
+    try:
+        tasks = [_task(tmp_path, "a"), _task(tmp_path, "b")]
+        jobs = [backend.submit(task, task) for task in tasks]
+        assert send_started.wait(5)
+        group = jobs[0]._batch_group  # noqa: SLF001
+        assert group is jobs[1]._batch_group  # noqa: SLF001
+        assert group.sending
+        assert isinstance(captured[0], tuple)
+        snapshot = list(captured[0])
+        assert snapshot == list(group.jobs) == jobs
+        paths = [job.directory for job in jobs]
+        assert all((path / "input").exists() for path in paths)
+        assert not jobs[0].cancel()
+        assert jobs[0].requested
+        assert list(group.jobs) == snapshot
+        assert captured[0] == tuple(snapshot)
+        assert all((path / "input").exists() for path in paths)
+        release_send.set()
+        _wait_until(lambda: all(job.number == 100 for job in jobs))
+        client.Jobs.load.return_value = _rows_for(
+            jobs,
+            {id(jobs[0]): "CANCELLED", id(jobs[1]): "CANCELLED"},
+        )
+        monitor.poll()
+        assert jobs[0].cancelled()
+    finally:
+        release_send.set()
+        backend.shutdown()
+
+
+def test_array_accounting_failure_does_not_poison_healthy_sibling(
+    tmp_path, monkeypatch
+):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    client, db = Mock(), Mock()
+    submitted: list[dict] = []
+    _submitter(client, submitted)
+    monitor, backend = _backend(
+        tmp_path, client, accounting=True, array_size=2, batch_window=10.0
+    )
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    try:
+        tasks = [_task(tmp_path, f"a{index}") for index in range(2)]
+        jobs = [backend.submit(task, task) for task in tasks]
+        backend.flush()
+        client.Jobs.load.return_value = _rows_for(jobs[:1], {id(jobs[0]): "RUNNING"})
+        db.Jobs.load.side_effect = RuntimeError("accounting down")
+        monitor.poll()
+        assert not jobs[0].done()
+        assert jobs[0].record["state"] == "RUNNING"
+        assert jobs[0].identity in backend.running_ids
+        assert jobs[1].outage_since == 100.0
+        assert not jobs[1].done()
+        _write_result(jobs[1].directory, "recovered")
+        db.Jobs.load.side_effect = None
+        db.Jobs.load.return_value = {
+            f"{jobs[0].number}_2": SimpleNamespace(
+                name=jobs[1].record["name"],
+                state="COMPLETED",
+                array_id=jobs[0].number,
+                array_task_id=2,
+            )
+        }
+        clock[0] = 105.0
+        monitor.poll()
+        assert not jobs[0].done()
+        assert jobs[1].result(timeout=0).stdout == "recovered"
+    finally:
         backend.shutdown()

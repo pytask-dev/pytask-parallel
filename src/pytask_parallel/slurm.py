@@ -419,15 +419,17 @@ def _ensure_private_directory(directory: Path) -> None:
     validate_work_dir(directory)
 
 
-def _remove_directory(directory: Path) -> None:
+def _remove_directory(directory: Path) -> bool:
     try:
         shutil.rmtree(directory)
     except FileNotFoundError:
-        return
+        return True
     except OSError as error:
         logging.getLogger(__name__).warning(
             "Cannot remove Slurm job directory %s: %s", directory, error
         )
+        return False
+    return True
 
 
 def _record_created_at(record: dict[str, Any], path: Path) -> float:
@@ -1843,16 +1845,15 @@ class _SubmissionManager:
 
     def cancel_job(self, job: SlurmJob) -> bool:
         """Cancel before the sbatch call, or defer while submission is in flight."""
-        group = getattr(job, "_batch_group", None)
-        if group is not None and group.sending:
-            with self.condition:
+        with self.condition:
+            group = getattr(job, "_batch_group", None)
+            if group is not None and group.sending:
                 job.requested = True
                 if job.cancel_since is None:
                     job.cancel_since = monotonic()
                 job.report_state("CANCELLING")
-            return False
-        if group is not None:
-            with self.condition:
+                return False
+            if group is not None:
                 if job in group.jobs:
                     group.jobs.remove(job)
                 if not group.jobs:
@@ -1863,10 +1864,6 @@ class _SubmissionManager:
             job.requested = True
             if job.cancel_since is None:
                 job.cancel_since = monotonic()
-            _remove_directory(job.directory)
-            self._cancel_before_submit(job)
-            return True
-        job.requested = True
         _remove_directory(job.directory)
         self._cancel_before_submit(job)
         return True
@@ -1982,7 +1979,7 @@ class _SubmissionManager:
                 continue
             if group is None:
                 continue
-            jobs = group.jobs
+            jobs = tuple(group.jobs)
             try:
                 outcome = self.backend._send_group(jobs)  # noqa: SLF001
             except Exception:
@@ -2077,6 +2074,7 @@ class SlurmBackend:
         allocation: str = "per_task",
         max_tasks_per_allocation: int | None = None,
         allocation_idle_timeout: float = 300.0,
+        allocation_teardown_timeout: float = 10.0,
     ) -> None:
         self.accounting = accounting
         self.report_progress = report_progress
@@ -2103,9 +2101,15 @@ class SlurmBackend:
         self.allocation = allocation
         self.max_tasks_per_allocation = max_tasks_per_allocation
         self.allocation_idle_timeout = allocation_idle_timeout
+        self.allocation_teardown_timeout = allocation_teardown_timeout
         self._submission_uncertain: str | None = None
         self._manager: _SubmissionManager | None = None
         self._persistent: Any = None
+        limiter = SubmissionLimiter(
+            max_submissions=max_submissions,
+            window=submission_window,
+            min_interval=min_submission_interval,
+        )
         if allocation == "persistent":
             import pytask_parallel.slurm_persistent as persistent  # noqa: PLC0415
 
@@ -2113,15 +2117,12 @@ class SlurmBackend:
                 self,
                 max_tasks=max_tasks_per_allocation,
                 idle_timeout=allocation_idle_timeout,
+                teardown_timeout=allocation_teardown_timeout,
+                limiter=limiter,
             )
         elif (
             array_size > 1 or max_submissions is not None or min_submission_interval > 0
         ):
-            limiter = SubmissionLimiter(
-                max_submissions=max_submissions,
-                window=submission_window,
-                min_interval=min_submission_interval,
-            )
             self._manager = _SubmissionManager(
                 self,
                 array_size=array_size,
@@ -2234,7 +2235,11 @@ class SlurmBackend:
                 key=key,
             )
             job = self._new_job(directory, publish)
-            self._manager.submit(job, staged)
+            try:
+                self._manager.submit(job, staged)
+            except BaseException:
+                _remove_directory(directory)
+                raise
             return job
         name = _make_job_name(directory.name, task.name)
         record = {
@@ -2298,7 +2303,7 @@ class SlurmBackend:
             else:
                 job.set_exception(error)
 
-    def _send_group(self, jobs: list[SlurmJob]) -> str:  # noqa: C901, PLR0912, PLR0915
+    def _send_group(self, jobs: Sequence[SlurmJob]) -> str:  # noqa: C901, PLR0912, PLR0915
         """Submit one ordinary job or one array job and settle its futures."""
         self._submission_uncertain = None
         jobs = [job for job in jobs if not job.done()]

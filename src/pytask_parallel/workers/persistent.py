@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import sys
 import time
 import traceback
@@ -21,6 +22,10 @@ from tempfile import NamedTemporaryFile
 from threading import Event
 from threading import Lock
 from threading import Thread
+from threading import current_thread
+from threading import main_thread
+from typing import TYPE_CHECKING
+from typing import Any
 from typing import TypeGuard
 
 import cloudpickle
@@ -31,6 +36,9 @@ from pytask_parallel.workers.bootstrap import initialize_worker
 from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.process import publish_result
 from pytask_parallel.workers.session import close_worker_sessions
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -109,16 +117,16 @@ class _State:
             self._data.update(fields)
             self._data["heartbeat"] = time.time()
             data = dict(self._data)
-        with contextlib.suppress(OSError):
-            _write_json(self.directory / "state.json", data)
+            with contextlib.suppress(OSError):
+                _write_json(self.directory / "state.json", data)
 
     def _heartbeat(self) -> None:
         while not self._stop.wait(1.0):
             with self._lock:
                 self._data["heartbeat"] = time.time()
                 data = dict(self._data)
-            with contextlib.suppress(OSError):
-                _write_json(self.directory / "state.json", data)
+                with contextlib.suppress(OSError):
+                    _write_json(self.directory / "state.json", data)
 
     def close(self) -> None:
         self._stop.set()
@@ -143,6 +151,42 @@ def _read_config(directory: Path) -> dict[str, object]:
     except (OSError, UnicodeDecodeError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _stop_signal_handler(
+    stop_requested: Event, closing: list[bool]
+) -> Callable[[int, object], None]:
+    def handler(signum: int, frame: object) -> None:
+        del signum, frame
+        if closing[0] or stop_requested.is_set():
+            return
+        stop_requested.set()
+        raise KeyboardInterrupt
+
+    return handler
+
+
+def _install_stop_handlers(
+    stop_requested: Event, closing: list[bool]
+) -> list[tuple[int, Any]]:
+    if os.name != "posix" or current_thread() is not main_thread():
+        return []
+    installed: list[tuple[int, Any]] = []
+    handler = _stop_signal_handler(stop_requested, closing)
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous = signal.getsignal(signum)
+            signal.signal(signum, handler)  # type: ignore[arg-type]
+        except (OSError, ValueError):
+            continue
+        installed.append((signum, previous))
+    return installed
+
+
+def _restore_stop_handlers(installed: list[tuple[int, Any]]) -> None:
+    for signum, previous in installed:
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            signal.signal(signum, previous)
 
 
 def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0915
@@ -171,11 +215,17 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
     stop_file.parent.mkdir(parents=True, exist_ok=True)
     state = _State(allocation)
     state.start()
+    stop_requested = Event()
+    closing = [False]
+    previous_handlers = _install_stop_handlers(stop_requested, closing)
     completed = 0
     reason = "stopped"
     last_activity = time.monotonic()
     try:
         while True:
+            if stop_requested.is_set():
+                reason = "signal"
+                break
             if stop_file.exists():
                 reason = "stopped"
                 break
@@ -271,7 +321,10 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
                 reason = "idle_timeout"
                 break
             time.sleep(poll_interval)
+    except KeyboardInterrupt:
+        reason = "signal"
     finally:
+        closing[0] = True
         state.update(state="stopping", current_task=None, tasks_completed=completed)
         try:
             session_errors = close_worker_sessions(runtime_id=bootstrap.runtime_id)
@@ -316,6 +369,7 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
                 "teardown_errors": formatted_errors,
             },
         )
+        _restore_stop_handlers(previous_handlers)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -30,6 +31,12 @@ def _result(text: str = "ok") -> TaskResult:
     )
 
 
+def _prepare_work_dir(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        work_dir.chmod(0o700)
+
+
 def _job_dir(  # noqa: PLR0913
     work_dir: Path,
     folder: str,
@@ -44,8 +51,11 @@ def _job_dir(  # noqa: PLR0913
     result: bytes | None = None,
     kind: str | None = None,
 ) -> Path:
+    _prepare_work_dir(work_dir)
     directory = work_dir / folder
-    directory.mkdir(parents=True)
+    directory.mkdir(mode=0o700)
+    if os.name == "posix":
+        directory.chmod(0o700)
     record = {
         "name": name or folder,
         "task": task,
@@ -75,8 +85,11 @@ def _task_dir(  # noqa: PLR0913
     state: str = "QUEUED",
     result: bytes | None = None,
 ) -> Path:
+    _prepare_work_dir(work_dir)
     directory = work_dir / folder
-    directory.mkdir(parents=True)
+    directory.mkdir(mode=0o700)
+    if os.name == "posix":
+        directory.chmod(0o700)
     record = {
         "name": name or folder,
         "task": folder,
@@ -851,7 +864,7 @@ def test_symlinked_child_is_not_cancelled_or_cleaned(tmp_path):
     if os.name != "posix":
         pytest.skip("Requires POSIX symlink support")
     work_dir = tmp_path / "jobs"
-    work_dir.mkdir()
+    _prepare_work_dir(work_dir)
     target = tmp_path / "outside"
     target.mkdir()
     (target / "job.json").write_text(
@@ -865,3 +878,106 @@ def test_symlinked_child_is_not_cancelled_or_cleaned(tmp_path):
     assert item["owns_record"] is False
     assert target.exists()
     assert (target / "job.json").exists()
+
+
+def _admin_entries(work_dir: Path):
+    client = Mock()
+    return (
+        client,
+        [
+            lambda: slurm_admin.inspect_jobs(work_dir, client=client),
+            lambda: slurm_admin.reconcile_jobs(work_dir, action="clean", client=client),
+            lambda: slurm_admin.cancel_jobs(
+                work_dir, ["anything"], client=client, yes=True
+            ),
+        ],
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlink support")
+def test_admin_entries_reject_symlinked_work_dir(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "jobs"
+    link.symlink_to(real, target_is_directory=True)
+    client, entries = _admin_entries(link)
+    for entry in entries:
+        with pytest.raises(RuntimeError, match="symlink"):
+            entry()
+    client.Jobs.load.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlink support")
+def test_admin_entries_reject_symlinked_work_dir_ancestor(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "parent"
+    link.symlink_to(real, target_is_directory=True)
+    client, entries = _admin_entries(tmp_path / "parent" / "jobs")
+    for entry in entries:
+        with pytest.raises(RuntimeError, match="symlink"):
+            entry()
+    client.Jobs.load.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
+def test_admin_entries_reject_insecure_work_dir(tmp_path):
+    work_dir = tmp_path / "jobs"
+    work_dir.mkdir(mode=0o700)
+    work_dir.chmod(0o777)
+    client, entries = _admin_entries(work_dir)
+    for entry in entries:
+        with pytest.raises(RuntimeError, match="group or world accessible"):
+            entry()
+    client.Jobs.load.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
+def test_admin_entries_reject_insecure_work_dir_ancestor(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    work_dir = shared / "jobs"
+    work_dir.mkdir(mode=0o700)
+    work_dir.chmod(0o700)
+    client, entries = _admin_entries(work_dir)
+    for entry in entries:
+        with pytest.raises(RuntimeError, match=r"ancestor.*group or world writable"):
+            entry()
+    client.Jobs.load.assert_not_called()
+
+
+def test_inspect_accounting_fallback_matches_number_and_name(tmp_path, monkeypatch):
+    work_dir = tmp_path / "jobs"
+    _job_dir(work_dir, "first", name="same", number=10, state="SUBMITTING")
+    _job_dir(work_dir, "second", name="same", number=20, state="SUBMITTING")
+    client, db = Mock(), Mock()
+    client.Jobs.load.return_value = {}
+    db.Jobs.load.return_value = {
+        20: SimpleNamespace(name="same", state="FAILED"),
+        10: SimpleNamespace(name="same", state="COMPLETED"),
+    }
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
+    items = _by_folder(report)
+    assert items["first"]["controller_state"] == "COMPLETED"
+    assert items["second"]["controller_state"] == "FAILED"
+    assert items["first"]["classification"] == "terminal_without_result"
+    assert items["second"]["classification"] == "terminal_without_result"
+
+
+def test_reconcile_cleanup_failure_reports_error_and_preserves(
+    tmp_path, monkeypatch, caplog
+):
+    work_dir = tmp_path / "jobs"
+    safe = _job_dir(work_dir, "safe", state="FAILED")
+    monkeypatch.setattr(
+        slurm.shutil, "rmtree", Mock(side_effect=OSError("busy filesystem"))
+    )
+    with caplog.at_level(logging.WARNING):
+        report = slurm_admin.reconcile_jobs(work_dir, action="clean")
+    item = _by_folder(report)["safe"]
+    assert item["applied"] == "error"
+    assert any("directory removal failed" in text for text in item["diagnostics"])
+    assert safe.exists()
+    assert "Cannot remove Slurm job directory" in caplog.text

@@ -711,6 +711,63 @@ class SlurmJob(Future[TaskResult]):
         with _RPC, self._lock:
             self._attempt_cancel()
 
+    def cancel_snapshot_request(self) -> tuple[int, str | None] | None:
+        """Return lookup fields while cancellation still needs confirmation."""
+        with self._lock:
+            if (
+                self.cancel_sent
+                or self.cancel_blocked
+                or not self.requested
+                or self.done()
+                or self.completed
+            ):
+                return None
+            return self.number, self.record.get("name")
+
+    def cancel_snapshot_ready(
+        self,
+        number: int,
+        expected: str | None,
+        row: object | None,
+        error: Exception | None,
+    ) -> bool:
+        """Validate one batched controller row before issuing scancel."""
+        del number
+        with self._lock:
+            if (
+                self.cancel_sent
+                or self.cancel_blocked
+                or not self.requested
+                or self.done()
+                or self.completed
+            ):
+                return False
+            if error is not None:
+                self.cancel_error = str(error)
+                return False
+            if row is None:
+                self.cancel_error = "job record not found"
+                return False
+            if expected and not _same_job_name(expected, getattr(row, "name", None)):
+                self.cancel_blocked = True
+                self.cancel_error = f"job no longer matches {expected!r}"
+                return False
+            state = getattr(row, "state", None)
+            if state in _TERMINAL:
+                self.cancel_blocked = True
+                self.cancel_error = f"job is already {state}"
+                return False
+            return True
+
+    def cancel_snapshot_mark(self, error: Exception | None = None) -> None:
+        """Record the outcome of one batched scancel call."""
+        with self._lock:
+            if error is None:
+                self.cancel_sent = True
+                self.cancel_error = None
+            else:
+                self.cancel_error = str(error)
+
     def is_completed(self) -> bool:
         """Report whether the controller reported completion."""
         with self._lock:
@@ -1028,12 +1085,52 @@ class SlurmMonitor:
                 if self.jobs.get(key, (None,))[0] is job:
                     del self.jobs[key]
 
+    def _retry_cancellations(  # noqa: C901
+        self, pending: dict[int | str, tuple[SlurmJob, float]]
+    ) -> None:
+        if self.stop.is_set():
+            return
+        requests: list[tuple[SlurmJob, int, str | None]] = []
+        for job, _ in pending.values():
+            request = job.cancel_snapshot_request()
+            if request is not None:
+                requests.append((job, request[0], request[1]))
+        if not requests:
+            return
+        with _RPC:
+            if self.stop.is_set():
+                return
+            try:
+                snapshot = self.client.Jobs.load(
+                    ids=sorted({number for _, number, _ in requests})
+                )
+            except Exception as error:  # noqa: BLE001
+                for job, _, _ in requests:
+                    job.cancel_snapshot_mark(error=error)
+                return
+            for job, number, expected in requests:
+                if self.stop.is_set():
+                    return
+                if not job.cancel_snapshot_ready(
+                    number, expected, snapshot.get(number), None
+                ):
+                    continue
+                try:
+                    self.client.Job(number).cancel()
+                except Exception as error:  # noqa: BLE001
+                    job.cancel_snapshot_mark(error=error)
+                else:
+                    job.cancel_snapshot_mark()
+
     def poll(self) -> None:
         """Read native state under the RPC lock, then handle files outside it."""
+        if self.stop.is_set():
+            return
         with _RPC:
             pending = self.jobs.copy()
-        for job, _ in pending.values():
-            job.retry_cancel()
+        self._retry_cancellations(pending)
+        if self.stop.is_set():
+            return
         active = [key for key, (job, _) in pending.items() if not job.is_completed()]
         with _RPC:
             observation = self._cached_controller_states(pending, active)

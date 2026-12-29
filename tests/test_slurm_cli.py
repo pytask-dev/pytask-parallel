@@ -285,6 +285,51 @@ def test_cli_submit_classification_ignores_command_path_and_unknown_errors(tmp_p
     assert not isinstance(caught.value, SlurmSubmissionError)
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "sbatch: error: Access/permission denied for job submission",
+        (
+            "sbatch: error: Batch job submission failed: "
+            "Job violates accounting/QOS policy"
+        ),
+        "sbatch: error: Batch job submission failed: site policy rejected the job",
+        "sbatch: error: Batch job submission failed: Invalid account or partition",
+    ],
+)
+def test_cli_submit_classifies_permanent_failures_as_definite(tmp_path, stderr):
+    rejected = SimpleNamespace(returncode=1, stdout="", stderr=stderr)
+    client = SlurmCLI(runner=Runner(rejected))
+    with pytest.raises(SlurmSubmissionError):
+        client.JobSubmitDescription(
+            name="example",
+            script="#!/bin/sh\n",
+            working_directory=str(tmp_path),
+            standard_output=str(tmp_path / "job.log"),
+        ).submit()
+
+
+def test_cli_submit_keeps_ambiguous_network_failures_uncertain(tmp_path):
+    for stderr in (
+        (
+            "sbatch: error: Batch job submission failed: "
+            "Socket timed out on send/recv operation"
+        ),
+        "sbatch: error: Batch job submission failed: Error in RPC",
+    ):
+        client = SlurmCLI(
+            runner=Runner(SimpleNamespace(returncode=1, stdout="", stderr=stderr))
+        )
+        with pytest.raises(SlurmCommandError) as caught:
+            client.JobSubmitDescription(
+                name="example",
+                script="#!/bin/sh\n",
+                working_directory=str(tmp_path),
+                standard_output=str(tmp_path / "job.log"),
+            ).submit()
+        assert not isinstance(caught.value, SlurmSubmissionError)
+
+
 def test_cli_submit_invalid_response(tmp_path):
     client = SlurmCLI(runner=Runner("not-an-id\n"))
     with pytest.raises(SlurmCommandError, match="Invalid sbatch response"):

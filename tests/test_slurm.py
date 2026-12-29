@@ -201,6 +201,36 @@ def test_cancel_retries_after_controller_recovers(tmp_path, failure):
     client.Job.return_value.cancel.assert_called_once_with()
 
 
+def test_monitor_poll_batches_cancel_lookups_and_stops_on_shutdown(tmp_path):
+    client = Mock()
+    client.Jobs.load.return_value = {
+        number: SimpleNamespace(name=f"job{number}", state="RUNNING")
+        for number in (1, 2, 3)
+    }
+    monitor = slurm.SlurmMonitor(1, status_interval=60)
+    monitor.client = client
+    for number in (1, 2, 3):
+        job = SlurmJob(client, number, tmp_path / f"job{number}")
+        job.record = {"name": f"job{number}"}
+        job.running_ids = set()
+        job.requested = True
+        job.cancel_since = 0.0
+        monitor.jobs[f"job{number}"] = (job, 30)
+
+    monitor._retry_cancellations(monitor.jobs)  # noqa: SLF001
+    assert client.Job.load.call_count == 0
+    assert client.Jobs.load.call_count == 1
+    assert client.Jobs.load.call_args.kwargs["ids"] == [1, 2, 3]
+    assert client.Job.call_count == 3
+    assert all(job.cancel_sent for job, _ in monitor.jobs.values())
+
+    shutdown_client = Mock()
+    monitor.client = shutdown_client
+    monitor.stop.set()
+    monitor._retry_cancellations(monitor.jobs)  # noqa: SLF001
+    shutdown_client.Jobs.load.assert_not_called()
+
+
 def test_cancel_timeout_fails_unknown(tmp_path, monkeypatch):
     client = Mock()
     client.Job.load.return_value = SimpleNamespace(name="ours")

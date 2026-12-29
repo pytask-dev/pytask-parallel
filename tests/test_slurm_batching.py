@@ -644,8 +644,13 @@ def test_limiter_preserves_fifo_fairness_and_window_roll():
 def test_throttled_submissions_are_spaced_without_blocking_submit(tmp_path):
     client = Mock()
     submitted: list[tuple[dict, float]] = []
+    first_started = Event()
+    release_first = Event()
 
     def description(**kwargs):
+        if not submitted:
+            first_started.set()
+            assert release_first.wait(5)
         submitted.append((kwargs, time.monotonic()))
         number = 100 + len(submitted)
         return SimpleNamespace(submit=lambda: number)
@@ -658,14 +663,16 @@ def test_throttled_submissions_are_spaced_without_blocking_submit(tmp_path):
         min_submission_interval=0.05,
     )
     try:
-        started = time.monotonic()
         tasks = [_task(tmp_path, f"a{index}") for index in range(2)]
         jobs = [backend.submit(task, task) for task in tasks]
-        assert time.monotonic() - started < 0.04
+        assert first_started.wait(5)
+        assert len(jobs) == 2
+        release_first.set()
         _wait_until(lambda: len(submitted) == 2 and all(job.number for job in jobs))
         assert submitted[1][1] - submitted[0][1] >= 0.04
         assert all(job.number >= 101 for job in jobs)
     finally:
+        release_first.set()
         backend.shutdown()
 
 

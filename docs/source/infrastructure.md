@@ -19,7 +19,7 @@ The fixtures are intentionally deterministic and disposable:
 | Fixture                | Entry point                        | Default endpoint         | Primary use                                                |
 | ---------------------- | ---------------------------------- | ------------------------ | ---------------------------------------------------------- |
 | Docker Slurm cluster   | `infrastructure/slurm/manage.py`   | `pytask@127.0.0.1:22222` | `sbatch`, `squeue`, `sacct`, arrays, `scancel`, accounting |
-| WSL2 nonprivileged SSH | `infrastructure/wsl_ssh/manage.py` | `<user>@127.0.0.1:22223`  | Windows coordinator to Linux remote Python/uv/pixi tests   |
+| WSL2 nonprivileged SSH | `infrastructure/wsl_ssh/manage.py` | `<user>@127.0.0.1:22223` | Windows coordinator to Linux remote Python/uv/pixi tests   |
 
 ## Prerequisites
 
@@ -241,21 +241,21 @@ keys/endpoints), `PYTASK_WSL_STATE_DIR` (WSL state), `PYTASK_WSL_SSH_PORT`,
 The endpoint file defaults to `<state_root>/endpoints/ssh.json`. `endpoint --env`
 exports:
 
-| Variable                                                         | Meaning                                     |
-| ---------------------------------------------------------------- | ------------------------------------------- |
-| `PYTASK_LIVE_SSH`                                                | Set to `1` to opt into live SSH tests       |
-| `PYTASK_LIVE_SSH_HOST`                                           | Always `127.0.0.1`                          |
-| `PYTASK_LIVE_SSH_PORT`                                           | Windows loopback port (default `22223`)     |
-| `PYTASK_LIVE_SSH_USER`                                           | WSL user (defaults to current user)         |
-| `PYTASK_LIVE_SSH_KEY` / `PYTASK_LIVE_SSH_IDENTITY_FILE`          | Generated Windows client key                |
-| `PYTASK_LIVE_SSH_KNOWN_HOSTS`                                    | Pinned host-key `known_hosts` file          |
-| `PYTASK_LIVE_SSH_HOST_KEY_FINGERPRINT`                           | Host key SHA256 fingerprint                 |
-| `PYTASK_LIVE_SSH_WORKSPACE`                                      | Linux-native remote workspace               |
-| `PYTASK_LIVE_SSH_REMOTE_HOME`                                    | WSL home directory                          |
-| `PYTASK_LIVE_SSH_PYTHON_VERSION` / `PYTASK_LIVE_SSH_PYTHON_PATH` | Managed Python probe                        |
-| `PYTASK_LIVE_SSH_UV_PATH` / `PYTASK_LIVE_SSH_PIXI_PATH`          | User-local tooling paths                    |
-| `PYTASK_LIVE_SSH_PROVIDER` / `PYTASK_LIVE_SSH_DISTRO`            | `wsl2` / distro name                        |
-| `PYTASK_LIVE_SSH_ENDPOINT`                                       | Path to this JSON endpoint file             |
+| Variable                                                         | Meaning                                 |
+| ---------------------------------------------------------------- | --------------------------------------- |
+| `PYTASK_LIVE_SSH`                                                | Set to `1` to opt into live SSH tests   |
+| `PYTASK_LIVE_SSH_HOST`                                           | Always `127.0.0.1`                      |
+| `PYTASK_LIVE_SSH_PORT`                                           | Windows loopback port (default `22223`) |
+| `PYTASK_LIVE_SSH_USER`                                           | WSL user (defaults to current user)     |
+| `PYTASK_LIVE_SSH_KEY` / `PYTASK_LIVE_SSH_IDENTITY_FILE`          | Generated Windows client key            |
+| `PYTASK_LIVE_SSH_KNOWN_HOSTS`                                    | Pinned host-key `known_hosts` file      |
+| `PYTASK_LIVE_SSH_HOST_KEY_FINGERPRINT`                           | Host key SHA256 fingerprint             |
+| `PYTASK_LIVE_SSH_WORKSPACE`                                      | Linux-native remote workspace           |
+| `PYTASK_LIVE_SSH_REMOTE_HOME`                                    | WSL home directory                      |
+| `PYTASK_LIVE_SSH_PYTHON_VERSION` / `PYTASK_LIVE_SSH_PYTHON_PATH` | Managed Python probe                    |
+| `PYTASK_LIVE_SSH_UV_PATH` / `PYTASK_LIVE_SSH_PIXI_PATH`          | User-local tooling paths                |
+| `PYTASK_LIVE_SSH_PROVIDER` / `PYTASK_LIVE_SSH_DISTRO`            | `wsl2` / distro name                    |
+| `PYTASK_LIVE_SSH_ENDPOINT`                                       | Path to this JSON endpoint file         |
 
 The WSL fixture is Windows/WSL-specific; Linux CI runs the Slurm fixture and live tests
 that only need `PYTASK_LIVE_SLURM_*`, while WSL SSH tests skip clearly when
@@ -279,8 +279,8 @@ that only need `PYTASK_LIVE_SLURM_*`, while WSL SSH tests skip clearly when
   leaves the controller queue and its accounting record remains queryable through
   `sacct` with the original user, partition, and compute node;
 - live WSL SSH tests (marked `live`) covering identity, Linux-native workspace, pinned
-  host-key enforcement (a wrong `known_hosts` entry is rejected), Python >= 3.11,
-  `uv`, optional `pixi`, and workspace read/write cleanup.
+  host-key enforcement (a wrong `known_hosts` entry is rejected), Python >= 3.11, `uv`,
+  optional `pixi`, and workspace read/write cleanup.
 
 Default run (fixtures not required; live tests skip):
 

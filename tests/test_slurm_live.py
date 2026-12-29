@@ -257,7 +257,8 @@ def test_live_slurm_persistent_worker_session_lifecycle() -> None:
 
 
             @task
-            def task_b(produces=Path("b.txt")):
+            def task_b(a=Path("a.txt"), produces=Path("b.txt")):
+                del a
                 produces.write_text(f"{os.environ['SLURM_JOB_ID']}:{os.getpid()}")
             """,
         )

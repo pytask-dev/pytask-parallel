@@ -131,12 +131,12 @@ request. Configure the following optional settings directly on the executor.
   retried rather than treated as absent. A failed accounting query is recorded only for
   unresolved jobs; healthy jobs and array siblings with a known controller state keep
   their state and are not poisoned. Internal lookups query either IDs or names; when a
-  caller supplies both large lists, results are merged by job ID. Known IDs are
-  matched by ID and unique job name. Records without an ID are looked up by unique job
-  name and creation time. Slurm returns `Submit` timestamps in the cluster's local time
-  without an offset; run the coordinator with the same timezone when relying on idless
-  lookup. If accounting is unavailable the executor continues checking result files.
-  Leave it off on sites without slurmdbd.
+  caller supplies both large lists, results are merged by job ID. Known IDs are matched
+  by ID and unique job name. Records without an ID are looked up by unique job name and
+  creation time. Slurm returns `Submit` timestamps in the cluster's local time without
+  an offset; run the coordinator with the same timezone when relying on idless lookup.
+  If accounting is unavailable the executor continues checking result files. Leave it
+  off on sites without slurmdbd.
 - `export = ["PATH", "HOME", "LD_LIBRARY_PATH"]` forwards only the listed submission
   variables. Each must exist when a task is submitted. Inherited `SLURM_*` variables are
   excluded unless listed, while Slurm can add scheduler variables for the new job. The
@@ -279,8 +279,8 @@ allocation exit cleanly so resources are not held forever. Task results clean th
 directories as usual. A normal allocation stop removes its allocation directory only
 after a valid `stopped` marker confirms a clean stop with no worker session teardown
 errors; missing, malformed, symlinked or unreadable markers and teardown failures
-preserve the allocation directory and its diagnostics. Invalid markers never override
-an active controller state or authorize cleanup.
+preserve the allocation directory and its diagnostics. Invalid markers never override an
+active controller state or authorize cleanup.
 
 Each allocation worker keeps one reusable pytask `WorkerSession` per runtime ID and
 `TaskWorker` policy through the shared worker session cache. Worker setup hooks and
@@ -291,24 +291,24 @@ timeout, task limit, coordinator shutdown or CLI cancel), the worker closes its
 sessions, runs worker teardown hooks and unwinds resources in LIFO order. Teardown
 failures are logged and recorded in `state.json` (`session_teardown_errors`),
 `teardown.json` and the `stopped` marker (`teardown_errors`); the coordinator then
-preserves the allocation directory and marks its record with a teardown error instead
-of deleting diagnostics.
-A replacement allocation runs in a fresh worker process with a fresh session. Sessions
-are keyed by runtime ID and worker policy, and tasks whose bootstrap runtime differs
-from the allocation runtime fail before decoding. The allocation compatibility key
-also includes the bootstrap runtime ID, so tasks using a different provisioned runtime
-or snapshot start a separate allocation instead of reusing an incompatible worker.
-Short-lived per-task and array jobs keep the default one-shot session lifecycle.
+preserves the allocation directory and marks its record with a teardown error instead of
+deleting diagnostics. A replacement allocation runs in a fresh worker process with a
+fresh session. Sessions are keyed by runtime ID and worker policy, and tasks whose
+bootstrap runtime differs from the allocation runtime fail before decoding. The
+allocation compatibility key also includes the bootstrap runtime ID, so tasks using a
+different provisioned runtime or snapshot start a separate allocation instead of reusing
+an incompatible worker. Short-lived per-task and array jobs keep the default one-shot
+session lifecycle.
 
-`allocation_teardown_timeout` bounds how long coordinator shutdown waits for a worker
-to finish closing sessions after observing the stop marker. On POSIX systems the
-persistent worker installs `SIGTERM` and `SIGINT` handlers while running so an external
-stop interruption runs the same session teardown and writes the `stopped` marker;
-subsequent signals during teardown are ignored and the previous handlers are restored
-before exit. Windows has no equivalent signal handler. If a fresh worker heartbeat or a
-`state.json` in `stopping`/`stopped` shows that session teardown is still active when
-the timeout expires, shutdown leaves the allocation running and preserves its directory
-instead of calling `scancel` during teardown; inspect it with `pytask slurm` afterwards.
+`allocation_teardown_timeout` bounds how long coordinator shutdown waits for a worker to
+finish closing sessions after observing the stop marker. On POSIX systems the persistent
+worker installs `SIGTERM` and `SIGINT` handlers while running so an external stop
+interruption runs the same session teardown and writes the `stopped` marker; subsequent
+signals during teardown are ignored and the previous handlers are restored before exit.
+Windows has no equivalent signal handler. If a fresh worker heartbeat or a `state.json`
+in `stopping`/`stopped` shows that session teardown is still active when the timeout
+expires, shutdown leaves the allocation running and preserves its directory instead of
+calling `scancel` during teardown; inspect it with `pytask slurm` afterwards.
 
 Task exceptions are ordinary per-task `TaskResult` failures and do not kill the
 allocation, so later tasks can reuse it. Infrastructure failures have explicit
@@ -325,8 +325,8 @@ semantics:
   `RuntimeError`; the allocation directory is removed only when a valid marker confirms
   a clean stop, and a later submission starts a fresh allocation.
 - If the allocation is `CANCELLED` externally while a task is active without a task
-  cancellation request, the task fails as `ExecutionStateUnknownError` and all files
-  are preserved. If cancellation was requested for the task, confirmed cancellation is
+  cancellation request, the task fails as `ExecutionStateUnknownError` and all files are
+  preserved. If cancellation was requested for the task, confirmed cancellation is
   handled cooperatively as described below.
 - Cancelling a persistent task writes a `cancel` marker. If the worker has not started
   the task it acknowledges with `cancelled` and the future is cancelled; if the task is

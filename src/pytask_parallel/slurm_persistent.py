@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shlex
+import time
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -13,20 +14,29 @@ from tempfile import NamedTemporaryFile
 from tempfile import mkdtemp
 from threading import Lock
 from threading import RLock
-from time import monotonic as system_monotonic
-from time import sleep as time_sleep
-from time import time
 from typing import TYPE_CHECKING
 from typing import Any
 
 from pytask import ExecutionStateUnknownError
+from pytask import get_task_resources
 
-from pytask_parallel import slurm as slurm_api
+from pytask_parallel import slurm_cli
 from pytask_parallel.slurm_cli import SlurmSubmissionError
+from pytask_parallel.slurm_cli import make_job_name
+from pytask_parallel.slurm_monitor import SlurmJob
+from pytask_parallel.slurm_recovery import FAILED_STATES
+from pytask_parallel.slurm_recovery import read_regular_bytes
+from pytask_parallel.slurm_recovery import remove_directory
+from pytask_parallel.slurm_recovery import stopped_state
+from pytask_parallel.slurm_recovery import write_record
+from pytask_parallel.slurm_submission import SubmissionLimiter
+from pytask_parallel.slurm_submission import canonical
 
 if TYPE_CHECKING:
     from pytask import PTask
 
+    from pytask_parallel.slurm_backend import SlurmBackend
+    from pytask_parallel.slurm_cli import SlurmCLI
     from pytask_parallel.workers.bootstrap import WorkerBootstrap
 
 _HEARTBEAT_STALE = 5.0
@@ -60,13 +70,13 @@ def _write_json(path: Path, value: object) -> None:
 
 def _stopped_state(directory: Path) -> tuple[str, list[str], str | None]:
     """Classify the stopped marker as missing, valid or invalid."""
-    return slurm_api.stopped_state(directory)
+    return stopped_state(directory)
 
 
 def _worker_state(directory: Path) -> tuple[str | None, float | None]:
     path = directory / "state.json"
     try:
-        raw = slurm_api._read_regular_bytes(path, "worker state")  # noqa: SLF001
+        raw = read_regular_bytes(path, "worker state")
     except ExecutionStateUnknownError:
         return None, None
     if raw is None:
@@ -88,7 +98,7 @@ def _worker_state(directory: Path) -> tuple[str | None, float | None]:
 
 def _worker_heartbeat_fresh(directory: Path) -> bool:
     _, heartbeat = _worker_state(directory)
-    return heartbeat is not None and time() - heartbeat <= _HEARTBEAT_STALE
+    return heartbeat is not None and time.time() - heartbeat <= _HEARTBEAT_STALE
 
 
 def _worker_teardown_active(directory: Path) -> bool:
@@ -96,17 +106,17 @@ def _worker_teardown_active(directory: Path) -> bool:
     return (
         state in {"stopping", "stopped"}
         and heartbeat is not None
-        and time() - heartbeat <= _HEARTBEAT_STALE
+        and time.time() - heartbeat <= _HEARTBEAT_STALE
     )
 
 
-class PersistentAllocationJob(slurm_api.SlurmJob):
+class PersistentAllocationJob(SlurmJob):
     """Track the Slurm allocation and refresh its current task locally."""
 
     def __init__(
         self,
         manager: PersistentManager,
-        client: slurm_api.SlurmCLI,
+        client: SlurmCLI,
         number: int,
         allocation: PersistentAllocation,
     ) -> None:
@@ -155,7 +165,7 @@ class PersistentAllocation:
     created_at: float
     number: int | None = None
     job: PersistentAllocationJob | None = None
-    current: slurm_api.SlurmJob | None = None
+    current: SlurmJob | None = None
     submitted: bool = False
     closed: bool = False
     retired: bool = False
@@ -170,12 +180,12 @@ class PersistentManager:
 
     def __init__(
         self,
-        backend: slurm_api.SlurmBackend,
+        backend: SlurmBackend,
         *,
         max_tasks: int | None,
         idle_timeout: float,
         teardown_timeout: float = 10.0,
-        limiter: slurm_api.SubmissionLimiter | None = None,
+        limiter: SubmissionLimiter | None = None,
     ) -> None:
         self.backend = backend
         self.max_tasks = max_tasks
@@ -197,9 +207,9 @@ class PersistentManager:
         launch: Any,  # noqa: ANN401
     ) -> tuple[Any, ...]:
         return (
-            slurm_api._canonical(options),  # noqa: SLF001
-            slurm_api._canonical(resources),  # noqa: SLF001
-            slurm_api._canonical(environment),  # noqa: SLF001
+            canonical(options),
+            canonical(resources),
+            canonical(environment),
             process_command,
             tuple(self.backend.launcher),
             launch.bootstrap.working_directory,
@@ -215,15 +225,15 @@ class PersistentManager:
         environment: dict[str, str],
         launch: Any,  # noqa: ANN401
         publish: Any,  # noqa: ANN401
-    ) -> slurm_api.SlurmJob:
+    ) -> SlurmJob:
         """Assign a staged task to an idle allocation or start one."""
         del argument
         with self._submit_lock:
             with self._lock:
                 if self._closing or self._uncertain is not None:
                     reason = self._uncertain or "Slurm executor is closed."
-                    slurm_api._remove_directory(directory)  # noqa: SLF001
-                    job = slurm_api.SlurmJob(
+                    remove_directory(directory)
+                    job = SlurmJob(
                         self.backend.monitor.client,
                         0,
                         directory,
@@ -237,7 +247,7 @@ class PersistentManager:
             resources = tuple(
                 sorted(
                     (str(name), value)
-                    for name, value in slurm_api.get_task_resources(task).items()
+                    for name, value in get_task_resources(task).items()
                 )
             )
             key = self._key(
@@ -247,7 +257,7 @@ class PersistentManager:
             created_allocation = allocation is None
             if allocation is None:
                 allocation = self._prepare_allocation(options, environment, launch, key)
-            job = slurm_api.SlurmJob(
+            job = SlurmJob(
                 self.backend.monitor.client,
                 0,
                 directory,
@@ -259,23 +269,21 @@ class PersistentManager:
             job.accounting = self.backend.accounting
             job.batcher = self
             job.submitted = False
-            task_name = slurm_api._make_job_name(directory.name, task.name)  # noqa: SLF001
+            task_name = make_job_name(directory.name, task.name)
             record = {
                 "name": task_name,
                 "task": task.name,
                 "state": "QUEUED",
-                "created_at": time(),
+                "created_at": time.time(),
                 "kind": "persistent_task",
                 "allocation": allocation.name,
                 "allocation_id": allocation.number,
             }
             job.record = record
             try:
-                slurm_api._write_record(  # noqa: SLF001
-                    directory, record, filename="task.json"
-                )
+                write_record(directory, record, filename="task.json")
             except BaseException:
-                slurm_api._remove_directory(directory)  # noqa: SLF001
+                remove_directory(directory)
                 if created_allocation:
                     self._discard_unused_allocation(allocation)
                 raise
@@ -283,7 +291,7 @@ class PersistentManager:
                 self._acquire_submission_slot()
                 outcome, error = self._submit_allocation(allocation)
                 if outcome == "definite":
-                    slurm_api._remove_directory(directory)  # noqa: SLF001
+                    remove_directory(directory)
                     self._discard_unused_allocation(allocation)
                     job.set_exception(error)
                     return job
@@ -301,7 +309,7 @@ class PersistentManager:
             try:
                 self._assign(allocation, job)
             except BaseException as error:  # noqa: BLE001
-                slurm_api._remove_directory(directory)  # noqa: SLF001
+                remove_directory(directory)
                 job.set_exception(error)
             return job
 
@@ -341,14 +349,14 @@ class PersistentManager:
                 },
             )
         except BaseException:
-            slurm_api._remove_directory(directory)  # noqa: SLF001
+            remove_directory(directory)
             raise
-        name = slurm_api._make_job_name(directory.name, "worker")  # noqa: SLF001
+        name = make_job_name(directory.name, "worker")
         record = {
             "name": name,
             "task": "allocation",
             "state": "SUBMITTING",
-            "created_at": time(),
+            "created_at": time.time(),
             "kind": "allocation",
         }
         allocation = PersistentAllocation(
@@ -362,7 +370,7 @@ class PersistentManager:
             bootstrap=launch.bootstrap,
             working_directory=launch.bootstrap.working_directory,
             record=record,
-            created_at=time(),
+            created_at=time.time(),
         )
         with self._lock:
             self._allocations.append(allocation)
@@ -377,7 +385,7 @@ class PersistentManager:
             if delay <= 0:
                 limiter.record()
                 return
-            time_sleep(delay)
+            time.sleep(delay)
 
     def _discard_unused_allocation(self, allocation: PersistentAllocation) -> None:
         remove = False
@@ -388,7 +396,7 @@ class PersistentManager:
                 if allocation in self._allocations:
                     self._allocations.remove(allocation)
         if remove:
-            slurm_api._remove_directory(allocation.directory)  # noqa: SLF001
+            remove_directory(allocation.directory)
 
     def _submit_allocation(
         self, allocation: PersistentAllocation
@@ -407,7 +415,7 @@ class PersistentManager:
             ]
         )
         try:
-            with slurm_api._RPC:  # noqa: SLF001
+            with slurm_cli.SLURM_RPC:
                 description = self.backend.monitor.client.JobSubmitDescription(
                     name=allocation.name,
                     script=f"#!/bin/sh\nexec {command}\n",
@@ -417,19 +425,17 @@ class PersistentManager:
                     is_requeueable=False,
                     **allocation.options,
                 )
-                slurm_api._write_record(  # noqa: SLF001
-                    allocation.directory, allocation.record
-                )
+                write_record(allocation.directory, allocation.record)
         except BaseException as error:  # noqa: BLE001
             return "definite", error
         try:
-            with slurm_api._RPC:  # noqa: SLF001
+            with slurm_cli.SLURM_RPC:
                 number = description.submit()
         except (TypeError, ValueError, SlurmSubmissionError) as error:
             return "definite", error
         except Exception as error:  # noqa: BLE001
             return "ambiguous", error
-        with slurm_api._RPC:  # noqa: SLF001
+        with slurm_cli.SLURM_RPC:
             allocation.number = number
             allocation.record = {**allocation.record, "job_id": number}
             job = PersistentAllocationJob(
@@ -443,9 +449,7 @@ class PersistentManager:
             self.backend.monitor.jobs[job.identity] = (job, self.backend.grace)
         return "ok", None
 
-    def _assign(
-        self, allocation: PersistentAllocation, job: slurm_api.SlurmJob
-    ) -> None:
+    def _assign(self, allocation: PersistentAllocation, job: SlurmJob) -> None:
         with self._lock:
             if (
                 allocation.closed
@@ -458,7 +462,7 @@ class PersistentManager:
                 raise RuntimeError(msg)
             assignment = {
                 "task": job.directory.name,
-                "created_at": time(),
+                "created_at": time.time(),
             }
             _write_json(
                 allocation.directory / "inbox" / f"{job.directory.name}.json",
@@ -469,19 +473,19 @@ class PersistentManager:
             job.record_state(allocation_id=allocation.number, state="QUEUED")
             job.report_state("SUBMITTED")
 
-    def cancel_job(self, job: slurm_api.SlurmJob) -> bool:
+    def cancel_job(self, job: SlurmJob) -> bool:
         """Request cooperative cancellation for one task on its allocation."""
         with self._lock:
             if job.done():
                 return job.cancelled()
             if not job.requested:
                 job.requested = True
-                job.cancel_since = slurm_api.monotonic()
+                job.cancel_since = time.monotonic()
                 job.report_state("CANCELLING")
             try:
                 _write_json(
                     job.directory / "cancel",
-                    {"time": time(), "requested": True},
+                    {"time": time.time(), "requested": True},
                 )
             except OSError as error:
                 job.cancel_error = str(error)
@@ -503,7 +507,7 @@ class PersistentManager:
             if current is not None:
                 self._refresh_task(allocation, current)
                 current = allocation.current
-            now = slurm_api.monotonic()
+            now = time.monotonic()
             stopped_status, teardown_errors, stopped_diagnostic = _stopped_state(
                 allocation.directory
             )
@@ -518,7 +522,7 @@ class PersistentManager:
                     stopped_diagnostic,
                 )
             stopped_valid = stopped_status == "valid"
-            if state in slurm_api._FAILURES:  # noqa: SLF001
+            if state in FAILED_STATES:
                 if current is not None:
                     if state == "CANCELLED":
                         if current.requested:
@@ -633,7 +637,7 @@ class PersistentManager:
     def _refresh_task(
         self,
         allocation: PersistentAllocation,
-        job: slurm_api.SlurmJob,
+        job: SlurmJob,
     ) -> None:
         try:
             if job._read_result_locked():  # noqa: SLF001
@@ -653,12 +657,12 @@ class PersistentManager:
         if cancelled_marker.exists() and (job.requested or cancel_marker.exists()):
             job.requested = True
             if job.cancel_since is None:
-                job.cancel_since = slurm_api.monotonic()
+                job.cancel_since = time.monotonic()
             job.record_state(state="CANCELLED")
             job.update("CANCELLED", self.backend.grace)
             job.observe(None)
             allocation.current = None
-            slurm_api._remove_directory(job.directory)  # noqa: SLF001
+            remove_directory(job.directory)
             return
         if (job.directory / "running").exists() and not job.persistent_running:
             job.persistent_running = True
@@ -668,7 +672,7 @@ class PersistentManager:
         if (
             job.requested
             and job.cancel_since is not None
-            and slurm_api.monotonic() - job.cancel_since >= self.backend.grace
+            and time.monotonic() - job.cancel_since >= self.backend.grace
         ):
             reason = "cancellation was not confirmed"
             if job.cancel_error:
@@ -679,7 +683,7 @@ class PersistentManager:
     def _fail_task(
         self,
         allocation: PersistentAllocation,
-        job: slurm_api.SlurmJob,
+        job: SlurmJob,
         reason: str,
         *,
         unknown: bool,
@@ -708,12 +712,12 @@ class PersistentManager:
             elif error is not None:
                 job.record_state(error=error)
             job.closed = True
-            with slurm_api._RPC:  # noqa: SLF001
+            with slurm_cli.SLURM_RPC:
                 current = self.backend.monitor.jobs.get(job.identity)
                 if current is not None and current[0] is job:
                     del self.backend.monitor.jobs[job.identity]
         if clean:
-            slurm_api._remove_directory(allocation.directory)  # noqa: SLF001
+            remove_directory(allocation.directory)
 
     def fail_allocation(
         self,
@@ -748,15 +752,15 @@ class PersistentManager:
                 try:
                     _write_json(
                         allocation.directory / "stop",
-                        {"time": time(), "requested": True},
+                        {"time": time.time(), "requested": True},
                     )
                 except OSError:
                     logging.getLogger(__name__).warning(
                         "Cannot write stop marker for Slurm allocation %s",
                         allocation.directory,
                     )
-            deadline = system_monotonic() + self.teardown_timeout
-            while system_monotonic() < deadline:
+            deadline = time.monotonic() + self.teardown_timeout
+            while time.monotonic() < deadline:
                 if all(
                     allocation.job is None
                     or _stopped_state(allocation.directory)[0] == "valid"
@@ -767,7 +771,7 @@ class PersistentManager:
                     for allocation in allocations
                 ):
                     break
-                time_sleep(min(0.02, max(0.0, deadline - system_monotonic())))
+                time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
             for allocation in allocations:
                 self._close_after_shutdown(allocation)
             with self._lock:
@@ -805,18 +809,18 @@ class PersistentManager:
                 )
                 if job is not None:
                     job.closed = True
-                    with slurm_api._RPC:  # noqa: SLF001
+                    with slurm_cli.SLURM_RPC:
                         current = self.backend.monitor.jobs.get(job.identity)
                         if current is not None and current[0] is job:
                             del self.backend.monitor.jobs[job.identity]
                 allocation.closed = True
                 return
             if job is not None:
-                with slurm_api._RPC:  # noqa: SLF001
+                with slurm_cli.SLURM_RPC:
                     try:
                         job.requested = True
                         if job.cancel_since is None:
-                            job.cancel_since = slurm_api.monotonic()
+                            job.cancel_since = time.monotonic()
                         job._attempt_cancel()  # noqa: SLF001
                     except Exception as error:  # noqa: BLE001
                         logging.getLogger(__name__).warning(

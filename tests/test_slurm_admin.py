@@ -17,6 +17,7 @@ from pytask import cli
 from pytask_parallel import adapters
 from pytask_parallel import slurm
 from pytask_parallel import slurm_admin
+from pytask_parallel import slurm_cli
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 
@@ -189,7 +190,7 @@ def test_inspect_accounting_fallback_for_array_records(tmp_path, monkeypatch):
             name="wave", state="OUT_OF_MEMORY", array_id=100, array_task_id=2
         ),
     }
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
     items = _by_folder(report)
     # Element 1 has a stale SUBMITTING record and a result; accounting completes it.
@@ -350,7 +351,7 @@ def test_inspect_idless_array_accounting_by_name_and_creation_time(
             submit_time=5001.0,
         )
     }
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     client = Mock()
     client.Jobs.load.return_value = {}
     report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
@@ -427,7 +428,7 @@ def test_reconcile_report_clean_archive(tmp_path, monkeypatch):
     client.Jobs.load.return_value = {
         42: SimpleNamespace(name="active", state="RUNNING")
     }
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
 
     report = slurm_admin.reconcile_jobs(work_dir, action="report")
     assert {item["applied"] for item in report["jobs"]} == {"none"}
@@ -473,7 +474,7 @@ def test_reconcile_clean_only_after_terminal_evidence(tmp_path, monkeypatch):
     _job_dir(work_dir, "unknown", number=42, state="SUBMITTING")
     client = Mock()
     client.Jobs.load.side_effect = ConnectionError("offline")
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     report = slurm_admin.reconcile_jobs(work_dir, action="clean")
     assert _by_folder(report)["unknown"]["classification"] == "uncertain"
     assert (work_dir / "unknown").exists()
@@ -487,7 +488,7 @@ def test_startup_clean_reconcile_then_blocks_active(tmp_path, monkeypatch):
     client.Jobs.load.return_value = {
         42: SimpleNamespace(name="active", state="RUNNING")
     }
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     with pytest.raises(ExecutionStateUnknownError, match="Earlier Slurm job 42"):
         slurm.check_previous_jobs(work_dir, accounting=False, reconcile="clean")
     assert not safe.exists()
@@ -516,7 +517,7 @@ def test_restart_rejects_symlinked_child_and_all_arrays_shapes(tmp_path, monkeyp
             array_tasks_waiting=None,
         )
     }
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     with pytest.raises(ExecutionStateUnknownError, match=r"100 \(wave\)"):
         slurm.check_previous_jobs(work_dir, accounting=False)
     _job_dir(
@@ -567,8 +568,8 @@ def test_restart_array_accounting_terminal(tmp_path, monkeypatch):
             name="wave", state="FAILED", array_id=100, array_task_id=2
         ),
     }
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     slurm.check_previous_jobs(work_dir, accounting=True)
     assert db.JobFilter.call_args.kwargs["ids"] == [100]
 
@@ -587,8 +588,8 @@ def test_restart_array_parent_row_is_not_element_evidence(tmp_path, monkeypatch)
     client, db = Mock(), Mock()
     client.Jobs.load.return_value = {}
     db.Jobs.load.return_value = {100: SimpleNamespace(name="wave", state="CANCELLED")}
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     with pytest.raises(ExecutionStateUnknownError, match="Cannot confirm"):
         slurm.check_previous_jobs(work_dir, accounting=True)
 
@@ -830,7 +831,7 @@ def test_cli_jobs_inspect_cancel_reconcile(tmp_path, runner, monkeypatch):
     _job_dir(work_dir, "safe", state="FAILED")
     client = Mock()
     client.Jobs.load.return_value = {42: SimpleNamespace(name="ours", state="RUNNING")}
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
 
     result = runner.invoke(
         cli, ["slurm", "jobs", "--work-dir", str(work_dir), "--json"]
@@ -948,7 +949,7 @@ def test_interruption_boundaries_are_classified_and_preserved(tmp_path, monkeypa
         54: SimpleNamespace(name="failed", state="FAILED"),
         700: SimpleNamespace(name="alloc", state="COMPLETED"),
     }
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
 
     report = slurm_admin.inspect_jobs(work_dir)
     items = _by_folder(report)
@@ -1100,7 +1101,7 @@ def test_inspect_accounting_fallback_matches_number_and_name(tmp_path, monkeypat
         20: SimpleNamespace(name="same", state="FAILED"),
         10: SimpleNamespace(name="same", state="COMPLETED"),
     }
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
     items = _by_folder(report)
     assert items["first"]["controller_state"] == "COMPLETED"

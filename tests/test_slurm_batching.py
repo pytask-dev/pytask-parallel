@@ -23,6 +23,7 @@ from pytask import TaskWorker
 from pytask import build
 
 from pytask_parallel import slurm
+from pytask_parallel import slurm_cli
 from pytask_parallel.adapters import create_slurm_executor
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
@@ -431,7 +432,7 @@ def test_array_purged_element_fails_unknown_preserving_files(tmp_path, monkeypat
     _submitter(client, submitted)
     monitor, backend = _backend(tmp_path, client, array_size=2, batch_window=10.0)
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     try:
         tasks = [_task(tmp_path, f"a{i}") for i in range(2)]
         jobs = [backend.submit(task, task) for task in tasks]
@@ -459,7 +460,7 @@ def test_array_accounting_fallback_for_missing_element(tmp_path, monkeypatch):
     monitor, backend = _backend(
         tmp_path, client, accounting=True, array_size=2, batch_window=10.0
     )
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     try:
         tasks = [_task(tmp_path, f"a{i}") for i in range(2)]
         jobs = [backend.submit(task, task) for task in tasks]
@@ -496,9 +497,9 @@ def test_array_parent_row_without_element_is_not_terminal(tmp_path, monkeypatch)
     monitor, backend = _backend(
         tmp_path, client, accounting=True, array_size=2, batch_window=10.0
     )
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     try:
         tasks = [_task(tmp_path, f"a{i}") for i in range(2)]
         jobs = [backend.submit(task, task) for task in tasks]
@@ -821,7 +822,7 @@ def test_engine_dispatches_array_and_reports_per_task(tmp_path, monkeypatch):
 
     client.JobSubmitDescription.side_effect = description
     client.Jobs.load.side_effect = lambda **_kwargs: dict(rows)
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     (tmp_path / "task_engine_array.py").write_text(
         "from pytask import task\n\n"
         "@task(executor='batch')\n"
@@ -1022,14 +1023,14 @@ def test_array_accounting_failure_does_not_poison_healthy_sibling(
     tmp_path, monkeypatch
 ):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client, db = Mock(), Mock()
     submitted: list[dict] = []
     _submitter(client, submitted)
     monitor, backend = _backend(
         tmp_path, client, accounting=True, array_size=2, batch_window=10.0
     )
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     try:
         tasks = [_task(tmp_path, f"a{index}") for index in range(2)]
         jobs = [backend.submit(task, task) for task in tasks]

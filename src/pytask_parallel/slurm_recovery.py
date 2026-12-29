@@ -1,7 +1,7 @@
 """Validate Slurm work directories and recover previous job records.
 
 This module owns the diagnostic job-record format, safe work-directory checks,
-and the controller/accounting reconciliation used before a new build starts.
+array-aware prior-record matching and controller/accounting reconciliation.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import os
 import shutil
 import stat
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
@@ -23,6 +24,8 @@ from pytask import ExecutionStateUnknownError
 from pytask import console
 
 from pytask_parallel import slurm_cli
+from pytask_parallel.slurm_arrays import array_row_identity
+from pytask_parallel.slurm_arrays import find_array_state
 from pytask_parallel.slurm_cli import SLURM_RPC
 from pytask_parallel.slurm_cli import normalize_job_name
 from pytask_parallel.slurm_cli import same_job_name
@@ -74,20 +77,105 @@ def read_regular_bytes(path: Path, kind: str) -> bytes | None:
         return stream.read()
 
 
-def read_job_record(path: Path) -> dict[str, Any] | None:
+def read_job_record(path: Path, *, kind: str = "job record") -> dict[str, Any] | None:
     """Read and validate one diagnostic Slurm JSON record."""
-    data = read_regular_bytes(path, "job record")
+    data = read_regular_bytes(path, kind)
     if data is None:
         return None
     try:
         record = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
-        msg = f"Unreadable Slurm job record {path}."
+        msg = f"Unreadable Slurm {kind} {path}."
         raise ExecutionStateUnknownError(msg) from error
     if not isinstance(record, dict):
-        msg = f"Invalid Slurm job record in {path}."
+        msg = f"Invalid Slurm {kind} in {path}."
         raise ExecutionStateUnknownError(msg)
     return record
+
+
+def stopped_state(directory: Path) -> tuple[str, list[str], str | None]:
+    """Classify a persistent worker stopped marker as missing, valid or invalid."""
+    path = directory / "stopped"
+    try:
+        raw = read_regular_bytes(path, "stopped marker")
+    except ExecutionStateUnknownError as error:
+        return "invalid", [], str(error)
+    if raw is None:
+        return "missing", [], None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "invalid", [], "Invalid stopped marker"
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("reason"), str)
+        or not data["reason"].strip()
+        or type(data.get("tasks_completed")) is not int
+        or data["tasks_completed"] < 0
+    ):
+        return "invalid", [], "Invalid stopped marker"
+    errors = data.get("teardown_errors", [])
+    if not isinstance(errors, list) or not all(
+        isinstance(error, str) for error in errors
+    ):
+        return "invalid", [], "Invalid worker session teardown errors"
+    return "valid", errors, None
+
+
+@dataclass(frozen=True)
+class RecordMeta:
+    """Validated scheduling fields from a job record."""
+
+    name: str
+    state: str
+    number: int | None
+    created_at: float
+    array_task_id: int | None
+    array_size: int | None
+
+
+def record_meta(record: dict[str, Any], path: Path) -> RecordMeta:
+    """Validate scheduling fields in a diagnostic job record."""
+    name = record.get("name")
+    number = record.get("job_id")
+    state = record.get("state")
+    created = record.get("created_at")
+    array_task_id = record.get("array_task_id")
+    array_size = record.get("array_size")
+    valid_created = created is None or (
+        type(created) in (int, float) and math.isfinite(created) and created >= 0
+    )
+    if (
+        not isinstance(name, str)
+        or not name
+        or "\x00" in name
+        or (number is not None and (type(number) is not int or number <= 0))
+        or not isinstance(state, str)
+        or not state.strip()
+        or not valid_created
+    ):
+        msg = f"Invalid Slurm job record in {path}."
+        raise ExecutionStateUnknownError(msg)
+    if (array_task_id is None) != (array_size is None):
+        msg = f"Invalid Slurm job record in {path}."
+        raise ExecutionStateUnknownError(msg)
+    if array_task_id is not None and (
+        type(array_task_id) is not int
+        or type(array_size) is not int
+        or array_task_id <= 0
+        or array_size <= 0
+        or array_task_id > array_size
+    ):
+        msg = f"Invalid Slurm job record in {path}."
+        raise ExecutionStateUnknownError(msg)
+    return RecordMeta(
+        name=name,
+        state=state,
+        number=number,
+        created_at=_record_created_at(record, path),
+        array_task_id=array_task_id,
+        array_size=array_size,
+    )
 
 
 def _work_dir_components(directory: Path) -> tuple[list[Path], Path]:
@@ -206,16 +294,18 @@ def ensure_private_directory(directory: Path) -> None:
     validate_work_dir(directory)
 
 
-def remove_directory(directory: Path) -> None:
+def remove_directory(directory: Path) -> bool:
     """Remove a private job directory, logging failures without raising."""
     try:
         shutil.rmtree(directory)
     except FileNotFoundError:
-        return
+        return True
     except OSError as error:
         logging.getLogger(__name__).warning(
             "Cannot remove Slurm job directory %s: %s", directory, error
         )
+        return False
+    return True
 
 
 def _record_created_at(record: dict[str, Any], path: Path) -> float:
@@ -228,11 +318,34 @@ def _record_created_at(record: dict[str, Any], path: Path) -> float:
         return 0.0
 
 
-def _unfinished_records(
-    directory: Path,
-) -> dict[str, tuple[int | None, Path, float]]:
+@dataclass(frozen=True)
+class PriorJob:
+    """One unfinished record from a previous coordinator."""
+
+    name: str
+    number: int | None
+    path: Path
+    created_at: float
+    array_task_id: int | None = None
+
+    @property
+    def identity(self) -> str:
+        """Return the job name or array element identity."""
+        if self.array_task_id is not None:
+            return f"{self.name}[{self.array_task_id}]"
+        return self.name
+
+    @property
+    def display(self) -> str:
+        """Return a human-readable prior job identity."""
+        if self.number is None:
+            return self.identity
+        return f"{self.number} ({self.identity})"
+
+
+def _unfinished_records(directory: Path) -> dict[str, PriorJob]:  # noqa: C901
     """Read only diagnostic JSON. An interrupted submit may have no numeric ID."""
-    records = {}
+    records: dict[str, PriorJob] = {}
     try:
         children = list(directory.iterdir())
     except FileNotFoundError:
@@ -240,7 +353,9 @@ def _unfinished_records(
     except OSError as error:
         msg = f"Unreadable Slurm job directory {directory}: {error}"
         raise ExecutionStateUnknownError(msg) from error
-    seen_names: set[str] = set()
+    names: dict[str, tuple[int | None, int | None]] = {}
+    numbers: dict[str, int] = {}
+    seen_identities: set[tuple[str, int | None]] = set()
     for child in children:
         if child.is_symlink():
             msg = f"Invalid symlinked Slurm job directory {child}."
@@ -251,34 +366,68 @@ def _unfinished_records(
         record = read_job_record(path)
         if record is None:
             continue
-        name = record.get("name")
-        number = record.get("job_id")
-        state = record.get("state")
-        created = record.get("created_at")
-        valid_created = created is None or (
-            type(created) in (int, float) and math.isfinite(created) and created >= 0
-        )
+        meta = record_meta(record, path)
+        previous = names.get(meta.name)
+        current_shape = (meta.array_size, meta.array_task_id is not None)
+        if previous is not None and previous != current_shape:
+            msg = f"Invalid Slurm job record in {path}."
+            raise ExecutionStateUnknownError(msg)
+        existing_number = numbers.get(meta.name)
         if (
-            not isinstance(name, str)
-            or not name
-            or name in seen_names
-            or (number is not None and (type(number) is not int or number <= 0))
-            or not isinstance(state, str)
-            or not state.strip()
-            or not valid_created
+            existing_number is not None
+            and meta.number is not None
+            and existing_number != meta.number
         ):
             msg = f"Invalid Slurm job record in {path}."
             raise ExecutionStateUnknownError(msg)
-        seen_names.add(name)
-        if state not in TERMINAL_STATES:
-            records[name] = (number, path, _record_created_at(record, path))
+        identity_key = (meta.name, meta.array_task_id)
+        if identity_key in seen_identities:
+            msg = f"Invalid Slurm job record in {path}."
+            raise ExecutionStateUnknownError(msg)
+        seen_identities.add(identity_key)
+        names[meta.name] = current_shape
+        if meta.number is not None:
+            numbers[meta.name] = meta.number
+        if meta.state in TERMINAL_STATES:
+            continue
+        if record.get("kind") == "allocation" and stopped_state(child)[0] == "valid":
+            continue
+        item = PriorJob(
+            meta.name,
+            meta.number,
+            path,
+            meta.created_at,
+            meta.array_task_id,
+        )
+        records[item.identity] = item
     return records
 
 
-def check_previous_jobs(directory: Path, *, accounting: bool) -> None:
+def check_previous_jobs(
+    directory: Path, *, accounting: bool, reconcile: str = "check"
+) -> None:
     """Check prior submissions before the coordinator dispatches any task."""
     validate_work_dir(directory)
     try:
+        if reconcile == "clean":
+            from pytask_parallel.slurm_admin import reconcile_jobs  # noqa: PLC0415
+
+            report = reconcile_jobs(
+                directory,
+                accounting=accounting,
+                action="clean",
+                client=slurm_cli.get_slurm_client(),
+            )
+            for entry in report["jobs"]:
+                if entry["classification"] in {
+                    "terminal_with_result",
+                    "terminal_without_result",
+                }:
+                    logging.getLogger(__name__).info(
+                        "Reconciled Slurm record %s: %s",
+                        entry.get("directory"),
+                        entry["classification"],
+                    )
         records = _unfinished_records(directory)
         if records:
             with SLURM_RPC:
@@ -289,16 +438,74 @@ def check_previous_jobs(directory: Path, *, accounting: bool) -> None:
         raise
 
 
-def _check_records(  # noqa: C901
-    records: dict[str, tuple[int | None, Path, float]], *, accounting: bool
+def _match_record_rows(  # noqa: C901, PLR0912
+    records: dict[str, PriorJob],
+    rows: dict[int | str, Any],
+) -> tuple[set[str], dict[str, tuple[int | None, str | None]]]:
+    """Return resolved terminal records and active record details."""
+    terminal: set[str] = set()
+    active: dict[str, tuple[int | None, str | None]] = {}
+    normal_rows = []
+    for key, row in rows.items():
+        array_id = getattr(row, "array_id", None)
+        task_id = getattr(row, "array_task_id", None)
+        waiting = getattr(row, "array_tasks_waiting", None)
+        if (
+            array_id is None
+            and task_id is None
+            and waiting is None
+            and not isinstance(key, str)
+        ):
+            normal_rows.append((key, row))
+    for identity, record in records.items():
+        if record.array_task_id is not None:
+            state, _ = find_array_state(
+                rows, record.number, record.array_task_id, record.name
+            )
+            if state is None:
+                continue
+            if state not in TERMINAL_STATES:
+                active[identity] = (record.number, state)
+            else:
+                terminal.add(identity)
+            continue
+        matched_rows: list[tuple[int | None, object]] = []
+        if record.number is not None:
+            row = rows.get(record.number)
+            if row is not None and same_job_name(
+                record.name, getattr(row, "name", None)
+            ):
+                matched_rows.append((record.number, row))
+        else:
+            for key, row in normal_rows:
+                if not isinstance(key, int):
+                    continue
+                if same_job_name(record.name, getattr(row, "name", None)):
+                    matched_rows.append((key, row))
+        if not matched_rows:
+            continue
+        nonterminal = [
+            (number, getattr(row, "state", None))
+            for number, row in matched_rows
+            if getattr(row, "state", None) not in TERMINAL_STATES
+        ]
+        if nonterminal:
+            active[identity] = nonterminal[0]
+        else:
+            terminal.add(identity)
+    return terminal, active
+
+
+def _check_records(  # noqa: C901, PLR0912
+    records: dict[str, PriorJob], *, accounting: bool
 ) -> None:
     controller_error = None
     try:
         ids = sorted(
-            {number for number, _, _ in records.values() if number is not None}
+            {record.number for record in records.values() if record.number is not None}
         )
         names = sorted(
-            name for name, (number, _, _) in records.items() if number is None
+            {record.name for record in records.values() if record.number is None}
         )
         rows = slurm_cli.get_slurm_client().Jobs.load(
             ids=ids or None, names=names or None
@@ -310,36 +517,43 @@ def _check_records(  # noqa: C901
         )
         rows = {}
 
-    terminal = set()
-    records_by_name = {normalize_job_name(name): name for name in records}
-    for number, row in rows.items():
-        name = records_by_name.get(normalize_job_name(row.name))
-        if name is None:
-            continue
-        expected, path, _ = records[name]
-        if expected is not None and number != expected:
-            continue
-        if row.state not in TERMINAL_STATES:
-            msg = (
-                f"Earlier Slurm job {number} ({name}) is {row.state}. "
-                f"Check {path} before restarting."
-            )
-            raise ExecutionStateUnknownError(msg)
-        terminal.add(name)
+    terminal, active = _match_record_rows(records, rows)
+    if active:
+        identity = min(active)
+        record = records[identity]
+        number, state = active[identity]
+        msg = (
+            f"Earlier Slurm job {number} ({record.name}) is {state}. "
+            f"Check {record.path} before restarting."
+        )
+        raise ExecutionStateUnknownError(msg)
+    for identity in terminal:
+        del records[identity]
 
-    for name in terminal:
-        del records[name]
     accounting_error = None
     if accounting:
-        missing = [
-            (number, name, created) for name, (number, _, created) in records.items()
+        normal_missing = [
+            (record.number, record.name, record.created_at)
+            for record in records.values()
+            if record.array_task_id is None
         ]
-        resolved_history, accounting_error = history(missing)
-        for _, name in resolved_history:
-            del records[name]
+        resolved_history: dict[tuple[int | None, str], str] = {}
+        if normal_missing:
+            resolved_history, accounting_error = history(normal_missing)
+        for number, name in resolved_history:
+            for identity, record in list(records.items()):
+                if record.name == name and (number is None or record.number == number):
+                    del records[identity]
+        array_missing = [
+            record for record in records.values() if record.array_task_id is not None
+        ]
+        if array_missing:
+            array_history, array_error = history_array(array_missing)
+            accounting_error = accounting_error or array_error
+            for identity in array_history:
+                records.pop(identity, None)
     if records:
-        name, (number, path, _) = next(iter(records.items()))
-        identity = f"{number} ({name})" if number is not None else name
+        record = next(iter(records.values()))
         details = []
         if controller_error is not None:
             details.append(f"Controller query failed: {controller_error}.")
@@ -347,8 +561,8 @@ def _check_records(  # noqa: C901
             details.append(f"Accounting query failed: {accounting_error}.")
         detail = f" {' '.join(details)}" if details else ""
         msg = (
-            f"Cannot confirm earlier Slurm job {identity} stopped.{detail} "
-            f"Verify {path} before restarting."
+            f"Cannot confirm earlier Slurm job {record.display} stopped.{detail} "
+            f"Verify {record.path} before restarting."
         )
         raise ExecutionStateUnknownError(msg)
 
@@ -365,16 +579,125 @@ def _history_ids(
 ) -> tuple[dict[tuple[int | None, str], str], Exception | None]:
     try:
         rows = db.Jobs.load(db.JobFilter(ids=sorted({n for n, _ in pairs})))
-        return {
-            (n, name): row.state
-            for n, name in pairs
-            if (row := rows.get(n)) is not None
-            and same_job_name(name, getattr(row, "name", None))
-            and row.state in TERMINAL_STATES
-        }, None
+        results = {}
+        for n, name in pairs:
+            row = rows.get(n)
+            if (
+                row is not None
+                and same_job_name(name, getattr(row, "name", None))
+                and row.state in TERMINAL_STATES
+            ):
+                results[(n, name)] = row.state
+        return results, None  # noqa: TRY300
     except Exception as error:  # noqa: BLE001
         logging.getLogger(__name__).warning("Slurm accounting unavailable: %s", error)
         return {}, error
+
+
+def history_array(  # noqa: C901, PLR0912, PLR0915
+    records: Sequence[PriorJob],
+    *,
+    db: SlurmDatabase | None = None,
+) -> tuple[dict[str, str], Exception | None]:
+    """Check terminal accounting rows for submitted array elements."""
+    if not records:
+        return {}, None
+    try:
+        database = db if db is not None else slurm_cli.get_slurm_db()
+    except Exception as error:  # noqa: BLE001
+        logging.getLogger(__name__).warning("Slurm accounting unavailable: %s", error)
+        return {}, error
+    results: dict[str, str] = {}
+    errors: list[Exception] = []
+    id_records = [record for record in records if record.number is not None]
+    if id_records:
+        try:
+            rows = database.Jobs.load(
+                database.JobFilter(
+                    ids=sorted(
+                        {record.number for record in id_records if record.number}
+                    )
+                )
+            )
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "Slurm accounting unavailable: %s", error
+            )
+            errors.append(error)
+        else:
+            for record in id_records:
+                for key, row in rows.items():
+                    array_id, task_id = array_row_identity(key, row)
+                    if array_id is None:
+                        array_id = key if isinstance(key, int) else None
+                    if (
+                        array_id == record.number
+                        and task_id == record.array_task_id
+                        and same_job_name(record.name, getattr(row, "name", None))
+                        and getattr(row, "state", None) in TERMINAL_STATES
+                    ):
+                        results[record.identity] = row.state
+                        break
+    name_records = [record for record in records if record.number is None]
+    if name_records:
+        kwargs: dict[str, Any] = {
+            "names": sorted({record.name for record in name_records})
+        }
+        timestamps = [
+            record.created_at
+            for record in name_records
+            if record.created_at is not None
+        ]
+        if timestamps:
+            kwargs["start_time"] = max(0, int(min(timestamps)) - 60)
+        try:
+            rows = database.Jobs.load(database.JobFilter(**kwargs))
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "Slurm accounting unavailable: %s", error
+            )
+            errors.append(error)
+        else:
+            for record in name_records:
+                candidates: dict[tuple[object, object], str] = {}
+                same_name_rows = 0
+                for key, row in rows.items():
+                    if not same_job_name(record.name, getattr(row, "name", None)):
+                        continue
+                    same_name_rows += 1
+                    state = getattr(row, "state", None)
+                    if state not in TERMINAL_STATES:
+                        continue
+                    array_id, task_id = array_row_identity(key, row)
+                    if task_id != record.array_task_id:
+                        continue
+                    submit_time = getattr(row, "submit_time", None)
+                    if (
+                        submit_time is not None
+                        and record.created_at is not None
+                        and submit_time < record.created_at - 60
+                    ):
+                        continue
+                    candidates[(array_id, key)] = state
+                if len(candidates) == 1:
+                    results[record.identity] = next(iter(candidates.values()))
+                elif len(candidates) > 1:
+                    errors.append(
+                        ValueError(
+                            "ambiguous accounting rows for ID-less Slurm array "
+                            f"record {record.name}[{record.array_task_id}]"
+                        )
+                    )
+                elif same_name_rows:
+                    errors.append(
+                        ValueError(
+                            "accounting lacks element identity for ID-less Slurm "
+                            f"array record {record.name}[{record.array_task_id}]"
+                        )
+                    )
+    if errors:
+        return results, errors[0]
+    return results, None
 
 
 def _history_names(
@@ -439,7 +762,9 @@ def history(
     return results, accounting_error
 
 
-def write_record(directory: Path, fields: dict[str, Any]) -> None:
+def write_record(
+    directory: Path, fields: dict[str, Any], *, filename: str = "job.json"
+) -> None:
     """Atomically write a private diagnostic job record."""
     temp_path = None
     try:
@@ -447,7 +772,7 @@ def write_record(directory: Path, fields: dict[str, Any]) -> None:
             mode="w",
             encoding="utf-8",
             dir=directory,
-            prefix=".job.",
+            prefix=f".{filename}.",
             suffix=".tmp",
             delete=False,
         ) as temporary:
@@ -455,7 +780,7 @@ def write_record(directory: Path, fields: dict[str, Any]) -> None:
             temporary.write(json.dumps(fields, default=str))
             temporary.flush()
             os.fsync(temporary.fileno())
-        temp_path.replace(directory / "job.json")
+        temp_path.replace(directory / filename)
     except BaseException:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)

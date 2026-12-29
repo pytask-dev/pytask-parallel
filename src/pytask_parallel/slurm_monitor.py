@@ -21,11 +21,15 @@ from pytask import TaskProgress
 from pytask import TaskResult
 
 from pytask_parallel import slurm_cli
+from pytask_parallel.slurm_arrays import find_array_row
+from pytask_parallel.slurm_arrays import find_array_state
 from pytask_parallel.slurm_cli import SLURM_RPC
 from pytask_parallel.slurm_cli import same_job_name
 from pytask_parallel.slurm_recovery import FAILED_STATES
 from pytask_parallel.slurm_recovery import TERMINAL_STATES
+from pytask_parallel.slurm_recovery import PriorJob
 from pytask_parallel.slurm_recovery import history
+from pytask_parallel.slurm_recovery import history_array
 from pytask_parallel.slurm_recovery import remove_directory
 from pytask_parallel.slurm_recovery import write_record
 
@@ -53,7 +57,15 @@ _StatusObservation = tuple[
 class SlurmJob(Future[TaskResult]):
     """Request cancellation immediately, keeping capacity until Slurm confirms."""
 
-    def __init__(self, client: SlurmCLI, number: int, directory: Path) -> None:
+    def __init__(
+        self,
+        client: SlurmCLI,
+        number: int,
+        directory: Path,
+        *,
+        index: int | None = None,
+        record_filename: str = "job.json",
+    ) -> None:
         super().__init__()
         self._lock = RLock()
         self.client = client
@@ -70,8 +82,21 @@ class SlurmJob(Future[TaskResult]):
         self.completed = False
         self.outage_since: float | None = None
         self.number = number
+        self.index = index
         self.directory = directory
+        self.record_filename = record_filename
         self.missing_since: float | None = None
+        self.batcher: Any = None
+        self.submitted = True
+        self._staged: Any = None
+        self._batch_group: Any = None
+        self.persistent_running = False
+
+    def progress_identity(self) -> str:
+        """Identify the Slurm job or array element in progress reports."""
+        if self.index is not None:
+            return f"{self.number}_{self.index}"
+        return str(self.number)
 
     def report_state(self, state: str, reason: str | None = None) -> None:
         """Publish the latest observation without querying the controller."""
@@ -83,7 +108,7 @@ class SlurmJob(Future[TaskResult]):
                 status = TaskExecutionStatus.CANCELLING
             elif state not in _PROGRESS:
                 reason = state
-            self.publish(TaskProgress(status, str(self.number), reason))
+            self.publish(TaskProgress(status, self.progress_identity(), reason))
 
     def record_state(self, **fields: object) -> None:
         """Publish changes without depending on the diagnostic file for scheduling."""
@@ -95,7 +120,7 @@ class SlurmJob(Future[TaskResult]):
             updated = {**self.record, **fields}
             self.record = updated
             try:
-                write_record(self.directory, updated)
+                write_record(self.directory, updated, filename=self.record_filename)
             except Exception as error:  # noqa: BLE001
                 logging.getLogger(__name__).warning(
                     "Cannot record Slurm job %s for %s: %s",
@@ -106,6 +131,9 @@ class SlurmJob(Future[TaskResult]):
 
     def cancel(self) -> bool:
         """Request cancellation and let the monitor retry until confirmed."""
+        batcher = self.batcher
+        if batcher is not None and not self.submitted:
+            return batcher.cancel_job(self)
         with SLURM_RPC, self._lock:
             if self.done() or self.completed:
                 return self.cancelled()
@@ -131,7 +159,11 @@ class SlurmJob(Future[TaskResult]):
             expected = self.record.get("name")
             try:
                 if expected:
-                    current = self.client.Job.load(self.number)
+                    if self.index is not None:
+                        rows = self.client.Jobs.load(ids=[self.number])
+                        current = find_array_row(rows, self.number, self.index)
+                    else:
+                        current = self.client.Job.load(self.number)
                     if current is None:
                         self.cancel_error = "job record not found"
                         return
@@ -144,7 +176,12 @@ class SlurmJob(Future[TaskResult]):
                         self.cancel_blocked = True
                         self.cancel_error = f"job is already {state}"
                         return
-                self.client.Job(self.number).cancel()
+                target: int | str = (
+                    f"{self.number}_{self.index}"
+                    if self.index is not None
+                    else self.number
+                )
+                self.client.Job(target).cancel()
             except Exception as error:  # noqa: BLE001
                 self.cancel_error = str(error)
                 return
@@ -169,7 +206,7 @@ class SlurmJob(Future[TaskResult]):
         with SLURM_RPC, self._lock:
             self._attempt_cancel()
 
-    def cancel_snapshot_request(self) -> tuple[int, str | None] | None:
+    def cancel_snapshot_request(self) -> tuple[int, str | None, int | None] | None:
         """Return lookup fields while cancellation still needs confirmation."""
         with self._lock:
             if (
@@ -180,7 +217,7 @@ class SlurmJob(Future[TaskResult]):
                 or self.completed
             ):
                 return None
-            return self.number, self.record.get("name")
+            return self.number, self.record.get("name"), self.index
 
     def cancel_snapshot_ready(
         self,
@@ -244,7 +281,10 @@ class SlurmJob(Future[TaskResult]):
     @property
     def identity(self) -> int | str:
         """Keep jobs distinct when Slurm recycles numeric IDs."""
-        return self.record.get("name", self.number)
+        name = self.record.get("name")
+        if self.index is not None:
+            return f"{name if name is not None else self.number}[{self.index}]"
+        return name if name is not None else self.number
 
     def observe(self, state: str | None) -> None:
         """Keep the per-profile running count current."""
@@ -348,7 +388,10 @@ class SlurmJob(Future[TaskResult]):
                 return
             if unknown:
                 reason += ", job may still be running"
-            message = f"Slurm job {self.number}: {reason}. See {self.directory}/job.log"
+            message = (
+                f"Slurm job {self.progress_identity()}: {reason}. "
+                f"See {self.directory}/job.log"
+            )
             self.record_state(error=reason)
             error = ExecutionStateUnknownError if unknown else RuntimeError
             if not self.done():
@@ -405,7 +448,7 @@ class SlurmMonitor:
                     self.stop.set()
                 break
 
-    def _controller_states(  # noqa: C901
+    def _controller_states(  # noqa: C901, PLR0912
         self,
         pending: dict[int | str, tuple[SlurmJob, float]],
         active: list[int | str],
@@ -420,22 +463,33 @@ class SlurmMonitor:
             )
             for key in active:
                 number, expected, _ = meta[key]
-                row = snapshot.get(number)
-                if row is not None and same_job_name(
-                    expected, getattr(row, "name", None)
-                ):
-                    states[key] = row.state
-                    if row.state == "PENDING":
-                        reasons[key] = getattr(row, "state_reason", None)
+                job = pending[key][0]
+                index = getattr(job, "index", None)
+                if index is not None:
+                    state, reason = find_array_state(snapshot, number, index, expected)
+                    states[key] = state
+                    if reason is not None:
+                        reasons[key] = reason
                 else:
-                    states[key] = None
-            missing = [
+                    row = snapshot.get(number)
+                    if row is not None and same_job_name(
+                        expected, getattr(row, "name", None)
+                    ):
+                        states[key] = row.state
+                        if row.state == "PENDING":
+                            reasons[key] = getattr(row, "state_reason", None)
+                    else:
+                        states[key] = None
+            missing_normal = [
                 (number, name, None)
                 for key in active
                 for number, name, accounting in (meta[key],)
-                if states[key] is None and accounting and name is not None
+                if states[key] is None
+                and accounting
+                and name is not None
+                and getattr(pending[key][0], "index", None) is None
             ]
-            resolved_history, accounting_error = history(missing)
+            resolved_history, accounting_error = history(missing_normal)
             if accounting_error is not None:
                 logging.getLogger(__name__).warning(
                     "Cannot check Slurm accounting for active jobs: %s",
@@ -446,9 +500,42 @@ class SlurmMonitor:
                 if (
                     states[key] is None
                     and expected is not None
+                    and getattr(pending[key][0], "index", None) is None
                     and (number, expected) in resolved_history
                 ):
                     states[key] = resolved_history[(number, expected)]
+            missing_array = [
+                PriorJob(
+                    name=meta[key][1] or "",
+                    number=meta[key][0],
+                    path=pending[key][0].directory,
+                    created_at=0.0,
+                    array_task_id=getattr(pending[key][0], "index", None),
+                )
+                for key in active
+                if states[key] is None
+                and meta[key][2]
+                and meta[key][1] is not None
+                and getattr(pending[key][0], "index", None) is not None
+            ]
+            if missing_array:
+                array_history, array_error = history_array(missing_array)
+                if array_error is not None:
+                    accounting_error = accounting_error or array_error
+                    logging.getLogger(__name__).warning(
+                        "Cannot check Slurm accounting for active array elements: %s",
+                        array_error,
+                    )
+                for record in missing_array:
+                    if record.identity in array_history:
+                        for key in active:
+                            job = pending[key][0]
+                            if (
+                                getattr(job, "index", None) == record.array_task_id
+                                and meta[key][0] == record.number
+                                and meta[key][1] == record.name
+                            ):
+                                states[key] = array_history[record.identity]
             if accounting_error is not None:
                 for key in active:
                     number, name, accounting = meta[key]
@@ -548,11 +635,11 @@ class SlurmMonitor:
     ) -> None:
         if self.stop.is_set():
             return
-        requests: list[tuple[SlurmJob, int, str | None]] = []
+        requests: list[tuple[SlurmJob, int, str | None, int | None]] = []
         for job, _ in pending.values():
             request = job.cancel_snapshot_request()
             if request is not None:
-                requests.append((job, request[0], request[1]))
+                requests.append((job, request[0], request[1], request[2]))
         if not requests:
             return
         with SLURM_RPC:
@@ -560,21 +647,25 @@ class SlurmMonitor:
                 return
             try:
                 snapshot = self.client.Jobs.load(
-                    ids=sorted({number for _, number, _ in requests})
+                    ids=sorted({number for _, number, _, _ in requests})
                 )
             except Exception as error:  # noqa: BLE001
-                for job, _, _ in requests:
+                for job, _, _, _ in requests:
                     job.cancel_snapshot_mark(error=error)
                 return
-            for job, number, expected in requests:
+            for job, number, expected, index in requests:
                 if self.stop.is_set():
                     return
-                if not job.cancel_snapshot_ready(
-                    number, expected, snapshot.get(number), None
-                ):
+                row = (
+                    find_array_row(snapshot, number, index)
+                    if index is not None
+                    else snapshot.get(number)
+                )
+                if not job.cancel_snapshot_ready(number, expected, row, None):
                     continue
+                target: int | str = f"{number}_{index}" if index is not None else number
                 try:
-                    self.client.Job(number).cancel()
+                    self.client.Job(target).cancel()
                 except Exception as error:  # noqa: BLE001
                     job.cancel_snapshot_mark(error=error)
                 else:

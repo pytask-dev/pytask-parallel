@@ -14,7 +14,6 @@ from threading import Thread
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import cast
 from unittest.mock import Mock
 
 import cloudpickle
@@ -28,8 +27,9 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 from pytask import hookimpl
 
-from pytask_parallel import slurm
+from pytask_parallel import slurm_cli
 from pytask_parallel import slurm_persistent
+from pytask_parallel import slurm_submission
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.workers import bootstrap as bootstrap_module
@@ -40,6 +40,7 @@ from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.persistent import run as run_persistent_worker
 from pytask_parallel.workers.serialization import serialize_argument
 from pytask_parallel.workers.session import close_worker_sessions
+from pytask_parallel.workers.session import owned_sessions
 from pytask_parallel.workers.session import run_persistent_task
 from pytask_parallel.workers.session import run_persistent_task_async
 from pytask_parallel.workers.session import worker_session_key
@@ -474,7 +475,7 @@ def test_persistent_completed_allocation_without_result_fails_task(
     tmp_path, monkeypatch
 ):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client = Mock()
     calls: list[dict] = []
     _submitter(client, calls)
@@ -507,7 +508,7 @@ def test_persistent_completed_allocation_result_within_grace_succeeds(
     tmp_path, monkeypatch
 ):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client = Mock()
     calls: list[dict] = []
     _submitter(client, calls)
@@ -631,7 +632,7 @@ def test_persistent_reused_allocation_survives_task_record_write_failure(
         monitor.poll()
         assert first.result(timeout=0).stdout == "one"
         assert allocation.current is None
-        real_write = slurm._write_record  # noqa: SLF001
+        real_write = slurm_persistent.write_record
 
         def failing_write(directory, fields, *, filename="job.json"):
             if filename == "task.json":
@@ -639,7 +640,7 @@ def test_persistent_reused_allocation_survives_task_record_write_failure(
                 raise OSError(msg)
             return real_write(directory, fields, filename=filename)
 
-        monkeypatch.setattr(slurm, "_write_record", failing_write)
+        monkeypatch.setattr(slurm_persistent, "write_record", failing_write)
         second_task = _task(tmp_path, "two")
         with pytest.raises(OSError, match="disk full"):
             backend.submit(second_task, second_task)
@@ -647,7 +648,7 @@ def test_persistent_reused_allocation_survives_task_record_write_failure(
         assert allocation.directory.exists()
         assert allocation in backend._persistent._allocations  # noqa: SLF001
         assert set(tmp_path.iterdir()) == {allocation.directory}
-        monkeypatch.setattr(slurm, "_write_record", real_write)
+        monkeypatch.setattr(slurm_persistent, "write_record", real_write)
         third_task = _task(tmp_path, "three")
         third = backend.submit(third_task, third_task)
         assert third.number == 700
@@ -1023,7 +1024,7 @@ def test_persistent_runtime_bootstrap_change_uses_separate_allocation(
     calls: list[dict] = []
     _submitter(client, calls)
     monitor, backend = _backend(tmp_path, client)
-    original_plan = slurm.plan_launch
+    original_plan = slurm_submission.plan_launch
     plan_calls = [0]
 
     def plan(runtime, working_directory, base_env):
@@ -1043,7 +1044,7 @@ def test_persistent_runtime_bootstrap_change_uses_separate_allocation(
             )
         return launch
 
-    monkeypatch.setattr(slurm, "plan_launch", plan)
+    monkeypatch.setattr(slurm_submission, "plan_launch", plan)
     try:
         first_task = _task(tmp_path, "a")
         first = backend.submit(first_task, first_task)
@@ -1130,74 +1131,44 @@ def test_persistent_worker_state_serializes_heartbeat_writes(tmp_path, monkeypat
             update_thread.join(timeout=5)
 
 
-class _PauseLock:
-    def __init__(self) -> None:
-        self.waiting = Event()
-        self.allow = Event()
-
-    def acquire(self, *, blocking: bool = True):
-        if not blocking:
-            return True
-        self.waiting.set()
-        assert self.allow.wait(5)
-        return True
-
-    def release(self) -> None:
-        pass
-
-    def __enter__(self):
-        self.acquire()
-        return self
-
-    def __exit__(self, *_args):
-        self.release()
-        return False
-
-
 def _run_session_close_race(monkeypatch, *, asynchronously: bool) -> None:
     plugin = RecordingPlugin()
     _install_plugin(monkeypatch, plugin)
     worker = TaskWorker()
     runtime = "race-runtime"
     key = worker_session_key(worker, runtime)
-    entry = session_module._get_entry(worker, runtime)  # noqa: SLF001
-    gate = _PauseLock()
-    entry.lock = cast("Any", gate)
+    task = TaskWithoutPath(name="race", function=lambda: 1)
     results: list[TaskResult] = []
     errors: list[BaseException] = []
-    task = TaskWithoutPath(name="race", function=lambda: 1)
 
-    def run() -> None:
-        try:
-            if asynchronously:
-                result = asyncio.run(run_persistent_task_async(worker, runtime, task))
-            else:
-                result = run_persistent_task(worker, runtime, task)
-            results.append(result)
-        except BaseException as error:  # noqa: BLE001
-            errors.append(error)
+    with owned_sessions() as sessions:
+        first = run_persistent_task(worker, runtime, task)
+        assert first.exc_info is None
+        session = sessions._sessions[key]  # noqa: SLF001
+        session.close()
+        assert session.closing
 
-    thread = Thread(target=run)
-    thread.start()
-    try:
-        assert gate.waiting.wait(5)
-        with session_module._LOCK:  # noqa: SLF001
-            assert session_module._SESSIONS.pop(key) is entry  # noqa: SLF001
-        entry.session.close()
-        gate.allow.set()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-        assert errors == []
+        if asynchronously:
+            result = asyncio.run(run_persistent_task_async(worker, runtime, task))
+        else:
+            result = run_persistent_task(worker, runtime, task)
+        results.append(result)
+        errors_after = errors
+        assert errors_after == []
         assert len(results) == 1
         assert results[0].exc_info is None
-        replacement = session_module._get_entry(worker, runtime)  # noqa: SLF001
-        assert replacement is not entry
-        assert not replacement.session.closed
-        assert len(plugin.sessions) == 1
-        assert replacement.session is plugin.sessions[0]
-    finally:
-        gate.allow.set()
-        thread.join(timeout=5)
+        replacement = sessions._sessions[key]  # noqa: SLF001
+        assert replacement is not session
+        assert session.closed
+        assert not replacement.closed
+        assert len(plugin.sessions) == 2
+        assert replacement is plugin.sessions[1]
+        assert len([event for event in plugin.events if event[0] == "setup"]) == 2
+        assert len([event for event in plugin.events if event[0] == "teardown"]) == 1
+        assert close_worker_sessions(runtime_id=runtime) == []
+        assert replacement.closed
+        assert len([event for event in plugin.events if event[0] == "teardown"]) == 2
+    assert session_module._DESERIALIZED_SESSIONS._sessions == {}  # noqa: SLF001
 
 
 def test_persistent_sync_session_cache_recovers_from_close_race(monkeypatch):
@@ -1213,9 +1184,9 @@ def test_persistent_missing_controller_blocks_after_grace(tmp_path, monkeypatch)
     calls: list[dict] = []
     _submitter(client, calls)
     monitor, backend = _backend(tmp_path, client, accounting=True)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     try:
         task = _task(tmp_path, "job")
         job = backend.submit(task, task)
@@ -1493,6 +1464,56 @@ def test_persistent_worker_teardown_failure_is_recorded_and_preserved(
         if thread is not None and thread.is_alive():
             thread.join(timeout=5)
         backend.shutdown()
+
+
+def test_persistent_worker_owns_session_registry(tmp_path, monkeypatch):
+    plugin = RecordingPlugin()
+    _install_plugin(monkeypatch, plugin)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module_path = tmp_path / "owned_sessions_task.py"
+    module_path.write_text(
+        "from pathlib import Path\n"
+        "from pytask_parallel.workers import session\n"
+        "def task_owned():\n"
+        "    assert session.current_sessions() is not (\n"
+        "        session._DESERIALIZED_SESSIONS  # noqa: SLF001\n"
+        "    )\n"
+        "    Path('owned.txt').write_text('owned')\n",
+        encoding="utf-8",
+    )
+    module = importlib.import_module("owned_sessions_task")
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client, working_directory=tmp_path)
+    thread = None
+    try:
+        task = Task(
+            base_name="owned",
+            path=module_path,
+            function=module.task_owned,
+        )
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        thread, errors = _start_worker(allocation.directory, tmp_path)
+        _wait_for_file(job.directory / "result")
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        monitor.poll()
+        assert job.result(timeout=5).exc_info is None
+        assert (tmp_path / "owned.txt").read_text(encoding="utf-8") == "owned"
+        assert session_module._DESERIALIZED_SESSIONS._sessions == {}  # noqa: SLF001
+        backend.shutdown()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert errors == []
+    finally:
+        if thread is not None and thread.is_alive():
+            backend.shutdown()
+            thread.join(timeout=5)
+        backend.shutdown()
+    assert len(plugin.sessions) == 1
+    assert plugin.sessions[0].closed
+    assert session_module._DESERIALIZED_SESSIONS._sessions == {}  # noqa: SLF001
 
 
 def test_persistent_worker_replacement_creates_fresh_session(  # noqa: PLR0915

@@ -30,6 +30,7 @@ from pytask import build
 from pytask_parallel import adapters
 from pytask_parallel import slurm
 from pytask_parallel import slurm_cli
+from pytask_parallel import slurm_monitor
 from pytask_parallel.adapters import create_slurm_executor
 from pytask_parallel.slurm import SlurmJob
 from pytask_parallel.slurm_cli import SlurmCommandError
@@ -553,7 +554,7 @@ def test_monitor_record_failure_keeps_job_tracking(tmp_path, monkeypatch):
     job.running_ids = set()
     monitor.jobs["ours"] = (job, 30)
     monkeypatch.setattr(
-        slurm, "_write_record", Mock(side_effect=TypeError("bad record"))
+        slurm_monitor, "write_record", Mock(side_effect=TypeError("bad record"))
     )
     monitor.poll()
     assert job.record["state"] == "RUNNING"
@@ -756,8 +757,8 @@ def test_restart_accounting_resolves_idless_array_and_reports_ambiguity(
     tmp_path, monkeypatch
 ):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     client.Jobs.load.return_value = {}
     directory = tmp_path / "jobs"
     directory.mkdir(mode=0o700, parents=True)
@@ -1525,7 +1526,7 @@ def task_fit(data=Path("source")): pass
 
 def test_restart_ignores_valid_stopped_persistent_allocation(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     client.Jobs.load.return_value = {}
     folder = tmp_path / "alloc"
     folder.mkdir(mode=0o700)

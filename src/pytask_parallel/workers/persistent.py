@@ -36,6 +36,7 @@ from pytask_parallel.workers.bootstrap import initialize_worker
 from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.process import publish_result
 from pytask_parallel.workers.session import close_worker_sessions
+from pytask_parallel.workers.session import owned_sessions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -233,159 +234,164 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
     completed = 0
     reason = "stopped"
     last_activity = time.monotonic()
-    try:
-        while True:
-            if stop_requested.is_set():
-                reason = "signal"
-                break
-            if stop_file.exists():
-                reason = "stopped"
-                break
-            entry = None
-            try:
-                for candidate in sorted(inbox.iterdir(), key=lambda p: p.name):
-                    if candidate.name.startswith(".") or candidate.is_symlink():
-                        continue
-                    if not candidate.is_file():
-                        continue
-                    entry = candidate
+    with owned_sessions():
+        try:
+            while True:
+                if stop_requested.is_set():
+                    reason = "signal"
                     break
-            except FileNotFoundError:
-                inbox.mkdir(parents=True, exist_ok=True)
-                claimed.mkdir(parents=True, exist_ok=True)
-            if entry is not None:
-                target = claimed / entry.name
+                if stop_file.exists():
+                    reason = "stopped"
+                    break
+                entry = None
                 try:
-                    entry.replace(target)
-                except OSError:
-                    continue
-                try:
-                    assignment = json.loads(target.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, ValueError):
-                    target.unlink(missing_ok=True)
-                    continue
-                task_name = (
-                    assignment.get("task") if isinstance(assignment, dict) else None
-                )
-                if not _valid_task_name(task_name):
-                    target.unlink(missing_ok=True)
-                    continue
-                task_dir = work_root / task_name
-                if (
-                    task_dir.is_symlink()
-                    or not task_dir.is_dir()
-                    or task_dir.resolve().parent != work_root
-                ):
-                    target.unlink(missing_ok=True)
-                    continue
-                if (task_dir / "cancel").exists():
-                    _write_json(
-                        task_dir / "cancelled",
-                        {"time": time.time(), "allocation": allocation.name},
+                    for candidate in sorted(inbox.iterdir(), key=lambda p: p.name):
+                        if candidate.name.startswith(".") or candidate.is_symlink():
+                            continue
+                        if not candidate.is_file():
+                            continue
+                        entry = candidate
+                        break
+                except FileNotFoundError:
+                    inbox.mkdir(parents=True, exist_ok=True)
+                    claimed.mkdir(parents=True, exist_ok=True)
+                if entry is not None:
+                    target = claimed / entry.name
+                    try:
+                        entry.replace(target)
+                    except OSError:
+                        continue
+                    try:
+                        assignment = json.loads(target.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        target.unlink(missing_ok=True)
+                        continue
+                    task_name = (
+                        assignment.get("task") if isinstance(assignment, dict) else None
                     )
-                    state.update(state="idle", current_task=None)
-                    target.unlink(missing_ok=True)
-                    last_activity = time.monotonic()
-                    continue
-                try:
-                    task_bootstrap = WorkerBootstrap.read(task_dir)
-                    if task_bootstrap.runtime_id != bootstrap.runtime_id:
-                        msg = "Task runtime does not match its Slurm allocation."
-                        raise RuntimeError(msg)  # noqa: TRY301
-                except Exception as error:  # noqa: BLE001
-                    publish_result(task_dir, _failure_result(error))
-                    target.unlink(missing_ok=True)
-                    continue
-                if (task_dir / "cancel").exists():
-                    _write_json(
-                        task_dir / "cancelled",
-                        {"time": time.time(), "allocation": allocation.name},
-                    )
-                    state.update(state="idle", current_task=None)
-                    target.unlink(missing_ok=True)
-                    last_activity = time.monotonic()
-                    continue
-                _write_json(task_dir / "running", {"time": time.time()})
-                state.update(state="running", current_task=task_dir.name)
-                try:
-                    with (task_dir / "input").open("rb") as stream:
-                        invocation, argument = cloudpickle.load(stream)
-                    if isinstance(invocation, WorkerInvocation) and not (
-                        invocation.persistent
+                    if not _valid_task_name(task_name):
+                        target.unlink(missing_ok=True)
+                        continue
+                    task_dir = work_root / task_name
+                    if (
+                        task_dir.is_symlink()
+                        or not task_dir.is_dir()
+                        or task_dir.resolve().parent != work_root
                     ):
-                        invocation = replace(invocation, persistent=True)
-                    result = invocation(argument)
+                        target.unlink(missing_ok=True)
+                        continue
+                    if (task_dir / "cancel").exists():
+                        _write_json(
+                            task_dir / "cancelled",
+                            {"time": time.time(), "allocation": allocation.name},
+                        )
+                        state.update(state="idle", current_task=None)
+                        target.unlink(missing_ok=True)
+                        last_activity = time.monotonic()
+                        continue
+                    try:
+                        task_bootstrap = WorkerBootstrap.read(task_dir)
+                        if task_bootstrap.runtime_id != bootstrap.runtime_id:
+                            msg = "Task runtime does not match its Slurm allocation."
+                            raise RuntimeError(msg)  # noqa: TRY301
+                    except Exception as error:  # noqa: BLE001
+                        publish_result(task_dir, _failure_result(error))
+                        target.unlink(missing_ok=True)
+                        continue
+                    if (task_dir / "cancel").exists():
+                        _write_json(
+                            task_dir / "cancelled",
+                            {"time": time.time(), "allocation": allocation.name},
+                        )
+                        state.update(state="idle", current_task=None)
+                        target.unlink(missing_ok=True)
+                        last_activity = time.monotonic()
+                        continue
+                    _write_json(task_dir / "running", {"time": time.time()})
+                    state.update(state="running", current_task=task_dir.name)
+                    try:
+                        with (task_dir / "input").open("rb") as stream:
+                            invocation, argument = cloudpickle.load(stream)
+                        if isinstance(invocation, WorkerInvocation) and not (
+                            invocation.persistent
+                        ):
+                            invocation = replace(invocation, persistent=True)
+                        result = invocation(argument)
+                        if stop_requested.is_set():
+                            raise _StopRequested  # noqa: TRY301
+                        if not isinstance(result, TaskResult):
+                            msg = "Invalid worker result"
+                            raise TypeError(msg)  # noqa: TRY301
+                    except Exception as error:  # noqa: BLE001
+                        result = _failure_result(error)
                     if stop_requested.is_set():
                         raise _StopRequested  # noqa: TRY301
-                    if not isinstance(result, TaskResult):
-                        msg = "Invalid worker result"
-                        raise TypeError(msg)  # noqa: TRY301
-                except Exception as error:  # noqa: BLE001
-                    result = _failure_result(error)
-                if stop_requested.is_set():
-                    raise _StopRequested  # noqa: TRY301
-                publish_result(task_dir, result)
-                completed += 1
-                state.update(state="idle", current_task=None, tasks_completed=completed)
-                target.unlink(missing_ok=True)
-                last_activity = time.monotonic()
-                if max_tasks is not None and completed >= max_tasks:
-                    reason = "max_tasks"
+                    publish_result(task_dir, result)
+                    completed += 1
+                    state.update(
+                        state="idle", current_task=None, tasks_completed=completed
+                    )
+                    target.unlink(missing_ok=True)
+                    last_activity = time.monotonic()
+                    if max_tasks is not None and completed >= max_tasks:
+                        reason = "max_tasks"
+                        break
+                    continue
+                if time.monotonic() - last_activity >= idle_timeout:
+                    reason = "idle_timeout"
                     break
-                continue
-            if time.monotonic() - last_activity >= idle_timeout:
-                reason = "idle_timeout"
-                break
-            time.sleep(poll_interval)
-    except (_StopRequested, KeyboardInterrupt):
-        reason = "signal"
-    finally:
-        closing[0] = True
-        state.update(state="stopping", current_task=None, tasks_completed=completed)
-        try:
-            session_errors = close_worker_sessions(runtime_id=bootstrap.runtime_id)
-        except BaseException as error:  # noqa: BLE001
-            session_errors = [error]
-        formatted_errors = [
-            "".join(traceback.format_exception(type(error), error, error.__traceback__))
-            for error in session_errors
-        ]
-        for error in session_errors:
-            logger.error(
-                "Failed to close a pytask worker session.",
-                exc_info=(type(error), error, error.__traceback__),
+                time.sleep(poll_interval)
+        except (_StopRequested, KeyboardInterrupt):
+            reason = "signal"
+        finally:
+            closing[0] = True
+            state.update(state="stopping", current_task=None, tasks_completed=completed)
+            try:
+                session_errors = close_worker_sessions(runtime_id=bootstrap.runtime_id)
+            except BaseException as error:  # noqa: BLE001
+                session_errors = [error]
+            formatted_errors = [
+                "".join(
+                    traceback.format_exception(type(error), error, error.__traceback__)
+                )
+                for error in session_errors
+            ]
+            for error in session_errors:
+                logger.error(
+                    "Failed to close a pytask worker session.",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+            _write_json(
+                allocation / "teardown.json",
+                {
+                    "ok": not formatted_errors,
+                    "errors": formatted_errors,
+                    "time": time.time(),
+                },
             )
-        _write_json(
-            allocation / "teardown.json",
-            {
-                "ok": not formatted_errors,
-                "errors": formatted_errors,
-                "time": time.time(),
-            },
-        )
-        state.update(
-            state="stopping",
-            current_task=None,
-            tasks_completed=completed,
-            session_teardown_errors=formatted_errors,
-        )
-        state.close()
-        state.update(
-            state="stopped",
-            current_task=None,
-            tasks_completed=completed,
-            session_teardown_errors=formatted_errors,
-        )
-        _write_json(
-            allocation / "stopped",
-            {
-                "reason": reason,
-                "tasks_completed": completed,
-                "time": time.time(),
-                "teardown_errors": formatted_errors,
-            },
-        )
-        _restore_stop_handlers(previous_handlers)
+            state.update(
+                state="stopping",
+                current_task=None,
+                tasks_completed=completed,
+                session_teardown_errors=formatted_errors,
+            )
+            state.close()
+            state.update(
+                state="stopped",
+                current_task=None,
+                tasks_completed=completed,
+                session_teardown_errors=formatted_errors,
+            )
+            _write_json(
+                allocation / "stopped",
+                {
+                    "reason": reason,
+                    "tasks_completed": completed,
+                    "time": time.time(),
+                    "teardown_errors": formatted_errors,
+                },
+            )
+            _restore_stop_handlers(previous_handlers)
 
 
 if __name__ == "__main__":

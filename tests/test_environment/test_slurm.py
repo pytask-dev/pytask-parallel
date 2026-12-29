@@ -155,7 +155,7 @@ def test_slurm_array_uses_prepared_runtime_for_every_element(tmp_path, monkeypat
     runtime = make_runtime(tmp_path)
     handle = FakeHandle(runtime)
     client = Mock()
-    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    monkeypatch.setattr(slurm_cli, "_SLURM_CLIENT", client)
     client.Jobs.load.return_value = {}
     client.JobSubmitDescription.return_value.submit.return_value = 7
     monitor = SlurmMonitor(100)
@@ -221,7 +221,7 @@ def test_slurm_persistent_uses_prepared_runtime_for_allocation_and_tasks(
     runtime = make_runtime(tmp_path)
     handle = FakeHandle(runtime)
     client = Mock()
-    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    monkeypatch.setattr(slurm_cli, "_SLURM_CLIENT", client)
     client.Jobs.load.return_value = {}
     client.JobSubmitDescription.return_value.submit.return_value = 7
     monitor = SlurmMonitor(100)

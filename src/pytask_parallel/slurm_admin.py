@@ -12,7 +12,24 @@ import cloudpickle
 from pytask import ExecutionStateUnknownError
 from pytask import TaskResult
 
-from pytask_parallel import slurm as slurm_api
+from pytask_parallel import slurm_cli
+from pytask_parallel.slurm_arrays import array_rows
+from pytask_parallel.slurm_arrays import find_array_row
+from pytask_parallel.slurm_arrays import find_array_state
+from pytask_parallel.slurm_arrays import waiting_matches
+from pytask_parallel.slurm_cli import same_job_name
+from pytask_parallel.slurm_recovery import TERMINAL_STATES
+from pytask_parallel.slurm_recovery import PriorJob
+from pytask_parallel.slurm_recovery import RecordMeta
+from pytask_parallel.slurm_recovery import history
+from pytask_parallel.slurm_recovery import history_array
+from pytask_parallel.slurm_recovery import read_job_record
+from pytask_parallel.slurm_recovery import read_regular_bytes
+from pytask_parallel.slurm_recovery import record_meta
+from pytask_parallel.slurm_recovery import remove_directory
+from pytask_parallel.slurm_recovery import stopped_state
+from pytask_parallel.slurm_recovery import validate_work_dir
+from pytask_parallel.slurm_recovery import write_record
 
 _TERMINAL_CLASSES = {"terminal_with_result", "terminal_without_result"}
 
@@ -23,7 +40,7 @@ class _Entry:
     path: Path | None
     kind: str
     data: dict[str, Any] | None = None
-    meta: slurm_api._RecordMeta | None = None
+    meta: RecordMeta | None = None
     error: str | None = None
     report: dict[str, Any] | None = None
 
@@ -62,9 +79,7 @@ def _discover(work_dir: Path) -> list[_Entry]:  # noqa: C901, PLR0912
             continue
         entry = _Entry(directory=child, path=path, kind=kind)
         try:
-            data = slurm_api._read_job_record(  # noqa: SLF001
-                path, kind="job record"
-            )
+            data = read_job_record(path, kind="job record")
             if data is None:
                 continue
             if kind == "persistent_task":
@@ -89,7 +104,7 @@ def _discover(work_dir: Path) -> list[_Entry]:  # noqa: C901, PLR0912
                     msg = f"Invalid Slurm job record in {path}."
                     raise ExecutionStateUnknownError(msg)  # noqa: TRY301
                 entry.data = data
-                entry.meta = slurm_api._RecordMeta(  # noqa: SLF001
+                entry.meta = RecordMeta(
                     name=name,
                     state=state,
                     number=None,
@@ -102,7 +117,7 @@ def _discover(work_dir: Path) -> list[_Entry]:  # noqa: C901, PLR0912
                 )
             else:
                 entry.data = data
-                entry.meta = slurm_api._record_meta(data, path)  # noqa: SLF001
+                entry.meta = record_meta(data, path)
         except ExecutionStateUnknownError as error:
             entry.error = str(error)
         entries.append(entry)
@@ -112,7 +127,7 @@ def _discover(work_dir: Path) -> list[_Entry]:  # noqa: C901, PLR0912
 def _result_status(directory: Path) -> tuple[str, str | None]:
     path = directory / "result"
     try:
-        data = slurm_api._read_regular_bytes(path, "job result")  # noqa: SLF001
+        data = read_regular_bytes(path, "job result")
     except ExecutionStateUnknownError as error:
         return "invalid", str(error)
     if data is None:
@@ -127,7 +142,7 @@ def _result_status(directory: Path) -> tuple[str, str | None]:
 
 
 def _stopped_marker(directory: Path) -> tuple[bool, str | None]:
-    status, errors, diagnostic = slurm_api.stopped_state(directory)
+    status, errors, diagnostic = stopped_state(directory)
     if status == "missing":
         return False, None
     if status == "invalid":
@@ -162,7 +177,7 @@ def _controller_rows(
     if not ids and not names:
         return {}, None
     try:
-        with slurm_api._RPC:  # noqa: SLF001
+        with slurm_cli.SLURM_RPC:
             rows = client.Jobs.load(ids=ids or None, names=names or None)
         return rows, None  # noqa: TRY300
     except Exception as error:  # noqa: BLE001
@@ -185,22 +200,17 @@ def _normal_rows(rows: dict[int | str, Any]) -> list[tuple[int, Any]]:
     return result
 
 
-def _resolved_array_number(
-    meta: slurm_api._RecordMeta, rows: dict[int | str, Any]
-) -> int | None:
+def _resolved_array_number(meta: RecordMeta, rows: dict[int | str, Any]) -> int | None:
     if meta.number is not None:
         return meta.number
     if meta.array_task_id is None:
         return None
-    for key, row, array_id, task_id in slurm_api._array_rows(rows):  # noqa: SLF001
-        if not slurm_api._same_job_name(  # noqa: SLF001
-            meta.name, getattr(row, "name", None)
-        ):
+    for key, row, array_id, task_id in array_rows(rows):
+        if not same_job_name(meta.name, getattr(row, "name", None)):
             continue
         waiting = getattr(row, "array_tasks_waiting", None)
         matching = task_id == meta.array_task_id or (
-            isinstance(waiting, str)
-            and slurm_api._waiting_matches(waiting, meta.array_task_id)  # noqa: SLF001
+            isinstance(waiting, str) and waiting_matches(waiting, meta.array_task_id)
         )
         if matching:
             if array_id is not None:
@@ -217,28 +227,22 @@ def _match_entry_state(  # noqa: PLR0911
     assert meta is not None  # noqa: S101
     if meta.array_task_id is not None:
         number = _resolved_array_number(meta, rows)
-        state, reason = slurm_api._find_array_state(  # noqa: SLF001
-            rows, number, meta.array_task_id, meta.name
-        )
+        state, reason = find_array_state(rows, number, meta.array_task_id, meta.name)
         if state is not None:
             return state, number, reason
         row = (
-            slurm_api._find_array_row(  # noqa: SLF001
-                rows, number, meta.array_task_id
-            )
+            find_array_row(rows, number, meta.array_task_id)
             if number is not None
             else None
         )
-        if row is not None and not slurm_api._same_job_name(  # noqa: SLF001
-            meta.name, getattr(row, "name", None)
-        ):
+        if row is not None and not same_job_name(meta.name, getattr(row, "name", None)):
             return "name_mismatch", number, None
         return None, number, None
     if meta.number is not None:
         row = rows.get(meta.number)
         if row is None:
             return None, meta.number, None
-        if not slurm_api._same_job_name(meta.name, getattr(row, "name", None)):  # noqa: SLF001
+        if not same_job_name(meta.name, getattr(row, "name", None)):
             return "name_mismatch", meta.number, None
         reason = (
             getattr(row, "state_reason", None)
@@ -249,14 +253,14 @@ def _match_entry_state(  # noqa: PLR0911
     matching = [
         (key, row)
         for key, row in _normal_rows(rows)
-        if slurm_api._same_job_name(meta.name, getattr(row, "name", None))  # noqa: SLF001
+        if same_job_name(meta.name, getattr(row, "name", None))
     ]
     if not matching:
         return None, None, None
     active = [
         (key, row)
         for key, row in matching
-        if getattr(row, "state", None) not in slurm_api._TERMINAL  # noqa: SLF001
+        if getattr(row, "state", None) not in TERMINAL_STATES
     ]
     if active:
         key, row = active[0]
@@ -325,7 +329,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
 ) -> dict[str, Any]:
     """Classify every job and persistent-task record below a work directory."""
     work_dir = Path(work_dir)
-    slurm_api.validate_work_dir(work_dir)
+    validate_work_dir(work_dir)
     current_time = time.time() if now is None else now
     entries = _discover(work_dir)
     reports = {
@@ -336,7 +340,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
     ]
     if client is None and valid_jobs:
         try:
-            client = slurm_api._get_slurm_client()  # noqa: SLF001
+            client = slurm_cli.get_slurm_client()
         except Exception as error:  # noqa: BLE001
             client = None
             controller_error: Exception | None = error
@@ -366,9 +370,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
             preserved_diagnostics = stopped_error is not None
             if stopped_error is not None:
                 report["diagnostics"].append(stopped_error)
-        if (
-            not preserved_diagnostics and (meta.state in slurm_api._TERMINAL or stopped)  # noqa: SLF001
-        ):
+        if not preserved_diagnostics and (meta.state in TERMINAL_STATES or stopped):
             terminal_evidence[id(entry)] = True
         state, _state_number, reason = _match_entry_state(entry, rows)
         if state is not None:
@@ -378,9 +380,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
                 report["diagnostics"].append(
                     "Controller record name does not match this job record."
                 )
-            elif (
-                not preserved_diagnostics and state in slurm_api._TERMINAL  # noqa: SLF001
-            ):
+            elif not preserved_diagnostics and state in TERMINAL_STATES:
                 terminal_evidence[id(entry)] = True
     unique_missing: list[_Entry] = []
     for entry in valid_jobs:
@@ -389,7 +389,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
         if (
             id(entry) in terminal_evidence
             or reports[id(entry)]["controller_state"] is not None
-            or meta.state in slurm_api._TERMINAL  # noqa: SLF001
+            or meta.state in TERMINAL_STATES
             or _stopped_marker(entry.directory)[0]
         ):
             continue
@@ -397,7 +397,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
     if accounting and unique_missing:
         db = None
         try:
-            db = slurm_api._get_slurm_db()  # noqa: SLF001
+            db = slurm_cli.get_slurm_db()
         except Exception as error:  # noqa: BLE001
             accounting_error = error
         if db is not None:
@@ -406,7 +406,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
             for entry in unique_missing:
                 meta = entry.meta
                 assert meta is not None  # noqa: S101
-                job = slurm_api._PriorJob(  # noqa: SLF001
+                job = PriorJob(
                     name=meta.name,
                     number=meta.number,
                     path=entry.path or entry.directory,
@@ -418,7 +418,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
                 else:
                     normal_records.append((entry, job))
             if normal_records:
-                history, error = slurm_api._history(  # noqa: SLF001
+                resolved_history, error = history(
                     [
                         (job.number, job.name, job.created_at)
                         for _, job in normal_records
@@ -430,7 +430,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
                     state = next(
                         (
                             state
-                            for (number, name), state in history.items()
+                            for (number, name), state in resolved_history.items()
                             if name == job.name and number == job.number
                         ),
                         None,
@@ -439,15 +439,15 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
                         terminal_evidence[id(entry)] = True
                         reports[id(entry)]["controller_state"] = state
             if array_records:
-                history_array, error = slurm_api._history_array(  # noqa: SLF001
+                resolved_array_history, error = history_array(
                     [job for _, job in array_records], db=db
                 )
                 if error is not None:
                     accounting_error = accounting_error or error
                 for entry, job in array_records:
-                    if job.identity in history_array:
+                    if job.identity in resolved_array_history:
                         terminal_evidence[id(entry)] = True
-                        reports[id(entry)]["controller_state"] = history_array[
+                        reports[id(entry)]["controller_state"] = resolved_array_history[
                             job.identity
                         ]
     for entry in valid_jobs:
@@ -461,7 +461,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
         controller_state = report["controller_state"]
         is_active = (
             controller_state is not None
-            and controller_state not in slurm_api._TERMINAL  # noqa: SLF001
+            and controller_state not in TERMINAL_STATES
             and controller_state != "name_mismatch"
         )
         if is_active:
@@ -475,7 +475,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
                 report["diagnostics"].append(
                     f"Controller query failed: {controller_error}"
                 )
-            if controller_state is None and meta.state not in slurm_api._TERMINAL:  # noqa: SLF001
+            if controller_state is None and meta.state not in TERMINAL_STATES:
                 report["diagnostics"].append(
                     "Job is not present in the controller; verify before acting."
                 )
@@ -588,7 +588,7 @@ def reconcile_jobs(  # noqa: C901, PLR0912
         msg = "Slurm reconcile action must be 'report', 'clean' or 'archive'."
         raise ValueError(msg)
     work_dir = Path(work_dir)
-    slurm_api.validate_work_dir(work_dir)
+    validate_work_dir(work_dir)
     report = inspect_jobs(work_dir, client=client, accounting=accounting, now=now)
     report["action"] = action
     if action == "report":
@@ -614,7 +614,7 @@ def reconcile_jobs(  # noqa: C901, PLR0912
         directory = Path(item["directory"])
         try:
             if action == "clean":
-                if slurm_api._remove_directory(directory):  # noqa: SLF001
+                if remove_directory(directory):
                     item["applied"] = "clean"
                 else:
                     item["applied"] = "error"
@@ -784,11 +784,11 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
                 continue
             matching_rows = []
             name_mismatch = False
-            for _, row, array_id, _ in slurm_api._array_rows(rows):  # noqa: SLF001
+            for _, row, array_id, _ in array_rows(rows):
                 if array_id != number:
                     continue
                 actual = getattr(row, "name", None)
-                if not slurm_api._same_job_name(name, actual):  # noqa: SLF001
+                if not same_job_name(name, actual):
                     name_mismatch = True
                     continue
                 matching_rows.append(row)
@@ -803,11 +803,7 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
                 output.append(result)
                 continue
             states = [getattr(row, "state", None) for row in matching_rows]
-            active = [
-                state
-                for state in states
-                if state not in slurm_api._TERMINAL  # noqa: SLF001
-            ]
+            active = [state for state in states if state not in TERMINAL_STATES]
             result["controller_state"] = (
                 active[0] if active else (states[0] if states else None)
             )
@@ -859,7 +855,7 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
                 result["message"] = "Allocation name does not match the controller."
                 output.append(result)
                 continue
-            if state in slurm_api._TERMINAL:  # noqa: SLF001
+            if state in TERMINAL_STATES:
                 result["status"] = "terminal"
                 result["message"] = "Allocation is already terminal."
                 output.append(result)
@@ -899,11 +895,11 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
         if state is None:
             if accounting:
                 try:
-                    db = slurm_api._get_slurm_db()  # noqa: SLF001
+                    db = slurm_cli.get_slurm_db()
                     if meta.array_task_id is not None and resolved_number is not None:
-                        history, error = slurm_api._history_array(  # noqa: SLF001
+                        resolved_history, error = history_array(
                             [
-                                slurm_api._PriorJob(  # noqa: SLF001
+                                PriorJob(
                                     name=meta.name,
                                     number=resolved_number,
                                     path=entry.directory,
@@ -913,14 +909,14 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
                             ],
                             db=db,
                         )
-                        found = bool(history)
+                        found = bool(resolved_history)
                         if error is not None:
                             result["message"] = f"Accounting query failed: {error}"
                     else:
-                        history, error = slurm_api._history(  # noqa: SLF001
+                        resolved_history, error = history(
                             [(resolved_number, meta.name, meta.created_at)]
                         )
-                        found = bool(history)
+                        found = bool(resolved_history)
                         if error is not None:
                             result["message"] = f"Accounting query failed: {error}"
                     if found:
@@ -941,7 +937,7 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
             result["message"] = "Controller record name does not match."
             output.append(result)
             continue
-        if state in slurm_api._TERMINAL:  # noqa: SLF001
+        if state in TERMINAL_STATES:
             result["status"] = "terminal"
             result["message"] = f"Job is already {state}."
             output.append(result)
@@ -978,10 +974,10 @@ def cancel_jobs(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = "Cancellation requires yes=True or dry_run=True."
         raise ValueError(msg)
     work_dir = Path(work_dir)
-    slurm_api.validate_work_dir(work_dir)
+    validate_work_dir(work_dir)
     entries = _discover(work_dir)
     if client is None:
-        client = slurm_api._get_slurm_client()  # noqa: SLF001
+        client = slurm_cli.get_slurm_client()
     results, _, _, _ = _controller_cancel_plan(
         entries,
         list(selectors),
@@ -1019,8 +1015,8 @@ def cancel_jobs(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 output.append(item)
                 continue
             try:
-                with slurm_api._RPC:  # noqa: SLF001
-                    slurm_api._write_record(  # noqa: SLF001
+                with slurm_cli.SLURM_RPC:
+                    write_record(
                         directory,
                         {"time": time.time(), "requested": True},
                         filename="cancel",
@@ -1039,7 +1035,7 @@ def cancel_jobs(  # noqa: C901, PLR0912, PLR0913, PLR0915
             output.append(item)
             continue
         try:
-            with slurm_api._RPC:  # noqa: SLF001
+            with slurm_cli.SLURM_RPC:
                 client.Job(token).cancel()
         except Exception as error:  # noqa: BLE001
             item["status"] = "error"

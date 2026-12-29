@@ -78,11 +78,21 @@ _MAX_STATUS_INTERVAL = 180.0
 def configure_slurm_timeouts(command_timeout: float, cancel_timeout: float) -> None:
     """Configure timeouts for the process-wide Slurm CLI client."""
     global _SLURM_COMMAND_TIMEOUT, _SLURM_CANCEL_TIMEOUT  # noqa: PLW0603
-    _SLURM_COMMAND_TIMEOUT = command_timeout
-    _SLURM_CANCEL_TIMEOUT = cancel_timeout
-    if _SLURM_CLIENT is not None:
-        _SLURM_CLIENT.timeout = command_timeout
-        _SLURM_CLIENT.cancel_timeout = cancel_timeout
+    with _RPC:
+        _SLURM_COMMAND_TIMEOUT = command_timeout
+        _SLURM_CANCEL_TIMEOUT = cancel_timeout
+        if _SLURM_CLIENT is not None:
+            _SLURM_CLIENT.timeout = command_timeout
+            _SLURM_CLIENT.cancel_timeout = cancel_timeout
+
+
+def reset_slurm_client() -> None:
+    """Reset process-wide Slurm CLI configuration after a build."""
+    global _SLURM_CLIENT, _SLURM_COMMAND_TIMEOUT, _SLURM_CANCEL_TIMEOUT  # noqa: PLW0603
+    with _RPC:
+        _SLURM_CLIENT = None
+        _SLURM_COMMAND_TIMEOUT = 60.0
+        _SLURM_CANCEL_TIMEOUT = 10.0
 
 
 def _get_slurm_client() -> SlurmCLI:
@@ -619,7 +629,7 @@ class SlurmMonitor:
         self.stop = Event()
         self.thread = Thread(target=self._monitor, name="pytask-slurm", daemon=True)
         self.owners = 0
-        self._state_lock = Lock()
+        self._state_lock = RLock()
         self._status_cache: (
             tuple[
                 dict[int | str, str | None],
@@ -642,6 +652,10 @@ class SlurmMonitor:
                 self.thread = Thread(
                     target=self._monitor, name="pytask-slurm", daemon=True
                 )
+                self._status_cache = None
+                self._status_cache_keys = set()
+                self._status_cache_since = None
+                self._next_status_interval = self.status_interval
             with _RPC:
                 self.client = _get_slurm_client()
             self.thread.start()
@@ -820,10 +834,19 @@ class SlurmMonitor:
             if not job.done():
                 job.fail(reason, unknown=True)
 
+    def acquire(self) -> None:
+        """Register one backend owner of this monitor."""
+        with self._state_lock:
+            self.owners += 1
+
     def release(self) -> None:
         """Keep polling until the last route has drained."""
-        self.owners -= 1
-        if not self.owners:
+        with self._state_lock:
+            if self.owners <= 0:
+                return
+            self.owners -= 1
+            should_close = self.owners == 0
+        if should_close:
             self.close()
 
 
@@ -858,8 +881,10 @@ class SlurmBackend:
             working_directory if working_directory is not None else Path.cwd()
         ).resolve()
         self.running_ids: set[int | str] = set()
+        self._lock = Lock()
+        self._closed = False
         self.monitor = monitor
-        monitor.owners += 1
+        monitor.acquire()
 
     def initialize(self) -> None:
         """Prepare shared storage before accepting submissions."""
@@ -957,6 +982,10 @@ class SlurmBackend:
 
     def shutdown(self) -> None:
         """Release this route's interest in the monitor."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
         self.monitor.release()
 
     def capacity(self, n_workers: int, max_pending: int | None) -> Capacity:

@@ -1246,6 +1246,60 @@ def _prior_job(directory, name, number, state="RUNNING"):
     return path
 
 
+def test_profiles_reject_inconsistent_timeouts(tmp_path, monkeypatch):
+    check = Mock()
+    monkeypatch.setattr(adapters, "check_previous_jobs", check)
+    session = Mock(config={"root": tmp_path})
+    first = create_slurm_executor(
+        session, worker=Mock(), work_dir="jobs", command_timeout=5
+    )
+    try:
+        with pytest.raises(ValueError, match="same command_timeout"):
+            create_slurm_executor(
+                session,
+                worker=Mock(),
+                work_dir="jobs",
+                command_timeout=9,
+                cancel_timeout=3,
+            )
+        assert slurm._SLURM_COMMAND_TIMEOUT == 5  # noqa: SLF001
+        assert slurm._SLURM_CANCEL_TIMEOUT == 10  # noqa: SLF001
+    finally:
+        first.backend.worker_backend.shutdown()
+        adapters.pytask_unconfigure(session)
+
+
+def test_duplicate_backend_shutdown_keeps_shared_monitor(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    first = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    second = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    first.shutdown()
+    first.shutdown()
+    assert monitor.owners == 1
+    assert not monitor.stop.is_set()
+    second.shutdown()
+    assert monitor.owners == 0
+    assert monitor.stop.is_set()
+
+
+def test_monitor_restart_resets_status_cache(monkeypatch):
+    monkeypatch.setattr(slurm, "_get_slurm_client", Mock)
+    monitor = slurm.SlurmMonitor(1, status_interval=60)
+    monitor.initialize()
+    monitor._status_cache = ({}, {}, None)  # noqa: SLF001
+    monitor._status_cache_keys = {"old"}  # noqa: SLF001
+    monitor._status_cache_since = 1.0  # noqa: SLF001
+    monitor._next_status_interval = 170  # noqa: SLF001
+    monitor.close()
+    monitor.initialize()
+    try:
+        assert monitor._status_cache is None  # noqa: SLF001
+        assert monitor._status_cache_keys == set()  # noqa: SLF001
+        assert monitor._next_status_interval == 60  # noqa: SLF001
+    finally:
+        monitor.close()
+
+
 @pytest.mark.parametrize(("first", "second"), [(False, True), (True, False)])
 def test_profiles_reject_inconsistent_accounting(tmp_path, first, second):
     session = Mock(config={"root": tmp_path})

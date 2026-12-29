@@ -39,6 +39,7 @@ from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.slurm import check_previous_jobs
 from pytask_parallel.slurm import configure_slurm_timeouts
+from pytask_parallel.slurm import reset_slurm_client
 from pytask_parallel.slurm import validate_job_options
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
@@ -114,6 +115,8 @@ def pytask_unconfigure(session: Session) -> None:
     for monitor in monitors.values():
         monitor.fail_pending("Slurm coordinator unconfigured")
     session.config.pop("_slurm_checked", None)
+    session.config.pop("_slurm_timeouts", None)
+    reset_slurm_client()
     runner = session.config.pop("_remote_runner", None)
     if runner is not None:
         runner.shutdown()
@@ -543,7 +546,14 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
     if type(accounting) is not bool:
         msg = "Slurm accounting must be a boolean."
         raise ValueError(msg)
-    configure_slurm_timeouts(command_timeout, cancel_timeout)
+    timeouts = (command_timeout, cancel_timeout)
+    configured_timeouts = session.config.setdefault("_slurm_timeouts", timeouts)
+    if configured_timeouts != timeouts:
+        msg = (
+            "Slurm profiles in one build must use the same command_timeout and "
+            "cancel_timeout settings."
+        )
+        raise ValueError(msg)
     directory = (session.config["root"] / Path(work_dir).expanduser()).resolve()
     checked = session.config.setdefault("_slurm_checked", {})
     if directory in checked:
@@ -554,6 +564,7 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
             )
             raise ValueError(msg)
     else:
+        configure_slurm_timeouts(*timeouts)
         check_previous_jobs(directory, accounting=accounting)
         checked[directory] = accounting
     monitors = session.config.setdefault("_slurm_monitors", {})

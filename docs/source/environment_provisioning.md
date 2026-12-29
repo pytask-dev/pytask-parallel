@@ -185,4 +185,8 @@ Shared-filesystem directory environments are the default. Executors opting into
 provisioning consume the same pure `RuntimeHandle` / `Activation` contract; remote host
 preparation layers are added by their owning executor integrations.
 Apptainer/Singularity images are a separate experimental provider described above and do
-not share the uv/Pixi provider adapters.
+not share the uv/Pixi provider adapters. Persistent Slurm workers own explicit session
+registries over the shared worker session adapter and keep one session per runtime ID
+and worker policy, so environment-local setup hooks/resources initialize once per
+allocation process and tear down on graceful allocation stop; cross-runtime task payloads
+are rejected before decoding.

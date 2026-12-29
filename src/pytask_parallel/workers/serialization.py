@@ -34,10 +34,12 @@ def write_invocation(
     bootstrap: WorkerBootstrap,
     worker: TaskWorker,
     argument: PTask | Payload,
+    *,
+    persistent: bool = False,
 ) -> None:
     """Stage a trusted invocation before a scheduler can see its directory."""
     bootstrap.write(directory)
-    invocation = WorkerInvocation(worker, bootstrap.runtime_id)
+    invocation = WorkerInvocation(worker, bootstrap.runtime_id, persistent=persistent)
     fd = os.open(directory / "input", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as stream:
         cloudpickle.dump((invocation, serialize_argument(argument)), stream)

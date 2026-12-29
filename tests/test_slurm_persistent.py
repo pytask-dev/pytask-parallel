@@ -1,27 +1,124 @@
 from __future__ import annotations
 
+import importlib
 import json
+import logging
 import subprocess
 import sys
 import time
+from threading import Thread
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import Any
 from unittest.mock import Mock
 
 import cloudpickle
 import pytest
+from _pytask import pluginmanager
 from pytask import ExecutionStateUnknownError
 from pytask import Task
 from pytask import TaskProgress
 from pytask import TaskResult
+from pytask import TaskWithoutPath
 from pytask import TaskWorker
+from pytask import hookimpl
 
 from pytask_parallel import slurm
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
+from pytask_parallel.workers import bootstrap as bootstrap_module
+from pytask_parallel.workers.bootstrap import WorkerBootstrap
+from pytask_parallel.workers.invocation import WorkerInvocation
+from pytask_parallel.workers.persistent import run as run_persistent_worker
+from pytask_parallel.workers.serialization import serialize_argument
+from pytask_parallel.workers.session import close_worker_sessions
+from pytask_parallel.workers.session import run_persistent_task
+from pytask_parallel.workers.session import worker_session_key
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.fixture(autouse=True)
+def _clear_worker_sessions():
+    saved_bootstrap = bootstrap_module._active  # noqa: SLF001
+    bootstrap_module._active = None  # noqa: SLF001
+    close_worker_sessions()
+    yield
+    close_worker_sessions()
+    bootstrap_module._active = saved_bootstrap  # noqa: SLF001
+
+
+class RecordingPlugin:
+    def __init__(self, *, fail_teardown: bool = False) -> None:
+        self.fail_teardown = fail_teardown
+        self.events: list[tuple[Any, ...]] = []
+        self.sessions: list[Any] = []
+
+    @hookimpl
+    def pytask_worker_setup(self, session: Any) -> None:
+        self.sessions.append(session)
+        self.events.append(("setup", id(session)))
+        session.state["counter"] = 0
+        session.state["resource"] = object()
+        session.resources.callback(
+            lambda: self.events.append(
+                ("cleanup", id(session), session.state["resource"])
+            )
+        )
+
+    @hookimpl
+    def pytask_worker_task_setup(self, session: Any, task: Any) -> None:
+        session.state["counter"] += 1
+        self.events.append(
+            ("task_setup", id(session), task.name, session.state["counter"])
+        )
+
+    @hookimpl
+    def pytask_worker_task_teardown(self, session: Any, task: Any, result: Any) -> None:
+        self.events.append(
+            ("task_teardown", id(session), task.name, result.exc_info is not None)
+        )
+
+    @hookimpl
+    def pytask_worker_teardown(self, session: Any) -> None:
+        self.events.append(("teardown", id(session), session.state["counter"]))
+        if self.fail_teardown:
+            msg = "teardown boom"
+            raise RuntimeError(msg)
+
+
+def _install_plugin(monkeypatch: pytest.MonkeyPatch, plugin: Any) -> None:
+    monkeypatch.setattr(
+        pluginmanager,
+        "_worker_plugin_template",
+        lambda: (("test_worker_plugin", plugin),),
+    )
+
+
+def _start_worker(
+    allocation_dir: Path, work_root: Path
+) -> tuple[Thread, list[BaseException]]:
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            run_persistent_worker(allocation_dir, work_root)
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    thread = Thread(target=target, daemon=True)
+    thread.start()
+    return thread, errors
+
+
+def _write_task_module(tmp_path: Path) -> Any:
+    path = tmp_path / "lifecycle_tasks.py"
+    path.write_text(
+        "def task_one():\n    return None\ndef task_two():\n    return None\n",
+        encoding="utf-8",
+    )
+    return importlib.import_module("lifecycle_tasks")
 
 
 def _task(tmp_path: Path, name: str, *, cpus: int | None = None) -> Task:
@@ -498,7 +595,316 @@ def test_persistent_worker_process_executes_several_tasks(tmp_path):
         backend.shutdown()
 
 
-def _wait_for_file(path: Path, timeout: float = 10.0) -> None:
+def test_persistent_worker_session_setup_once_and_teardown_on_shutdown(
+    tmp_path, monkeypatch
+):
+    plugin = RecordingPlugin()
+    _install_plugin(monkeypatch, plugin)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = _write_task_module(tmp_path)
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(
+        tmp_path,
+        client,
+        max_tasks_per_allocation=None,
+        allocation_idle_timeout=60,
+    )
+    thread = None
+    try:
+        first_task = Task(
+            base_name="one",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_one,
+        )
+        first = backend.submit(first_task, first_task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        thread, errors = _start_worker(allocation.directory, tmp_path)
+        _wait_for_file(first.directory / "result")
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        monitor.poll()
+        assert first.result(timeout=5).exc_info is None
+
+        second_task = Task(
+            base_name="two",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_two,
+        )
+        second = backend.submit(second_task, second_task)
+        assert second.number == first.number
+        assert len(calls) == 1
+        _wait_for_file(second.directory / "result")
+        monitor.poll()
+        assert second.result(timeout=5).exc_info is None
+
+        backend.shutdown()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert errors == []
+    finally:
+        if thread is not None and thread.is_alive():
+            backend.shutdown()
+            thread.join(timeout=5)
+        backend.shutdown()
+
+    setups = [event for event in plugin.events if event[0] == "setup"]
+    assert len(setups) == 1
+    session_id = setups[0][1]
+    task_setups = [event for event in plugin.events if event[0] == "task_setup"]
+    assert [(event[1], event[3]) for event in task_setups] == [
+        (session_id, 1),
+        (session_id, 2),
+    ]
+    assert [str(event[2]).rsplit("::", 1)[-1] for event in task_setups] == [
+        "one",
+        "two",
+    ]
+    task_teardowns = [event for event in plugin.events if event[0] == "task_teardown"]
+    assert len(task_teardowns) == 2
+    assert all(event[1] == session_id for event in task_teardowns)
+    assert plugin.events[-2][0] == "teardown"
+    assert plugin.events[-1][0] == "cleanup"
+    assert plugin.events[-2][1] == session_id
+    resource = plugin.sessions[0].state["resource"]
+    assert plugin.events[-1][2] is resource
+    assert not allocation.directory.exists()
+
+
+def test_persistent_worker_teardown_failure_is_recorded_and_preserved(
+    tmp_path, monkeypatch, caplog
+):
+    plugin = RecordingPlugin(fail_teardown=True)
+    _install_plugin(monkeypatch, plugin)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = _write_task_module(tmp_path)
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    thread = None
+    try:
+        task = Task(
+            base_name="one",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_one,
+        )
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        thread, errors = _start_worker(allocation.directory, tmp_path)
+        _wait_for_file(job.directory / "result")
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        monitor.poll()
+        assert job.result(timeout=5).exc_info is None
+        with caplog.at_level(logging.WARNING):
+            backend.shutdown()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert errors == []
+        assert caplog.records
+        assert "Failed to close a pytask worker session" in caplog.text
+        assert "worker session teardown failed" in caplog.text
+        assert allocation.directory.exists()
+        state = json.loads((allocation.directory / "state.json").read_text())
+        assert state["state"] == "stopped"
+        assert any(
+            "teardown boom" in error for error in state["session_teardown_errors"]
+        )
+        teardown = json.loads((allocation.directory / "teardown.json").read_text())
+        assert teardown["ok"] is False
+        assert any("teardown boom" in error for error in teardown["errors"])
+        stopped = json.loads((allocation.directory / "stopped").read_text())
+        assert any("teardown boom" in error for error in stopped["teardown_errors"])
+        record = json.loads((allocation.directory / "job.json").read_text())
+        assert record["state"] == "COMPLETED"
+        assert "teardown" in record["error"]
+        assert plugin.events[-1][0] == "cleanup"
+    finally:
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5)
+        backend.shutdown()
+
+
+def test_persistent_worker_replacement_creates_fresh_session(  # noqa: PLR0915
+    tmp_path, monkeypatch
+):
+    plugin = RecordingPlugin()
+    _install_plugin(monkeypatch, plugin)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = _write_task_module(tmp_path)
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client, max_tasks_per_allocation=1)
+    threads: list[Thread] = []
+    try:
+        first_task = Task(
+            base_name="one",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_one,
+        )
+        first = backend.submit(first_task, first_task)
+        first_allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        thread, errors = _start_worker(first_allocation.directory, tmp_path)
+        threads.append(thread)
+        _wait_for_file(first.directory / "result")
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert errors == []
+        client.Jobs.load.return_value = _rows(
+            first_allocation.name, first_allocation.number or 0, "RUNNING"
+        )
+        monitor.poll()
+        assert first.result(timeout=5).exc_info is None
+        assert first_allocation.closed
+        assert not first_allocation.directory.exists()
+
+        second_task = Task(
+            base_name="two",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_two,
+        )
+        second = backend.submit(second_task, second_task)
+        assert second.number == first.number + 1
+        second_allocation = next(
+            item
+            for item in backend._persistent._allocations  # noqa: SLF001
+            if not item.closed
+        )
+        assert second_allocation is not first_allocation
+        thread2, errors2 = _start_worker(second_allocation.directory, tmp_path)
+        threads.append(thread2)
+        _wait_for_file(second.directory / "result")
+        thread2.join(timeout=5)
+        assert not thread2.is_alive()
+        assert errors2 == []
+        client.Jobs.load.return_value = _rows(
+            second_allocation.name, second_allocation.number or 0, "RUNNING"
+        )
+        monitor.poll()
+        assert second.result(timeout=5).exc_info is None
+        assert second_allocation.closed
+        assert not second_allocation.directory.exists()
+        assert len(calls) == 2
+    finally:
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=5)
+        backend.shutdown()
+
+    setups = [event for event in plugin.events if event[0] == "setup"]
+    assert len(setups) == 2
+    assert setups[0][1] != setups[1][1]
+    task_setups = [event for event in plugin.events if event[0] == "task_setup"]
+    assert [event[3] for event in task_setups] == [1, 1]
+    assert [str(event[2]).rsplit("::", 1)[-1] for event in task_setups] == [
+        "one",
+        "two",
+    ]
+    assert len([event for event in plugin.events if event[0] == "teardown"]) == 2
+    assert len([event for event in plugin.events if event[0] == "cleanup"]) == 2
+    assert all(session.closed for session in plugin.sessions)
+
+
+def test_persistent_sessions_isolate_runtime_and_policy(monkeypatch):
+    plugin = RecordingPlugin()
+    _install_plugin(monkeypatch, plugin)
+    default = TaskWorker()
+    other = TaskWorker(exclusive_process=False)
+    assert worker_session_key(default, "a") != worker_session_key(default, "b")
+    assert worker_session_key(default, "a") != worker_session_key(other, "a")
+    for worker, runtime in (
+        (default, "a"),
+        (default, "b"),
+        (other, "a"),
+    ):
+        result = run_persistent_task(
+            worker,
+            runtime,
+            TaskWithoutPath(name=runtime, function=lambda: 1),
+        )
+        assert result.exc_info is None
+    assert len(plugin.sessions) == 3
+    assert close_worker_sessions(runtime_id="a") == []
+    assert plugin.sessions[0].closed
+    assert not plugin.sessions[1].closed
+    assert plugin.sessions[2].closed
+    assert close_worker_sessions(worker=default) == []
+    assert plugin.sessions[1].closed
+    assert len([event for event in plugin.events if event[0] == "teardown"]) == 3
+
+
+def test_worker_invocation_persistent_flag_is_backward_compatible(
+    tmp_path, monkeypatch
+):
+    plugin = RecordingPlugin()
+    _install_plugin(monkeypatch, plugin)
+    bootstrap = WorkerBootstrap(
+        "runtime", (str(tmp_path),), {}, str(tmp_path), replace_paths=True
+    )
+    monkeypatch.setattr(bootstrap_module, "_active", bootstrap)
+    worker = TaskWorker()
+    task = TaskWithoutPath(name="task", function=lambda: 1)
+    one_shot = WorkerInvocation(worker, bootstrap.runtime_id)
+    for _ in range(2):
+        result = one_shot(serialize_argument(task))
+        assert isinstance(result, TaskResult)
+        assert result.exc_info is None
+    assert len(plugin.sessions) == 2
+    persistent = WorkerInvocation(worker, bootstrap.runtime_id, persistent=True)
+    for _ in range(2):
+        result = persistent(serialize_argument(task))
+        assert isinstance(result, TaskResult)
+        assert result.exc_info is None
+    assert len(plugin.sessions) == 3
+    mismatch = WorkerInvocation(worker, "wrong-runtime", persistent=True)
+    with pytest.raises(RuntimeError, match="runtime mismatch"):
+        mismatch(b"invalid")
+
+
+def test_persistent_worker_rejects_task_from_another_runtime(tmp_path, monkeypatch):
+    plugin = RecordingPlugin()
+    _install_plugin(monkeypatch, plugin)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = _write_task_module(tmp_path)
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    thread = None
+    try:
+        task = Task(
+            base_name="one",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_one,
+        )
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        bootstrap_path = job.directory / "bootstrap.json"
+        bootstrap_data = json.loads(bootstrap_path.read_text(encoding="utf-8"))
+        bootstrap_data["runtime_key"] = "different-runtime"
+        bootstrap_path.write_text(json.dumps(bootstrap_data), encoding="utf-8")
+        thread, errors = _start_worker(allocation.directory, tmp_path)
+        _wait_for_file(job.directory / "result")
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        monitor.poll()
+        result = job.result(timeout=5)
+        assert result.exc_info is not None
+        assert isinstance(result.exc_info[1], RuntimeError)
+        assert "runtime does not match" in str(result.exc_info[1])
+        assert plugin.events == []
+        backend.shutdown()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert errors == []
+    finally:
+        if thread is not None and thread.is_alive():
+            backend.shutdown()
+            thread.join(timeout=5)
+        backend.shutdown()
+
+
+def _wait_for_file(path: Path, timeout: float = 30.0) -> None:
     deadline = time.monotonic() + timeout
     while not path.exists():
         if time.monotonic() >= deadline:

@@ -2107,9 +2107,9 @@ class SlurmBackend:
         self._manager: _SubmissionManager | None = None
         self._persistent: Any = None
         if allocation == "persistent":
-            from pytask_parallel.slurm_persistent import PersistentManager  # noqa: PLC0415
+            import pytask_parallel.slurm_persistent as persistent  # noqa: PLC0415
 
-            self._persistent = PersistentManager(
+            self._persistent = persistent.PersistentManager(
                 self,
                 max_tasks=max_tasks_per_allocation,
                 idle_timeout=allocation_idle_timeout,
@@ -2172,7 +2172,13 @@ class SlurmBackend:
         environment.update(launch.environment)
         directory = Path(mkdtemp(dir=self.directory))
         try:
-            write_invocation(directory, launch.bootstrap, self.worker, argument)
+            write_invocation(
+                directory,
+                launch.bootstrap,
+                self.worker,
+                argument,
+                persistent=self.allocation == "persistent",
+            )
         except BaseException:
             _remove_directory(directory)
             raise

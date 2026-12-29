@@ -11,6 +11,7 @@ from typing import Any
 from typing import cast
 from unittest.mock import Mock
 
+import cloudpickle
 import pytest
 from pytask import ExitCode
 from pytask import build
@@ -37,6 +38,7 @@ from pytask_parallel.environments.types import WorkspaceSpec
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
+from pytask_parallel.workers.invocation import WorkerInvocation
 
 
 class FakeHandle:
@@ -202,6 +204,10 @@ def test_slurm_array_uses_prepared_runtime_for_every_element(tmp_path, monkeypat
                 assert bootstrap.source_map == runtime.workspace.source_map
                 assert bootstrap.working_directory == str(tmp_path / "original")
                 assert (child / "input").is_file()
+                with (child / "input").open("rb") as stream:
+                    invocation, _ = cloudpickle.load(stream)
+                assert isinstance(invocation, WorkerInvocation)
+                assert not invocation.persistent
         assert len(bootstraps) == 2
         assert {item.runtime_id for item in bootstraps} == {bootstraps[0].runtime_id}
     finally:
@@ -262,6 +268,10 @@ def test_slurm_persistent_uses_prepared_runtime_for_allocation_and_tasks(
         task_bootstrap = WorkerBootstrap.read(task_dirs[0])
         assert task_bootstrap.runtime_id == allocation_bootstrap.runtime_id
         assert (task_dirs[0] / "input").is_file()
+        with (task_dirs[0] / "input").open("rb") as stream:
+            invocation, _ = cloudpickle.load(stream)
+        assert isinstance(invocation, WorkerInvocation)
+        assert invocation.persistent
     finally:
         (allocation.directory / "stopped").write_text(
             json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),

@@ -269,6 +269,22 @@ allocation exit cleanly so resources are not held forever. Task results clean th
 directories as usual; a normal allocation stop removes its allocation directory, while
 failures and unknown states preserve them.
 
+Each allocation worker keeps one reusable pytask `WorkerSession` per runtime ID and
+`TaskWorker` policy through the shared worker session cache. Worker setup hooks and
+registered cleanup resources/state initialize once per allocation worker process, task
+setup and task teardown hooks run for every task, and shared session state/resources
+persist across tasks in that allocation. On a graceful allocation stop (including idle
+timeout, task limit, coordinator shutdown or CLI cancel), the worker closes its
+sessions, runs worker teardown hooks and unwinds resources in LIFO order. Teardown
+failures are logged and recorded in `state.json` (`session_teardown_errors`),
+`teardown.json` and the `stopped` marker (`teardown_errors`); the coordinator then
+preserves the allocation directory and marks its record with a teardown error instead
+of deleting diagnostics.
+A replacement allocation runs in a fresh worker process with a fresh session. Sessions
+are keyed by runtime ID and worker policy, and tasks whose bootstrap runtime differs
+from the allocation runtime fail before decoding. Short-lived per-task and array jobs
+keep the default one-shot session lifecycle.
+
 Task exceptions are ordinary per-task `TaskResult` failures and do not kill the
 allocation, so later tasks can reuse it. Infrastructure failures have explicit
 semantics:

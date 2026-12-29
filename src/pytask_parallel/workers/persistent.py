@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import sys
 import time
+import traceback
+from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
@@ -25,7 +28,11 @@ from pytask import TaskResult
 
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
 from pytask_parallel.workers.bootstrap import initialize_worker
+from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.process import publish_result
+from pytask_parallel.workers.session import close_worker_sessions
+
+logger = logging.getLogger(__name__)
 
 
 def _atomic_write(path: Path, data: bytes, *, mode: int = 0o600) -> None:
@@ -86,6 +93,7 @@ class _State:
             "heartbeat": time.time(),
             "started_at": time.time(),
             "tasks_completed": 0,
+            "session_teardown_errors": [],
         }
         self._stop = Event()
         self._thread = Thread(
@@ -240,6 +248,10 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
                 try:
                     with (task_dir / "input").open("rb") as stream:
                         invocation, argument = cloudpickle.load(stream)
+                    if isinstance(invocation, WorkerInvocation) and not (
+                        invocation.persistent
+                    ):
+                        invocation = replace(invocation, persistent=True)
                     result = invocation(argument)
                     if not isinstance(result, TaskResult):
                         msg = "Invalid worker result"
@@ -261,14 +273,47 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
             time.sleep(poll_interval)
     finally:
         state.update(state="stopping", current_task=None, tasks_completed=completed)
+        try:
+            session_errors = close_worker_sessions(runtime_id=bootstrap.runtime_id)
+        except BaseException as error:  # noqa: BLE001
+            session_errors = [error]
+        formatted_errors = [
+            "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            for error in session_errors
+        ]
+        for error in session_errors:
+            logger.error(
+                "Failed to close a pytask worker session.",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+        _write_json(
+            allocation / "teardown.json",
+            {
+                "ok": not formatted_errors,
+                "errors": formatted_errors,
+                "time": time.time(),
+            },
+        )
+        state.update(
+            state="stopping",
+            current_task=None,
+            tasks_completed=completed,
+            session_teardown_errors=formatted_errors,
+        )
         state.close()
-        state.update(state="stopped", current_task=None, tasks_completed=completed)
+        state.update(
+            state="stopped",
+            current_task=None,
+            tasks_completed=completed,
+            session_teardown_errors=formatted_errors,
+        )
         _write_json(
             allocation / "stopped",
             {
                 "reason": reason,
                 "tasks_completed": completed,
                 "time": time.time(),
+                "teardown_errors": formatted_errors,
             },
         )
 

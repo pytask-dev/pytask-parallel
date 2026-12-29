@@ -15,6 +15,10 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 - Add advanced Slurm options: opt-in compatible task arrays and batching, submission
   throttling and array concurrency limits, persistent allocation reuse, plus
   `pytask slurm` inspection, cancellation and reconciliation with safe startup cleanup.
+- Pin development pytask to worker lifecycle commit `dafa960` and reuse persistent
+  `WorkerSession` setup hooks, state, resources and teardown across tasks in persistent
+  Slurm allocation workers via the shared worker session cache. Short-lived Slurm jobs
+  keep one-shot sessions.
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
 - Add lazy [environment provisioning](environment_provisioning.md) for opt-in executors

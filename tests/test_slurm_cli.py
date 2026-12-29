@@ -293,7 +293,6 @@ def test_cli_submit_classification_ignores_command_path_and_unknown_errors(tmp_p
             "sbatch: error: Batch job submission failed: "
             "Job violates accounting/QOS policy"
         ),
-        "sbatch: error: Batch job submission failed: site policy rejected the job",
         "sbatch: error: Batch job submission failed: Invalid account or partition",
     ],
 )
@@ -316,6 +315,9 @@ def test_cli_submit_keeps_ambiguous_network_failures_uncertain(tmp_path):
             "Socket timed out on send/recv operation"
         ),
         "sbatch: error: Batch job submission failed: Error in RPC",
+        "sbatch: error: Batch job submission failed: Zero Bytes were transmitted",
+        "sbatch: error: Batch job submission failed: Protocol error",
+        "sbatch: error: Batch job submission failed: site policy rejected",
     ):
         client = SlurmCLI(
             runner=Runner(SimpleNamespace(returncode=1, stdout="", stderr=stderr))

@@ -234,6 +234,7 @@ def test_element_cancel_requires_confirmation(
 def test_element_cancel_times_out_after_grace(tmp_path, monkeypatch, controller):
     clock = [100.0]
     monkeypatch.setattr(slurm_arrays, "monotonic", lambda: clock[0])
+    monkeypatch.setattr("pytask_parallel.slurm.monotonic", lambda: clock[0])
     monkeypatch.setattr(
         slurm_arrays.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0))
     )
@@ -263,6 +264,7 @@ def test_element_cancel_routes_configured_timeout(tmp_path, monkeypatch, control
 def test_element_cancel_retries_failed_scancel(tmp_path, monkeypatch, controller):
     clock = [100.0]
     monkeypatch.setattr(slurm_arrays, "monotonic", lambda: clock[0])
+    monkeypatch.setattr("pytask_parallel.slurm.monotonic", lambda: clock[0])
     calls = []
 
     def cancel(args, **kwargs):

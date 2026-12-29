@@ -82,6 +82,8 @@ _AMBIGUOUS_SUBMIT_ERRORS = (
     "temporarily unavailable",
     "service unavailable",
     "max wait time",
+    "zero bytes",
+    "protocol error",
 )
 _DEFINITE_SUBMIT_ERRORS = (
     "invalid partition",
@@ -114,7 +116,6 @@ _DEFINITE_SUBMIT_ERRORS = (
     "exceeds",
     "exceed limit",
     "maxsubmit",
-    "batch job submission failed",
     "unable to read script",
     "script is not executable",
     "no such file or directory",

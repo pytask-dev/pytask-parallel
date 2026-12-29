@@ -51,14 +51,16 @@ def _state(session) -> ParallelState:
         (False, "auto", _auto_worker_count()),
     ],
 )
-def test_interplay_between_debugging_and_parallel(tmp_path, pdb, n_workers, expected):
+def test_interplay_between_debugging_and_parallel(
+    tmp_path, pdb, n_workers, expected, pytestconfig
+):
     with pytest.warns(PytaskWarning, match="plugins.parallel.n_workers"):
         session = build(paths=tmp_path, pdb=pdb, n_workers=n_workers)
     assert session.config["plugins.parallel.n_workers"] == n_workers
     assert session.config["n_workers"] == n_workers
     state = _state(session)
     assert state.n_workers == expected
-    assert state.experimental is False
+    assert state.experimental is pytestconfig.getoption("--experimental-execution")
 
 
 @pytest.mark.parametrize(
@@ -400,7 +402,7 @@ def test_config_migrate_moves_parallel_options_into_plugin_table(
     assert "Nothing to migrate." in second.output
 
 
-def test_parallel_state_and_config_accessors(tmp_path):
+def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
     tmp_path.joinpath("pyproject.toml").write_text(
         textwrap.dedent(
             """
@@ -415,10 +417,14 @@ def test_parallel_state_and_config_accessors(tmp_path):
 
     state = _state(session)
     assert state.n_workers == 2
-    assert state.parallel_backend == ParallelBackend.THREADS
-    assert state.backend == ParallelBackend.THREADS
+    expected = (
+        "threads"
+        if pytestconfig.getoption("--experimental-execution")
+        else ParallelBackend.THREADS
+    )
+    assert state.parallel_backend == state.backend == expected
     assert state.delay == 0.1
-    assert state.experimental is False
+    assert state.experimental is pytestconfig.getoption("--experimental-execution")
 
     view = session.settings
     assert session.runtime.get_plugin_state("parallel") is state
@@ -449,18 +455,11 @@ def test_configured_auto_preserved_while_state_has_effective_count(
         n_workers = "auto"
         """
     )
-    if experimental:
-        text += textwrap.dedent(
-            """
-            [tool.pytask.experimental]
-            execution-engine = true
-            """
-        )
     tmp_path.joinpath("pyproject.toml").write_text(text)
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", PytaskWarning)
-        session = build(paths=tmp_path)
+        session = build(paths=tmp_path, experimental={"execution-engine": experimental})
 
     assert session.exit_code == ExitCode.OK
     view = session.settings
@@ -551,8 +550,7 @@ def test_parallel_state_effective_settings(
         for key, value in options.items()
         if key in {"n_workers", "backend"}
     }
-    if "experimental" in options:
-        canonical["experimental"] = options["experimental"]
+    canonical["experimental"] = options.get("experimental", {"execution-engine": False})
     session = build(paths=tmp_path, **canonical)
     assert session.exit_code == ExitCode.OK
     state = _state(session)

@@ -177,6 +177,7 @@ def check_previous_jobs(directory: Path, *, accounting: bool) -> None:
 def _check_records(
     records: dict[str, tuple[int | None, Path, float]], *, accounting: bool
 ) -> None:
+    controller_error = None
     try:
         ids = sorted(
             {number for number, _, _ in records.values() if number is not None}
@@ -185,10 +186,12 @@ def _check_records(
             name for name, (number, _, _) in records.items() if number is None
         )
         rows = _get_slurm_client().Jobs.load(ids=ids or None, names=names or None)
-    except Exception as error:
-        name, (_, path, _) = next(iter(records.items()))
-        msg = f"Cannot verify earlier Slurm job {name} in {path}: {error}"
-        raise ExecutionStateUnknownError(msg) from error
+    except Exception as error:  # noqa: BLE001
+        controller_error = error
+        logging.getLogger(__name__).warning(
+            "Cannot query Slurm controller for earlier jobs: %s", error
+        )
+        rows = {}
 
     terminal = set()
     for number, row in rows.items():
@@ -217,8 +220,13 @@ def _check_records(
     if records:
         name, (number, path, _) = next(iter(records.items()))
         identity = f"{number} ({name})" if number is not None else name
+        detail = (
+            f" Controller query failed: {controller_error}."
+            if controller_error is not None
+            else ""
+        )
         msg = (
-            f"Cannot confirm earlier Slurm job {identity} stopped. "
+            f"Cannot confirm earlier Slurm job {identity} stopped.{detail} "
             f"Verify {path} before restarting."
         )
         raise ExecutionStateUnknownError(msg)
@@ -513,23 +521,33 @@ class SlurmJob(Future[TaskResult]):
                 # From now on only the filesystem can tell us anything new.
                 self.completed = True
                 self.missing_since = None
-            try:
-                stream = (self.directory / "result").open("rb")
-            except FileNotFoundError:
-                now = monotonic()
-                if self.missing_since is None:
-                    self.missing_since = now
-                if now - self.missing_since >= grace:
-                    reason = "COMPLETED" if self.completed else "UNKNOWN"
-                    self.fail(f"{reason} without a result", unknown=not self.completed)
+            if self._read_result_locked():
                 return
-            with stream:
-                result = cloudpickle.load(stream)
-            if not isinstance(result, TaskResult):
-                msg = "Invalid worker result"
-                raise TypeError(msg)
-            shutil.rmtree(self.directory, ignore_errors=True)
-            self.set_result(result)
+            now = monotonic()
+            if self.missing_since is None:
+                self.missing_since = now
+            if now - self.missing_since >= grace:
+                reason = "COMPLETED" if self.completed else "UNKNOWN"
+                self.fail(f"{reason} without a result", unknown=not self.completed)
+
+    def _read_result_locked(self) -> bool:
+        try:
+            stream = (self.directory / "result").open("rb")
+        except FileNotFoundError:
+            return False
+        with stream:
+            result = cloudpickle.load(stream)
+        if not isinstance(result, TaskResult):
+            msg = "Invalid worker result"
+            raise TypeError(msg)
+        shutil.rmtree(self.directory, ignore_errors=True)
+        self.set_result(result)
+        return True
+
+    def try_result(self) -> bool:
+        """Read a completed result while the controller is unavailable."""
+        with self._lock:
+            return self._read_result_locked()
 
     def unavailable(self, error: Exception, grace: float) -> None:
         """Retry transient controller failures without losing ownership."""
@@ -709,7 +727,8 @@ class SlurmMonitor:
             if job.is_completed():
                 job.update("COMPLETED", grace)
             elif failure is not None:
-                job.unavailable(failure, grace)
+                if not job.try_result():
+                    job.unavailable(failure, grace)
             else:
                 job.record_state(
                     state=states[key] or "UNKNOWN", reason=reasons.get(key)

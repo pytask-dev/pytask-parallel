@@ -84,6 +84,22 @@ def test_cli_command_failure_and_timeout():
         client.Jobs.load()
 
 
+def test_cli_missing_job_id_is_treated_as_absent():
+    failure = SimpleNamespace(
+        returncode=1,
+        stdout="",
+        stderr="slurm_load_jobs error: Invalid job id specified",
+    )
+    client = SlurmCLI(runner=Runner(failure))
+    assert client.Jobs.load(ids=[123]) == {}
+    fallback = "12|12|N/A|job|RUNNING|None\n"
+    runner = Runner(failure, fallback)
+    client = SlurmCLI(runner=runner, user="tester")
+    rows = client.Jobs.load(ids=[12, 123])
+    assert set(rows) == {12}
+    assert "--user=tester" in runner.calls[1][0]
+
+
 def test_cli_submit_description(tmp_path):
     runner = Runner("123;cluster\n")
     client = SlurmCLI(runner=runner, timeout=4)

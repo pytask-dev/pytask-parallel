@@ -564,6 +564,40 @@ def test_monitor_status_backoff_resets_on_change(tmp_path):
     assert monitor._next_status_interval == 60  # noqa: SLF001
 
 
+def test_monitor_reads_result_during_controller_failure(tmp_path):
+    client = Mock()
+    client.Jobs.load.side_effect = RuntimeError("controller down")
+    directory = tmp_path / "job"
+    directory.mkdir()
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="ok",
+        stderr="",
+    )
+    (directory / "result").write_bytes(cloudpickle.dumps(result))
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = client
+    job = SlurmJob(client, 12, directory)
+    job.record = {"task": "example", "name": "ours"}
+    job.running_ids = set()
+    monitor.jobs["ours"] = (job, 30)
+    monitor.poll()
+    assert job.result(timeout=0).stdout == "ok"
+    assert not monitor.jobs
+
+
+def test_restart_controller_error_can_fall_back_to_accounting(tmp_path, monkeypatch):
+    client, db = Mock(), Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    client.Jobs.load.side_effect = ConnectionError("controller down")
+    db.Jobs.load.return_value = {42: SimpleNamespace(name="old", state="FAILED")}
+    _prior_job(tmp_path, "old", 42)
+    slurm.check_previous_jobs(tmp_path, accounting=True)
+
+
 def test_completed_job_survives_controller_outage(tmp_path):
     monitor = slurm.SlurmMonitor(1)
     monitor.client = Mock()

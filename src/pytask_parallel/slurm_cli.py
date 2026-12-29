@@ -38,6 +38,10 @@ class SlurmCommandError(RuntimeError):
     """A Slurm command failed or timed out."""
 
 
+def _is_missing_job_error(error: Exception) -> bool:
+    return "invalid job id" in str(error).casefold()
+
+
 @dataclass(frozen=True)
 class SlurmJobInfo:
     """State fields read from a Slurm controller or accounting row."""
@@ -200,16 +204,7 @@ class SlurmCLI:
                 unique_ids = sorted(set(ids))
                 for start in range(0, len(unique_ids), _QUERY_CHUNK_SIZE):
                     chunk = unique_ids[start : start + _QUERY_CHUNK_SIZE]
-                    output = self._execute(
-                        [
-                            "squeue",
-                            "--noheader",
-                            f"--format={_SQUEUE_FORMAT}",
-                            "--states=all",
-                            f"--jobs={','.join(str(number) for number in chunk)}",
-                        ]
-                    )
-                    jobs.update(_parse_squeue(output))
+                    jobs.update(self._load_job_ids(chunk))
             if names:
                 unique_names = sorted(set(names))
                 for start in range(0, len(unique_names), _QUERY_CHUNK_SIZE):
@@ -235,6 +230,39 @@ class SlurmCLI:
                 f"--user={self.user}",
             ]
         )
+        return _parse_squeue(output)
+
+    def _load_job_ids(self, chunk: list[int]) -> dict[int | str, SlurmJobInfo]:
+        try:
+            output = self._execute(
+                [
+                    "squeue",
+                    "--noheader",
+                    f"--format={_SQUEUE_FORMAT}",
+                    "--states=all",
+                    f"--jobs={','.join(str(number) for number in chunk)}",
+                ]
+            )
+        except SlurmCommandError as error:
+            if not _is_missing_job_error(error):
+                raise
+            if len(chunk) == 1:
+                return {}
+            output = self._execute(
+                [
+                    "squeue",
+                    "--noheader",
+                    f"--format={_SQUEUE_FORMAT}",
+                    "--states=all",
+                    f"--user={self.user}",
+                ]
+            )
+            requested = set(chunk)
+            return {
+                key: row
+                for key, row in _parse_squeue(output).items()
+                if isinstance(key, int) and key in requested
+            }
         return _parse_squeue(output)
 
     def _load_job(self, number: int) -> SlurmJobInfo | None:

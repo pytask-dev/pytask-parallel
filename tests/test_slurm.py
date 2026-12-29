@@ -1549,6 +1549,67 @@ def test_monitor_distinguishes_active_jobs_sharing_id(tmp_path, monkeypatch):
     assert set(monitor.jobs) == {"first", "second"}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
+def test_backend_rejects_permissive_work_dir(tmp_path):
+    work = tmp_path / "jobs"
+    work.mkdir()
+    work.chmod(0o755)
+    monitor = slurm.SlurmMonitor(1)
+    backend = slurm.SlurmBackend(TaskWorker(), work, {}, monitor, 30)
+    try:
+        with pytest.raises(RuntimeError, match="group or world"):
+            backend.initialize()
+    finally:
+        backend.shutdown()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlinks")
+def test_backend_rejects_symlinked_work_dir(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "jobs"
+    link.symlink_to(real, target_is_directory=True)
+    monitor = slurm.SlurmMonitor(1)
+    backend = slurm.SlurmBackend(TaskWorker(), link, {}, monitor, 30)
+    try:
+        with pytest.raises(RuntimeError, match="symlinked"):
+            backend.initialize()
+    finally:
+        backend.shutdown()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
+def test_backend_creates_private_parent_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(slurm, "_get_slurm_client", Mock)
+    work = tmp_path / "a" / "b"
+    monitor = slurm.SlurmMonitor(1)
+    backend = slurm.SlurmBackend(TaskWorker(), work, {}, monitor, 30)
+    try:
+        backend.initialize()
+        assert work.stat().st_mode & 0o777 == 0o700
+        assert work.parent.stat().st_mode & 0o777 == 0o700
+    finally:
+        backend.shutdown()
+
+
+def test_cleanup_failure_is_logged(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(
+        slurm.shutil, "rmtree", Mock(side_effect=OSError("busy filesystem"))
+    )
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="ok",
+        stderr="",
+    )
+    (tmp_path / "result").write_bytes(cloudpickle.dumps(result))
+    job = SlurmJob(Mock(), 5, tmp_path)
+    job.update("COMPLETED", 30)
+    assert job.result(timeout=0).stdout == "ok"
+    assert "Cannot remove Slurm job directory" in caplog.text
+
+
 def test_restart_ignores_unrelated_entries(tmp_path):
     (tmp_path / "notes.txt").write_text("not a job")
     (tmp_path / "empty").mkdir()

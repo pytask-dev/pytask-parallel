@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import os
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -358,7 +359,9 @@ class JobSubmitDescription:
             else Path(self.working_directory or ".")
         )
         self.script_path = script_directory / "job.sh"
-        self.script_path.write_text(self.script, encoding="utf-8")
+        fd = os.open(self.script_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(self.script)
 
     def submit(self) -> int:
         """Submit the prepared batch script and return its Slurm job ID."""

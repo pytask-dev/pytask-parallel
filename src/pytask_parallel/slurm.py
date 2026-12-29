@@ -8,10 +8,13 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 from concurrent.futures import Future
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from tempfile import mkdtemp
 from threading import Event
 from threading import Lock
@@ -126,18 +129,77 @@ def _get_slurm_db() -> SlurmDatabase:
     return _get_slurm_client().db
 
 
-def _read_job_record(path: Path) -> dict[str, Any] | None:
+def _read_regular_bytes(path: Path, kind: str) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError) as error:
+    except OSError as error:
+        msg = f"Unreadable Slurm {kind} {path}."
+        raise ExecutionStateUnknownError(msg) from error
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            msg = f"Invalid Slurm {kind} {path}."
+            raise ExecutionStateUnknownError(msg)
+        return stream.read()
+
+
+def _read_job_record(path: Path) -> dict[str, Any] | None:
+    data = _read_regular_bytes(path, "job record")
+    if data is None:
+        return None
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
         msg = f"Unreadable Slurm job record {path}."
         raise ExecutionStateUnknownError(msg) from error
     if not isinstance(record, dict):
         msg = f"Invalid Slurm job record in {path}."
         raise ExecutionStateUnknownError(msg)
     return record
+
+
+def _ensure_private_directory(directory: Path) -> None:
+    if directory.is_symlink():
+        msg = f"Invalid symlinked Slurm work_dir {directory}."
+        raise RuntimeError(msg)
+    missing = []
+    current = directory
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        current = current.parent
+    for part in reversed(missing):
+        with suppress(FileExistsError):
+            part.mkdir(mode=0o700)
+    if directory.is_symlink():
+        msg = f"Invalid symlinked Slurm work_dir {directory}."
+        raise RuntimeError(msg)
+    path_stat = directory.lstat()
+    if not stat.S_ISDIR(path_stat.st_mode):
+        msg = f"Slurm work_dir {directory} must be a real directory."
+        raise RuntimeError(msg)
+    if os.name == "posix":
+        if path_stat.st_uid != os.geteuid():
+            msg = f"Slurm work_dir {directory} is not owned by the current user."
+            raise RuntimeError(msg)
+        if stat.S_IMODE(path_stat.st_mode) & 0o077:
+            msg = (
+                f"Slurm work_dir {directory} must not be group or world accessible. "
+                "Use mode 0700."
+            )
+            raise RuntimeError(msg)
+
+
+def _remove_directory(directory: Path) -> None:
+    try:
+        shutil.rmtree(directory)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        logging.getLogger(__name__).warning(
+            "Cannot remove Slurm job directory %s: %s", directory, error
+        )
 
 
 def _record_created_at(record: dict[str, Any], path: Path) -> float:
@@ -384,9 +446,25 @@ def job_options(task: PTask, defaults: dict[str, Any]) -> dict[str, Any]:
 
 
 def _write_record(directory: Path, fields: dict[str, Any]) -> None:
-    temporary = directory / "job.tmp"
-    temporary.write_text(json.dumps(fields, default=str), encoding="utf-8")
-    temporary.replace(directory / "job.json")
+    temp_path = None
+    try:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=directory,
+            prefix=".job.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temp_path = Path(temporary.name)
+            temporary.write(json.dumps(fields, default=str))
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        temp_path.replace(directory / "job.json")
+    except BaseException:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+        raise
 
 
 class SlurmJob(Future[TaskResult]):
@@ -575,16 +653,22 @@ class SlurmJob(Future[TaskResult]):
                 self.fail(f"{reason} without a result", unknown=not self.completed)
 
     def _read_result_locked(self) -> bool:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            stream = (self.directory / "result").open("rb")
+            fd = os.open(self.directory / "result", flags)
         except FileNotFoundError:
             return False
-        with stream:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                msg = "Invalid worker result"
+                raise TypeError(msg)
             result = cloudpickle.load(stream)
         if not isinstance(result, TaskResult):
             msg = "Invalid worker result"
             raise TypeError(msg)
-        shutil.rmtree(self.directory, ignore_errors=True)
+        if self.record:
+            self.record_state(state="COMPLETED")
+        _remove_directory(self.directory)
         self.set_result(result)
         return True
 
@@ -887,7 +971,7 @@ class SlurmBackend:
 
     def initialize(self) -> None:
         """Prepare shared storage before accepting submissions."""
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _ensure_private_directory(self.directory)
         self.monitor.initialize()
 
     def _environment(self) -> dict[str, str]:
@@ -922,7 +1006,10 @@ class SlurmBackend:
             "created_at": time(),
         }
         try:
-            with (directory / "input").open("wb") as stream:
+            fd = os.open(
+                directory / "input", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+            )
+            with os.fdopen(fd, "wb") as stream:
                 # Restore package imports resolved during collection.
                 cloudpickle.dump(list(sys.path), stream)
                 cloudpickle.dump((self.worker, argument), stream)
@@ -936,7 +1023,7 @@ class SlurmBackend:
                 ]
             )
         except BaseException:
-            shutil.rmtree(directory, ignore_errors=True)
+            _remove_directory(directory)
             raise
         with _RPC:
             try:
@@ -952,13 +1039,13 @@ class SlurmBackend:
                 # If the reply is lost, the unique name is the only way to find it.
                 _write_record(directory, record)
             except BaseException:
-                shutil.rmtree(directory, ignore_errors=True)
+                _remove_directory(directory)
                 raise
             try:
                 number = description.submit()
             except (TypeError, ValueError, SlurmSubmissionError):
                 # Submission failed before a job could be queued.
-                shutil.rmtree(directory, ignore_errors=True)
+                _remove_directory(directory)
                 raise
             except Exception as error:
                 msg = (

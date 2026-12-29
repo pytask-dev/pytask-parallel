@@ -218,6 +218,8 @@ def test_controller_retry(tmp_path, monkeypatch):
         {"poll_interval": 0},
         {"poll_interval": 0.0001},
         {"result_timeout": -1},
+        {"command_timeout": 0},
+        {"cancel_timeout": -1},
         {"n_workers": True},
         {"work_dir": ""},
         {"work_dir": 1},

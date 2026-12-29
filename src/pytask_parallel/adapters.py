@@ -38,6 +38,7 @@ from pytask_parallel.remote import OrchestratedBackend
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.slurm import check_previous_jobs
+from pytask_parallel.slurm import configure_slurm_timeouts
 from pytask_parallel.slurm import validate_job_options
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
@@ -476,13 +477,15 @@ def create_dask_executor(  # noqa: PLR0913
     )
 
 
-def create_slurm_executor(  # noqa: C901, PLR0913
+def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
     session: Session,
     *,
     worker: TaskWorker,
     n_workers: int = 4,
     poll_interval: float = 10,
     result_timeout: float = 300,
+    command_timeout: float = 60,
+    cancel_timeout: float = 10,
     work_dir: str = ".pytask/slurm",
     accounting: bool = False,
     max_pending: int | None = None,
@@ -507,6 +510,14 @@ def create_slurm_executor(  # noqa: C901, PLR0913
             f"Slurm poll_interval must be at least {_MIN_SLURM_POLL_INTERVAL} seconds."
         )
         raise ValueError(msg)
+    if not all(
+        type(v) in (float, int) and isfinite(v) and v > 0
+        for v in (command_timeout, cancel_timeout)
+    ):
+        msg = (
+            "Slurm command_timeout and cancel_timeout must be positive finite seconds."
+        )
+        raise ValueError(msg)
     if not isinstance(work_dir, str) or not work_dir.strip():
         msg = "Slurm work_dir must be a nonempty string."
         raise ValueError(msg)
@@ -524,6 +535,7 @@ def create_slurm_executor(  # noqa: C901, PLR0913
     if type(accounting) is not bool:
         msg = "Slurm accounting must be a boolean."
         raise ValueError(msg)
+    configure_slurm_timeouts(command_timeout, cancel_timeout)
     directory = (session.config["root"] / Path(work_dir).expanduser()).resolve()
     checked = session.config.setdefault("_slurm_checked", {})
     if directory in checked:

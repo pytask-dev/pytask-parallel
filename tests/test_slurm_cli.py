@@ -32,7 +32,7 @@ def test_cli_load_jobs_and_cancel():
         "34|34|N/A|job-b|RUNNING|None\n",
         "",
     )
-    client = SlurmCLI(runner=runner, user="tester", timeout=5)
+    client = SlurmCLI(runner=runner, user="tester", timeout=5, cancel_timeout=1)
     jobs = client.Jobs.load()
     assert set(jobs) == {12, 34}
     assert jobs[12].state == "PENDING"
@@ -52,6 +52,7 @@ def test_cli_load_jobs_and_cancel():
     assert client.Job.load(34).name == "job-b"
     client.Job(34).cancel()
     assert runner.calls[-1][0] == ["scancel", "34"]
+    assert runner.calls[-1][1]["timeout"] == 1
 
 
 def test_cli_load_array_jobs():

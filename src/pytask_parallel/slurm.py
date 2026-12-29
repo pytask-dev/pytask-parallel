@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 # Serialize calls even across multiple named executors.
 _RPC = Lock()
 _SLURM_CLIENT: SlurmCLI | None = None
+_SLURM_COMMAND_TIMEOUT = 60.0
+_SLURM_CANCEL_TIMEOUT = 10.0
 _PROGRESS = {
     "SUBMITTED": TaskExecutionStatus.SUBMITTED,
     "PENDING": TaskExecutionStatus.QUEUED,
@@ -70,10 +72,23 @@ _FAILURES = {
 _TERMINAL = _FAILURES | {"COMPLETED"}
 
 
+def configure_slurm_timeouts(command_timeout: float, cancel_timeout: float) -> None:
+    """Configure timeouts for the process-wide Slurm CLI client."""
+    global _SLURM_COMMAND_TIMEOUT, _SLURM_CANCEL_TIMEOUT  # noqa: PLW0603
+    _SLURM_COMMAND_TIMEOUT = command_timeout
+    _SLURM_CANCEL_TIMEOUT = cancel_timeout
+    if _SLURM_CLIENT is not None:
+        _SLURM_CLIENT.timeout = command_timeout
+        _SLURM_CLIENT.cancel_timeout = cancel_timeout
+
+
 def _get_slurm_client() -> SlurmCLI:
     global _SLURM_CLIENT  # noqa: PLW0603
     if _SLURM_CLIENT is None:
-        _SLURM_CLIENT = SlurmCLI()
+        _SLURM_CLIENT = SlurmCLI(
+            timeout=_SLURM_COMMAND_TIMEOUT,
+            cancel_timeout=_SLURM_CANCEL_TIMEOUT,
+        )
     return _SLURM_CLIENT
 
 

@@ -15,7 +15,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
 
-_DEFAULT_TIMEOUT = 30.0
+_DEFAULT_TIMEOUT = 60.0
+_DEFAULT_CANCEL_TIMEOUT = 10.0
 _SQUEUE_FORMAT = "%i|%F|%K|%j|%T|%r"
 _SQUEUE_FIELD_COUNT = 6
 _SACCT_FIELD_COUNT = 3
@@ -134,10 +135,12 @@ class SlurmCLI:
         self,
         timeout: float = _DEFAULT_TIMEOUT,
         *,
+        cancel_timeout: float = _DEFAULT_CANCEL_TIMEOUT,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         user: str | None = None,
     ) -> None:
         self.timeout = timeout
+        self.cancel_timeout = cancel_timeout
         self.user = user or getpass.getuser()
         self._runner = runner or subprocess.run
         self.Jobs: _JobsAPI = _JobsAPI(self)
@@ -152,19 +155,23 @@ class SlurmCLI:
         args: Sequence[str],
         *,
         env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> str:
         command = list(args)
+        command_timeout = self.timeout if timeout is None else timeout
         try:
             completed = self._runner(
                 command,
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=self.timeout,
+                timeout=command_timeout,
                 env=env,
             )
         except subprocess.TimeoutExpired as error:
-            msg = f"Slurm command timed out after {self.timeout}s: {' '.join(command)}"
+            msg = (
+                f"Slurm command timed out after {command_timeout}s: {' '.join(command)}"
+            )
             raise SlurmCommandError(msg) from error
         except OSError as error:
             msg = f"Cannot execute Slurm command {command[0]!r}: {error}"
@@ -206,7 +213,7 @@ class SlurmCLI:
         return _parse_squeue(output).get(number)
 
     def _cancel_job(self, number: int) -> None:
-        self._execute(["scancel", str(number)])
+        self._execute(["scancel", str(number)], timeout=self.cancel_timeout)
 
 
 class _JobsAPI:

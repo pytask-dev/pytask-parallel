@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import glob
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -92,14 +93,14 @@ def test_configure_environments_ignores_project_store_paths(tmp_path):
     configure_environments(config)
 
     assert config["ignore"][0] == "existing-pattern"
-    assert ".pytask" in config["ignore"]
+    assert glob.escape(str((tmp_path / ".pytask").resolve())) in config["ignore"]
 
     config = config_for(
         tmp_path, environments={"custom": {"type": "uv", "store": ".envstore"}}
     )
     config["ignore"] = ("existing-pattern",)
     configure_environments(config)
-    assert ".envstore" in config["ignore"]
+    assert glob.escape(str((tmp_path / ".envstore").resolve())) in config["ignore"]
 
     outside = tmp_path.parent / "external-store"
     config = config_for(
@@ -107,8 +108,36 @@ def test_configure_environments_ignores_project_store_paths(tmp_path):
     )
     config["ignore"] = []
     configure_environments(config)
-    assert ".envstore" not in config["ignore"]
-    assert str(outside) not in config["ignore"]
+    assert glob.escape(str((tmp_path / ".envstore").resolve())) not in config["ignore"]
+    assert glob.escape(str(outside.resolve())) not in config["ignore"]
+
+
+def test_internal_store_contents_are_not_collected(tmp_path):
+    write_uv(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        UV_MANIFEST
+        + """
+[tool.pytask.ini_options.experimental]
+execution-engine = true
+
+[tool.pytask.ini_options.environments.project]
+type = "uv"
+store = "store[1]"
+
+[tool.pytask.ini_options.workspace]
+sync = false
+""",
+        encoding="utf-8",
+    )
+    store = tmp_path / "store[1]"
+    store.mkdir()
+    (store / "task_internal.py").write_text("this is not valid python (\n")
+    (tmp_path / "task_real.py").write_text(
+        "from pytask import task\n\n\n@task\ndef task_real():\n    pass\n",
+        encoding="utf-8",
+    )
+    session = build(paths=tmp_path, dry_run=True)
+    assert session.exit_code == ExitCode.OK
 
 
 def test_registered_executor_auto_detects_pixi_and_skips_work_dir(tmp_path):

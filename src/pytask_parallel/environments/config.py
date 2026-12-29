@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import os
 from dataclasses import dataclass
 from dataclasses import replace
@@ -261,14 +262,14 @@ def _ignore_internal_paths(
         ignore = [str(raw_ignore)]
     else:
         ignore = [str(pattern) for pattern in raw_ignore]
-    patterns = [".pytask"]
+    resolved_root = root.resolve()
+    patterns = [glob.escape(str(resolved_root / ".pytask"))]
     for spec in resolved.values():
         try:
-            relative = spec.store.resolve().relative_to(root.resolve()).as_posix()
+            spec.store.resolve().relative_to(resolved_root)
         except (OSError, ValueError):
             continue
-        if relative and relative != ".":
-            patterns.append(relative)
+        patterns.append(glob.escape(str(spec.store.resolve())))
     for pattern in patterns:
         if pattern not in ignore:
             ignore.append(pattern)

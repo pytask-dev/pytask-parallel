@@ -140,9 +140,10 @@ def _remove_tree(path: Path) -> None:
         return
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, *, create_parents: bool = True) -> None:
     """Write text atomically by replacing a temporary file in the same directory."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if create_parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",
@@ -225,48 +226,105 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
-def _release_disk_lock(lock_dir: Path, token: str, *, owner_written: bool) -> None:
-    """Release an owned directory lock, guarding against race-related errors."""
-    owner_path = lock_dir / _OWNER_FILE
-    if owner_written:
-        try:
-            raw_owner = owner_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return
-        try:
-            owner = json.loads(raw_owner)
-        except json.JSONDecodeError:
-            return
-        if not isinstance(owner, dict) or owner.get("token") != token:
+@contextmanager
+def _store_guard(locks_dir: Path) -> Generator[None, None, None]:
+    """Serialize canonical lock-path mutations across threads and processes."""
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    guard_path = locks_dir / ".guard"
+    with guard_path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    time.sleep(0.005)
+                else:
+                    break
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                with suppress(OSError):
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with suppress(OSError):
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _owner_token(lock_dir: Path) -> str | None:
+    try:
+        raw_owner = (lock_dir / _OWNER_FILE).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        owner = json.loads(raw_owner)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(owner, dict):
+        return None
+    token = owner.get("token")
+    return token if isinstance(token, str) else None
+
+
+def _write_heartbeat(lock_dir: Path, token: str, *, guarded: bool) -> None:
+    def write() -> None:
+        if _owner_token(lock_dir) != token:
             return
         with suppress(OSError):
-            owner_path.unlink()
+            _atomic_write_text(
+                lock_dir / _HEARTBEAT_FILE,
+                f"{time.time():.6f}\n",
+                create_parents=False,
+            )
+
+    if guarded:
+        write()
     else:
-        # If another owner already wrote metadata, this lock was reaped and reused.
-        if owner_path.exists():
+        with _store_guard(lock_dir.parent):
+            write()
+
+
+def _release_disk_lock(lock_dir: Path, token: str, *, owner_written: bool) -> None:
+    """Release an owned directory lock without an ownerless window."""
+    if not owner_written:
+        return
+    with _store_guard(lock_dir.parent):
+        if _owner_token(lock_dir) != token:
             return
+        tombstone = lock_dir.with_name(
+            f".{lock_dir.name}.released-{os.getpid()}-"
+            f"{threading.get_ident()}-{time.monotonic_ns()}"
+        )
         try:
-            lock_dir.rmdir()
+            lock_dir.rename(tombstone)
         except OSError:
             return
-        return
-    try:
-        lock_dir.rmdir()
-    except OSError:
-        with suppress(OSError):
-            _remove_tree(lock_dir)
+        _remove_tree(tombstone)
 
 
 @contextmanager
 def _held_lock_heartbeat(
-    lock_dir: Path, *, key: str, interval: float
+    lock_dir: Path, *, key: str, interval: float, token: str
 ) -> Generator[None, None, None]:
     stop = threading.Event()
 
     def beat() -> None:
         while not stop.wait(interval):
             with suppress(OSError):
-                _atomic_write_text(lock_dir / _HEARTBEAT_FILE, f"{time.time():.6f}\n")
+                _write_heartbeat(lock_dir, token, guarded=False)
 
     thread = threading.Thread(
         target=beat, name=f"pytask-lock-heartbeat-{key}", daemon=True
@@ -544,10 +602,11 @@ class LocalDirectoryStore:
             # Live remote owners refresh this file while holding the lock.
             # Do not let a short waiter timeout steal a live remote owner.
             return now - heartbeat_mtime >= _HEARTBEAT_STALE_GRACE
+        no_heartbeat_grace = max(stale_age, _MAX_HEARTBEAT_INTERVAL)
         if (
             isinstance(created, (int, float))
             and not isinstance(created, bool)
-            and now - float(created) >= stale_age
+            and now - float(created) >= no_heartbeat_grace
         ):
             return True
         return bool(
@@ -557,11 +616,7 @@ class LocalDirectoryStore:
             and not _pid_is_alive(pid)
         )
 
-    def _try_reap_stale_lock(self, lock_dir: Path, *, timeout: float) -> bool:
-        if not lock_dir.exists():
-            return True
-        if not self._lock_is_stale(lock_dir, timeout=timeout):
-            return False
+    def _reap_stale_lock_locked(self, lock_dir: Path) -> bool:
         stale_dir = lock_dir.with_name(
             f".{lock_dir.name}.stale-{os.getpid()}-"
             f"{threading.get_ident()}-{time.monotonic_ns()}"
@@ -576,8 +631,18 @@ class LocalDirectoryStore:
             _remove_tree(stale_dir)
         return True
 
+    def _try_reap_stale_lock(self, lock_dir: Path, *, timeout: float) -> bool:
+        with _store_guard(self._locks_dir()):
+            if not lock_dir.exists():
+                return True
+            if not self._lock_is_stale(lock_dir, timeout=timeout):
+                return False
+            return self._reap_stale_lock_locked(lock_dir)
+
     @contextmanager
-    def lock(self, key: str, timeout: float = 300.0) -> Generator[None, None, None]:
+    def lock(  # noqa: C901, PLR0912, PLR0915
+        self, key: str, timeout: float = 300.0
+    ) -> Generator[None, None, None]:
         """Acquire an in-process and cross-process lock for one key."""
         _validate_name(key, kind="lock key")
         self.ensure()
@@ -587,59 +652,72 @@ class LocalDirectoryStore:
         remaining = max(0.0, deadline - time.monotonic())
         if not thread_lock.acquire(timeout=remaining):
             raise self._lock_timeout(key, lock_dir, timeout)
+        owner_token = uuid.uuid4().hex
+        heartbeat_interval = min(
+            max(max(timeout, _LOCK_STALE_GRACE) / 3.0, _POLL_INTERVAL),
+            _MAX_HEARTBEAT_INTERVAL,
+        )
         try:
             while True:
-                try:
-                    lock_dir.mkdir(mode=0o700)
-                except FileExistsError:
-                    if self._try_reap_stale_lock(lock_dir, timeout=timeout):
-                        continue
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise self._lock_timeout(key, lock_dir, timeout) from None
-                    time.sleep(min(_POLL_INTERVAL, remaining))
-                except OSError as exc:
-                    msg = "PYTASK-STORE-303"
-                    raise ProvisioningError(
-                        msg,
-                        f"Cannot create lock directory {lock_dir}: {exc}",
-                        phase="store",
-                        remediation=(
-                            "Check permissions and available space for the store."
-                        ),
-                    ) from exc
-                else:
-                    if os.name == "posix":
-                        with suppress(OSError):
-                            lock_dir.chmod(0o700)
+                acquired = False
+                reaped = False
+                with _store_guard(self._locks_dir()):
+                    try:
+                        lock_dir.mkdir(mode=0o700)
+                    except FileExistsError:
+                        if self._lock_is_stale(lock_dir, timeout=timeout):
+                            reaped = self._reap_stale_lock_locked(lock_dir)
+                    except OSError as exc:
+                        msg = "PYTASK-STORE-303"
+                        raise ProvisioningError(
+                            msg,
+                            f"Cannot create lock directory {lock_dir}: {exc}",
+                            phase="store",
+                            remediation=(
+                                "Check permissions and available space for the store."
+                            ),
+                        ) from exc
+                    else:
+                        if os.name == "posix":
+                            with suppress(OSError):
+                                lock_dir.chmod(0o700)
+                        owner_path = lock_dir / _OWNER_FILE
+                        try:
+                            _atomic_write_text(
+                                owner_path,
+                                json.dumps(
+                                    {
+                                        "pid": os.getpid(),
+                                        "host": socket.gethostname(),
+                                        "created": time.time(),
+                                        "token": owner_token,
+                                    },
+                                    sort_keys=True,
+                                )
+                                + "\n",
+                            )
+                            _write_heartbeat(lock_dir, owner_token, guarded=True)
+                        except BaseException:
+                            _remove_tree(lock_dir)
+                            raise
+                        acquired = True
+                if acquired:
                     break
-            owner_path = lock_dir / _OWNER_FILE
-            owner_token = uuid.uuid4().hex
-            owner_written = False
-            heartbeat_interval = min(
-                max(max(timeout, _LOCK_STALE_GRACE) / 3.0, _POLL_INTERVAL),
-                _MAX_HEARTBEAT_INTERVAL,
-            )
+                if reaped:
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise self._lock_timeout(key, lock_dir, timeout) from None
+                time.sleep(min(_POLL_INTERVAL, remaining))
             try:
-                _atomic_write_text(
-                    owner_path,
-                    json.dumps(
-                        {
-                            "pid": os.getpid(),
-                            "host": socket.gethostname(),
-                            "created": time.time(),
-                            "token": owner_token,
-                        },
-                        sort_keys=True,
-                    )
-                    + "\n",
-                )
-                owner_written = True
                 with _held_lock_heartbeat(
-                    lock_dir, key=key, interval=heartbeat_interval
+                    lock_dir,
+                    key=key,
+                    interval=heartbeat_interval,
+                    token=owner_token,
                 ):
                     yield
             finally:
-                _release_disk_lock(lock_dir, owner_token, owner_written=owner_written)
+                _release_disk_lock(lock_dir, owner_token, owner_written=True)
         finally:
             thread_lock.release()

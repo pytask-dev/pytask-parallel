@@ -556,6 +556,35 @@ def test_remote_owner_with_fresh_heartbeat_is_not_reaped(tmp_path):
     assert not lock_dir.exists()
 
 
+def test_remote_owner_without_heartbeat_waits_for_heartbeat_grace(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "legacy-remote"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    owner = {
+        "pid": 424242,
+        "host": "another-host",
+        "created": time.time() - 2.0,
+        "token": "legacy",
+    }
+    owner_path = lock_dir / "owner.json"
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+
+    with pytest.raises(ProvisioningError), store.lock(key, timeout=0.15):
+        pass
+    assert lock_dir.is_dir()
+    assert json.loads(owner_path.read_text(encoding="utf-8")) == owner
+
+
+def test_lock_writes_initial_heartbeat_before_yielding(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    with store.lock("heartbeat-initial", timeout=0.1):
+        heartbeat = store.root / "locks" / "heartbeat-initial.lock" / "heartbeat"
+        assert heartbeat.is_file()
+        assert float(heartbeat.read_text(encoding="utf-8").strip()) > 0
+
+
 def test_fresh_ownerless_lock_waits_for_short_grace(tmp_path):
     store = LocalDirectoryStore(tmp_path / "store")
     store.ensure()

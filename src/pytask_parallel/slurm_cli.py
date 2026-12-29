@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import re
 import stat
 import subprocess
 from contextlib import suppress
@@ -12,6 +13,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from tempfile import mkstemp
+from threading import Lock
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -593,3 +595,80 @@ class _AccountingJobsAPI:
             args.append(f"--starttime={start.strftime('%Y-%m-%dT%H:%M:%S')}")
         output = self._client._execute(args)  # noqa: SLF001
         return _parse_sacct(output)
+
+
+# Process-wide client configuration shared by all Slurm routes.
+SLURM_RPC = Lock()
+_SLURM_CLIENT: SlurmCLI | None = None
+_SLURM_COMMAND_TIMEOUT = 60.0
+_SLURM_CANCEL_TIMEOUT = 10.0
+
+
+def configure_slurm_timeouts(command_timeout: float, cancel_timeout: float) -> None:
+    """Configure timeouts for the process-wide Slurm CLI client."""
+    global _SLURM_COMMAND_TIMEOUT, _SLURM_CANCEL_TIMEOUT  # noqa: PLW0603
+    with SLURM_RPC:
+        _SLURM_COMMAND_TIMEOUT = command_timeout
+        _SLURM_CANCEL_TIMEOUT = cancel_timeout
+        if _SLURM_CLIENT is not None:
+            _SLURM_CLIENT.timeout = command_timeout
+            _SLURM_CLIENT.cancel_timeout = cancel_timeout
+
+
+def reset_slurm_client() -> None:
+    """Reset process-wide Slurm CLI configuration after a build."""
+    global _SLURM_CLIENT, _SLURM_COMMAND_TIMEOUT, _SLURM_CANCEL_TIMEOUT  # noqa: PLW0603
+    with SLURM_RPC:
+        _SLURM_CLIENT = None
+        _SLURM_COMMAND_TIMEOUT = 60.0
+        _SLURM_CANCEL_TIMEOUT = 10.0
+
+
+def _get_slurm_client() -> SlurmCLI:
+    global _SLURM_CLIENT  # noqa: PLW0603
+    if _SLURM_CLIENT is None:
+        _SLURM_CLIENT = SlurmCLI(
+            timeout=_SLURM_COMMAND_TIMEOUT,
+            cancel_timeout=_SLURM_CANCEL_TIMEOUT,
+        )
+    return _SLURM_CLIENT
+
+
+def get_slurm_client() -> SlurmCLI:
+    """Return the process-wide Slurm CLI client."""
+    return _get_slurm_client()
+
+
+def _get_slurm_db() -> SlurmDatabase:
+    return _get_slurm_client().db
+
+
+def get_slurm_db() -> SlurmDatabase:
+    """Return the accounting database through the process-wide client."""
+    return _get_slurm_db()
+
+
+def normalize_job_name(name: str) -> str:
+    """Normalize a Slurm job name for controller comparisons."""
+    return name.casefold().replace(" ", "_")
+
+
+def same_job_name(expected: str | None, actual: str | None) -> bool:
+    """Compare Slurm job names using the controller's normalization."""
+    if not expected:
+        return True
+    return actual is not None and normalize_job_name(expected) == normalize_job_name(
+        actual
+    )
+
+
+def make_job_name(directory_name: str, task_name: str) -> str:
+    """Create a unique, bounded Slurm job name for one staged task."""
+    safe_task = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_name).strip("_") or "task"
+    return f"pytask-{directory_name}-{safe_task}"[:120]
+
+
+# Backwards-compatible aliases for module-private helper names.
+_normalize_job_name = normalize_job_name
+_same_job_name = same_job_name
+_make_job_name = make_job_name

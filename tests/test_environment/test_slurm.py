@@ -27,7 +27,7 @@ from pytask import Task
 from pytask import TaskWorker
 
 from pytask_parallel import adapters
-from pytask_parallel import slurm
+from pytask_parallel import slurm_cli
 from pytask_parallel.environments.config import configure_environments
 from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.manager import PreparedRuntime
@@ -80,7 +80,7 @@ def test_slurm_backend_prepares_lazily_and_uses_activation(tmp_path, monkeypatch
     runtime = make_runtime(tmp_path)
     handle = FakeHandle(runtime)
     client = Mock()
-    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    monkeypatch.setattr(slurm_cli, "_SLURM_CLIENT", client)
     client.Jobs.load.return_value = {}
     client.JobSubmitDescription.return_value.submit.return_value = 7
     monitor = SlurmMonitor(100)
@@ -126,7 +126,7 @@ def test_slurm_backend_prepares_lazily_and_uses_activation(tmp_path, monkeypatch
 
 def test_slurm_backend_existing_without_runtime_restores_imports(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    monkeypatch.setattr(slurm_cli, "_SLURM_CLIENT", client)
     client.Jobs.load.return_value = {}
     client.JobSubmitDescription.return_value.submit.return_value = 9
     monitor = SlurmMonitor(100)
@@ -153,7 +153,7 @@ def test_slurm_activation_merges_exported_env_and_launcher(tmp_path, monkeypatch
     runtime = make_runtime(tmp_path)
     handle = FakeHandle(runtime)
     client = Mock()
-    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    monkeypatch.setattr(slurm_cli, "_SLURM_CLIENT", client)
     client.Jobs.load.return_value = {}
     client.JobSubmitDescription.return_value.submit.return_value = 7
     monitor = SlurmMonitor(100)
@@ -201,7 +201,7 @@ def test_slurm_existing_provider_without_snapshot_restores_imports(
     )
     handle = FakeHandle(runtime)
     client = Mock()
-    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    monkeypatch.setattr(slurm_cli, "_SLURM_CLIENT", client)
     client.Jobs.load.return_value = {}
     client.JobSubmitDescription.return_value.submit.return_value = 9
     monitor = SlurmMonitor(100)
@@ -320,7 +320,7 @@ def test_slurm_work_dir_expands_environment_variables(tmp_path, monkeypatch):
 
 def test_slurm_export_empty_without_runtime_has_no_implicit_path(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    monkeypatch.setattr(slurm_cli, "_SLURM_CLIENT", client)
     client.Jobs.load.return_value = {}
     options = {}
 

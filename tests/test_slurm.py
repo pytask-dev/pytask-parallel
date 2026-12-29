@@ -29,6 +29,7 @@ from pytask import build
 
 from pytask_parallel import adapters
 from pytask_parallel import slurm
+from pytask_parallel import slurm_cli
 from pytask_parallel.adapters import create_slurm_executor
 from pytask_parallel.slurm import SlurmJob
 from pytask_parallel.slurm_cli import SlurmCommandError
@@ -44,7 +45,7 @@ def test_mixed_slurm(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(tmp_path.parent))
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "11")
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     options = {}
 
     def submit(**kwargs):
@@ -132,7 +133,7 @@ def test_cancel(tmp_path):
 @pytest.mark.parametrize("state", [None, "COMPLETED"])
 def test_delayed_result(tmp_path, state, monkeypatch):
     job = SlurmJob(Mock(), 3, tmp_path)
-    monkeypatch.setattr(slurm, "monotonic", Mock(side_effect=[1, 4, 7]))
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[1, 4, 7]))
     job.update(state, 5)
     job.update(state, 5)
     assert not job.done()
@@ -238,7 +239,7 @@ def test_cancel_timeout_fails_unknown(tmp_path, monkeypatch):
     job.record = {"name": "ours"}
     job.running_ids = set()
     now = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     assert not job.cancel()
     now[0] = 106.0
     job.update("PENDING", 5)
@@ -254,7 +255,7 @@ def test_cancel_timeout_for_missing_or_completed_state(tmp_path, monkeypatch, st
     job.record = {"name": "ours"}
     job.running_ids = set()
     now = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     assert not job.cancel()
     now[0] = 106.0
     job.update(state, 5)
@@ -264,7 +265,7 @@ def test_cancel_timeout_for_missing_or_completed_state(tmp_path, monkeypatch, st
 
 def test_controller_retry(tmp_path, monkeypatch):
     job = SlurmJob(Mock(), 5, tmp_path)
-    monkeypatch.setattr(slurm, "monotonic", Mock(side_effect=[1, 7, 13]))
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[1, 7, 13]))
     job.unavailable(RuntimeError("offline"), 5)
     job.update("RUNNING", 5)
     job.unavailable(RuntimeError("offline"), 5)
@@ -301,7 +302,7 @@ def test_invalid_options(options):
 
 def test_corrupt_result_does_not_stop_monitor(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     client.Jobs.load.return_value = {
         1: SimpleNamespace(state="COMPLETED"),
         2: SimpleNamespace(state="TIMEOUT"),
@@ -408,7 +409,7 @@ def test_purged_job_with_late_result(tmp_path):
 
 def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     session = Mock(config={"root": tmp_path})
     cpu = create_slurm_executor(
         session, worker=Mock(), partitions="cpu", status_interval=0
@@ -447,7 +448,7 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
 
 def test_unconfigure_stops_monitor_threads(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     session = Mock(config={"root": tmp_path})
     executor = create_slurm_executor(session, worker=Mock(), poll_interval=0.02)
     backend = executor.backend.worker_backend
@@ -466,7 +467,7 @@ def test_unconfigure_settles_pending_jobs_before_runner_shutdown(tmp_path, monke
     client = Mock()
     client.Jobs.load.return_value = {}
     client.JobSubmitDescription.return_value.submit.return_value = 17
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     session = Mock(config={"root": tmp_path})
     executor = create_slurm_executor(session, worker=TaskWorker(), poll_interval=0.02)
     assert isinstance(executor.backend.worker_backend, slurm.SlurmBackend)
@@ -578,7 +579,7 @@ def test_poll_failure_releases_running_identity(tmp_path):
 
 def test_monitor_restarts_after_close(monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     monitor = slurm.SlurmMonitor(0.01)
     monitor.close()
     assert not monitor.thread.is_alive()
@@ -599,7 +600,7 @@ def test_monitor_restarts_after_close(monkeypatch):
 
 def test_monitor_caches_controller_status(tmp_path, monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client = Mock()
     monitor = slurm.SlurmMonitor(1, status_interval=60)
     monitor.client = client
@@ -638,7 +639,7 @@ def test_monitor_caches_controller_status(tmp_path, monkeypatch):
 
 def test_monitor_status_backoff_resets_on_change(tmp_path, monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client = Mock()
     monitor = slurm.SlurmMonitor(1, status_interval=60)
     monitor.client = client
@@ -667,7 +668,7 @@ def test_monitor_status_backoff_resets_on_change(tmp_path, monkeypatch):
 
 def test_monitor_refreshes_status_for_cancel(tmp_path, monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client = Mock()
     client.Job.load.return_value = SimpleNamespace(name="job", state="RUNNING")
     monitor = slurm.SlurmMonitor(1, status_interval=60)
@@ -692,7 +693,7 @@ def test_monitor_refreshes_status_for_cancel(tmp_path, monkeypatch):
 
 def test_monitor_retries_transient_controller_failure(tmp_path, monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client = Mock()
     client.Jobs.load.side_effect = [
         RuntimeError("transient"),
@@ -738,8 +739,8 @@ def test_monitor_reads_result_during_controller_failure(tmp_path):
 
 def test_restart_accounting_matches_normalized_job_name(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     client.Jobs.load.return_value = {}
     db.Jobs.load.return_value = {
         42: SimpleNamespace(name="pytask_my_job", state="FAILED")
@@ -750,8 +751,8 @@ def test_restart_accounting_matches_normalized_job_name(tmp_path, monkeypatch):
 
 def test_restart_accounting_rejects_stale_timestamp(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     client.Jobs.load.return_value = {}
     path = _prior_job(tmp_path, "old", None, "SUBMITTING")
     record = json.loads(path.read_text())
@@ -770,8 +771,8 @@ def test_restart_accounting_rejects_stale_timestamp(tmp_path, monkeypatch):
 
 def test_restart_reports_accounting_error(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     client.Jobs.load.return_value = {}
     db.Jobs.load.side_effect = RuntimeError("slurmdbd unavailable")
     _prior_job(tmp_path, "old", 42)
@@ -783,8 +784,8 @@ def test_restart_reports_accounting_error(tmp_path, monkeypatch):
 
 def test_restart_controller_error_can_fall_back_to_accounting(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     client.Jobs.load.side_effect = ConnectionError("controller down")
     db.Jobs.load.return_value = {42: SimpleNamespace(name="old", state="FAILED")}
     _prior_job(tmp_path, "old", 42)
@@ -822,7 +823,7 @@ def test_job_record_survives_failure(tmp_path, monkeypatch):
     client = Mock()
     client.JobSubmitDescription.return_value.submit.return_value = 42
     client.Jobs.load.return_value = {42: SimpleNamespace(state="NODE_FAIL")}
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     monitor = slurm.SlurmMonitor(60)
     backend = slurm.SlurmBackend(
         TaskWorker(),
@@ -857,7 +858,7 @@ def test_job_record_survives_failure(tmp_path, monkeypatch):
 
 def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     submitting, release, requested = Event(), Event(), Event()
 
     def submit():
@@ -913,7 +914,7 @@ def test_accounting_rejects_reused_ids(tmp_path, monkeypatch):
     monitor.client = Mock()
     monitor.client.Jobs.load.return_value = {}
     db = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     job = SlurmJob(monitor.client, 9, tmp_path)
     job.accounting = True
     job.record = {"name": "current", "task": "example"}
@@ -1030,7 +1031,7 @@ def test_submission_description_error_removes_payload(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
     fake = Mock()
     fake.Jobs.load.return_value = {}
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: fake)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: fake)
     slurm.check_previous_jobs(tmp_path, accounting=False)
     backend.shutdown()
 
@@ -1139,7 +1140,7 @@ def test_local_submission_error_removes_payload(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
     fake = Mock()
     fake.Jobs.load.return_value = {}
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: fake)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: fake)
     slurm.check_previous_jobs(tmp_path, accounting=False)
     backend.shutdown()
 
@@ -1198,7 +1199,7 @@ def test_lost_submission_reply_preserves_identity(tmp_path):
 
 def test_running_job_wakes_scheduler(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     names = {}
     seen = []
     deadline = 0.0
@@ -1264,7 +1265,7 @@ def test_only_notify_on_running_transition(tmp_path):
 @pytest.mark.parametrize("scenario", ["lost_reply", "offline", "missing", "failed"])
 def test_uncertain_job_blocks_exclusive_group(tmp_path, monkeypatch, scenario):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     names = {}
 
     def submit(**kwargs):
@@ -1373,8 +1374,8 @@ def test_profiles_reject_inconsistent_timeouts(tmp_path, monkeypatch):
                 command_timeout=9,
                 cancel_timeout=3,
             )
-        assert slurm._SLURM_COMMAND_TIMEOUT == 5  # noqa: SLF001
-        assert slurm._SLURM_CANCEL_TIMEOUT == 10  # noqa: SLF001
+        assert slurm_cli._SLURM_COMMAND_TIMEOUT == 5  # noqa: SLF001
+        assert slurm_cli._SLURM_CANCEL_TIMEOUT == 10  # noqa: SLF001
     finally:
         first.backend.worker_backend.shutdown()
         adapters.pytask_unconfigure(session)
@@ -1394,7 +1395,7 @@ def test_duplicate_backend_shutdown_keeps_shared_monitor(tmp_path):
 
 
 def test_monitor_restart_resets_status_cache(monkeypatch):
-    monkeypatch.setattr(slurm, "_get_slurm_client", Mock)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", Mock)
     monitor = slurm.SlurmMonitor(1, status_interval=60)
     monitor.initialize()
     monitor._status_cache = ({}, {}, {})  # noqa: SLF001
@@ -1430,7 +1431,7 @@ def test_profiles_reject_inconsistent_accounting(tmp_path, first, second):
 @pytest.mark.parametrize("number", [None, 42])
 def test_restart_checks_before_local_dispatch(tmp_path, monkeypatch, number, capsys):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     record = _prior_job(tmp_path / "jobs", "old", number, "SUBMITTING")
     client.Jobs.load.return_value = {42: SimpleNamespace(name="old", state="RUNNING")}
     (tmp_path / "task_case.py").write_text("""
@@ -1462,8 +1463,8 @@ def task_fit(data=Path("source")): pass
 
 def test_restart_checks_history_in_bulk(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     _prior_job(tmp_path, "one", 1)
     _prior_job(tmp_path, "two", 2)
     _prior_job(tmp_path, "three", 3)
@@ -1487,8 +1488,8 @@ def test_restart_checks_idless_record_through_accounting(
     tmp_path, monkeypatch, created_at
 ):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     folder = tmp_path / "idless"
     folder.mkdir()
     record = {"name": "idless", "state": "SUBMITTING"}
@@ -1504,8 +1505,8 @@ def test_restart_checks_idless_record_through_accounting(
 
 def test_restart_rejects_wrong_name_for_idless_record(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     _prior_job(tmp_path, "idless", None, "SUBMITTING")
     client.Jobs.load.return_value = {}
     db.Jobs.load.return_value = {42: SimpleNamespace(name="other", state="FAILED")}
@@ -1534,7 +1535,7 @@ def test_restart_rejects_malformed_record(tmp_path, record):
 @pytest.mark.parametrize("failure", ["missing", "recycled", "offline", "corrupt"])
 def test_restart_requires_terminal_evidence(tmp_path, monkeypatch, failure):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     path = _prior_job(tmp_path, "original", 42)
     client.Jobs.load.return_value = {}
     if failure == "offline":
@@ -1552,7 +1553,7 @@ def test_restart_requires_terminal_evidence(tmp_path, monkeypatch, failure):
 
 def test_terminal_records_need_no_controller(tmp_path, monkeypatch):
     load = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", load)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", load)
     _prior_job(tmp_path, "old", 3, "TIMEOUT")
     slurm.check_previous_jobs(tmp_path, accounting=True)
     load.assert_not_called()
@@ -1560,7 +1561,7 @@ def test_terminal_records_need_no_controller(tmp_path, monkeypatch):
 
 def test_restart_checks_all_matches_when_reply_was_lost(tmp_path, monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     _prior_job(tmp_path, "same", None, "SUBMITTING")
     client.Jobs.load.return_value = {
         42: SimpleNamespace(name="same", state="COMPLETED"),
@@ -1625,8 +1626,8 @@ def test_native_override(tmp_path):
 
 def test_monitor_distinguishes_active_jobs_sharing_id(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     monitor = slurm.SlurmMonitor(1)
     monitor.client = client
     shared_running = set()
@@ -1686,7 +1687,7 @@ def test_backend_rejects_symlinked_work_dir(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
 def test_backend_creates_private_parent_directories(tmp_path, monkeypatch):
-    monkeypatch.setattr(slurm, "_get_slurm_client", Mock)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", Mock)
     work = tmp_path / "a" / "b"
     monitor = slurm.SlurmMonitor(1)
     backend = slurm.SlurmBackend(TaskWorker(), work, {}, monitor, 30)
@@ -1772,10 +1773,10 @@ def test_unconfigure_clears_checked_work_dirs(tmp_path, monkeypatch):
 
 def test_accounting_failure_does_not_poison_known_job_states(tmp_path, monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     client.Jobs.load.return_value = {
         1: SimpleNamespace(name="healthy", state="RUNNING", state_reason=None)
     }
@@ -1881,10 +1882,10 @@ def test_cancelled_requested_job_consumes_late_result(tmp_path):
 
 def test_accounting_failure_is_retryable_and_recovers(tmp_path, monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client, db = Mock(), Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
-    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
     client.Jobs.load.return_value = {}
     directory = tmp_path / "job"
     directory.mkdir()
@@ -1950,7 +1951,7 @@ def test_factory_rejects_insecure_existing_work_dir_before_scan(tmp_path, monkey
     _prior_job(work, "old", 42, "RUNNING")
     work.chmod(0o755)
     load = Mock()
-    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: load)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: load)
     session = Mock(config={"root": tmp_path})
     with pytest.raises(RuntimeError, match="group or world"):
         create_slurm_executor(session, worker=Mock(), work_dir="jobs")

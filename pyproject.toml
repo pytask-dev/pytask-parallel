@@ -148,4 +148,4 @@ exclude_also = [
 # Development only. Keep this source override until the supporting pytask 0.8
 # revision is published, then remove it before publishing.
 [tool.uv.sources]
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "07f337bdca30ee2fee722294ed37f38580141e10" }
+pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "cdc17020f0cc53cab90a5d8c8da83455b1683154" }

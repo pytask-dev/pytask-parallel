@@ -604,5 +604,5 @@ def test_explain_does_not_dispatch_workers(runner, tmp_path):
         [tmp_path.as_posix(), "-n", "2", "--parallel-backend", "threads", "--explain"],
     )
     assert result.exit_code == ExitCode.OK
-    assert "Preceding task" in result.output
+    assert "↳ task_flow.py::task_first" in result.output
     assert not tmp_path.joinpath("a").exists()

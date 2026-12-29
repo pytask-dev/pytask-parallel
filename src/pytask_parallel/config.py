@@ -147,9 +147,8 @@ def get_parallel_state(config: object) -> ParallelState:
 @hookimpl
 def pytask_validate_config(config: Config) -> None:
     """Validate parallel settings without initializing backends."""
-    view = config.for_plugin(NAMESPACE)
-    workers = view.get_value(N_WORKERS_KEY)
-    backend = view.get_value(BACKEND_KEY)
+    workers = config.get_value(N_WORKERS_KEY)
+    backend = config.get_value(BACKEND_KEY)
     named = _configured_named_executors(config)
     if named and (workers is not None or backend is not None):
         msg = "Named executors cannot be combined with -n or --parallel-backend."
@@ -160,10 +159,9 @@ def pytask_validate_config(config: Config) -> None:
         ):
             msg = "Use standalone sequential execution for interactive debugging."
             raise ValueError(msg)
-        _validate_named_executors(named)
-        return
-    _validate_nonexperimental_backend(backend)
-    _validate_named_executors(named)
+    else:
+        _validate_nonexperimental_backend(backend)
+    _normalize_instances(named)
 
 
 @hookimpl
@@ -171,24 +169,19 @@ def pytask_parse_config(config: Config) -> None:
     """Parse the configuration."""
     __tracebackhide__ = True
 
-    view = config.for_plugin(NAMESPACE)
     state = _resolve_parallel_state(
-        workers=view.get_value(N_WORKERS_KEY),
-        backend=view.get_value(BACKEND_KEY),
+        workers=config.get_value(N_WORKERS_KEY),
+        backend=config.get_value(BACKEND_KEY),
         experimental=is_experimental_execution(config),
     )
-    view.set_state(state)
+    config.set_plugin_state(NAMESPACE, state)
     _register_runtime_config(config, state, named=_runtime_named_executors(config))
 
 
 @hookimpl(trylast=True)
 def pytask_post_parse(config: Config) -> None:
     """Register the parallel backend if debugging is not enabled."""
-    view = config.for_plugin(NAMESPACE)
-    state = view.get_state(None)
-    if not isinstance(state, ParallelState):
-        msg = "Parallel runtime state is unavailable for this configuration."
-        raise RuntimeError(msg)  # noqa: TRY004
+    state = get_parallel_state(config)
     if state.experimental:
         # A fresh worker may still be importing transport during plugin discovery.
         from pytask_parallel import adapters  # noqa: PLC0415
@@ -260,23 +253,6 @@ def _validate_nonexperimental_backend(backend: object) -> None:
         f"Got {backend}. Choose one of: {choices}."
     )
     raise ValueError(msg)
-
-
-def _validate_named_executors(named: Mapping[str, object]) -> None:
-    for spec in named.values():
-        if not isinstance(spec, Mapping):
-            continue
-        spec_map = cast("Mapping[str, object]", spec)
-        kind = spec_map.get("type")
-        if kind == "asyncio":
-            value = spec_map.get("n_workers", "auto")
-            if value != "auto":
-                worker_count(value)
-        elif kind == "dask" and ("client" in spec_map or "address" in spec_map):
-            if "n_workers" in spec_map:
-                raise ValueError(EXTERNAL_DASK_ERROR)
-        elif kind in _KNOWN_BACKEND_VALUES:
-            worker_count(spec_map.get("n_workers", "auto"))
 
 
 def _normalize_instances(named: Mapping[str, object]) -> dict[str, object]:

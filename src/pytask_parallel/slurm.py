@@ -177,7 +177,13 @@ def _check_records(
     records: dict[str, tuple[int | None, Path, float]], *, accounting: bool
 ) -> None:
     try:
-        rows = _get_slurm_client().Jobs.load()
+        ids = sorted(
+            {number for number, _, _ in records.values() if number is not None}
+        )
+        names = sorted(
+            name for name, (number, _, _) in records.items() if number is None
+        )
+        rows = _get_slurm_client().Jobs.load(ids=ids or None, names=names or None)
     except Exception as error:
         name, (_, path, _) = next(iter(records.items()))
         msg = f"Cannot verify earlier Slurm job {name} in {path}: {error}"
@@ -595,7 +601,9 @@ class SlurmMonitor:
         reasons: dict[int | str, str | None] = {}
         meta = {key: pending[key][0].metadata() for key in active}
         try:
-            snapshot = self.client.Jobs.load()
+            snapshot = self.client.Jobs.load(
+                ids=sorted({meta[key][0] for key in active})
+            )
             for key in active:
                 number, expected, _ = meta[key]
                 row = snapshot.get(number)

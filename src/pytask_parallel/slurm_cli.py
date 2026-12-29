@@ -19,6 +19,7 @@ _DEFAULT_TIMEOUT = 60.0
 _DEFAULT_CANCEL_TIMEOUT = 10.0
 _SQUEUE_FORMAT = "%i|%F|%K|%j|%T|%r"
 _SQUEUE_FIELD_COUNT = 6
+_QUERY_CHUNK_SIZE = 100
 _SACCT_FIELD_COUNT = 3
 _EMPTY_VALUES = ("", "N/A", "None")
 _OPTION_FLAGS = {
@@ -187,7 +188,44 @@ class SlurmCLI:
             raise SlurmCommandError(msg)
         return completed.stdout or ""
 
-    def _load_jobs(self) -> dict[int | str, SlurmJobInfo]:
+    def _load_jobs(
+        self,
+        *,
+        ids: Sequence[int] | None = None,
+        names: Sequence[str] | None = None,
+    ) -> dict[int | str, SlurmJobInfo]:
+        jobs: dict[int | str, SlurmJobInfo] = {}
+        if ids is not None or names is not None:
+            if ids:
+                unique_ids = sorted(set(ids))
+                for start in range(0, len(unique_ids), _QUERY_CHUNK_SIZE):
+                    chunk = unique_ids[start : start + _QUERY_CHUNK_SIZE]
+                    output = self._execute(
+                        [
+                            "squeue",
+                            "--noheader",
+                            f"--format={_SQUEUE_FORMAT}",
+                            "--states=all",
+                            f"--jobs={','.join(str(number) for number in chunk)}",
+                        ]
+                    )
+                    jobs.update(_parse_squeue(output))
+            if names:
+                unique_names = sorted(set(names))
+                for start in range(0, len(unique_names), _QUERY_CHUNK_SIZE):
+                    chunk = unique_names[start : start + _QUERY_CHUNK_SIZE]
+                    output = self._execute(
+                        [
+                            "squeue",
+                            "--noheader",
+                            f"--format={_SQUEUE_FORMAT}",
+                            "--states=all",
+                            f"--user={self.user}",
+                            f"--name={','.join(chunk)}",
+                        ]
+                    )
+                    jobs.update(_parse_squeue(output))
+            return jobs
         output = self._execute(
             [
                 "squeue",
@@ -200,17 +238,7 @@ class SlurmCLI:
         return _parse_squeue(output)
 
     def _load_job(self, number: int) -> SlurmJobInfo | None:
-        output = self._execute(
-            [
-                "squeue",
-                "--noheader",
-                f"--format={_SQUEUE_FORMAT}",
-                "--states=all",
-                f"--user={self.user}",
-                f"--jobs={number}",
-            ]
-        )
-        return _parse_squeue(output).get(number)
+        return self._load_jobs(ids=[number]).get(number)
 
     def _cancel_job(self, number: int) -> None:
         self._execute(["scancel", str(number)], timeout=self.cancel_timeout)
@@ -220,8 +248,13 @@ class _JobsAPI:
     def __init__(self, client: SlurmCLI) -> None:
         self._client = client
 
-    def load(self) -> dict[int | str, SlurmJobInfo]:
-        return self._client._load_jobs()  # noqa: SLF001
+    def load(
+        self,
+        *,
+        ids: Sequence[int] | None = None,
+        names: Sequence[str] | None = None,
+    ) -> dict[int | str, SlurmJobInfo]:
+        return self._client._load_jobs(ids=ids, names=names)  # noqa: SLF001
 
 
 class _JobAPI:

@@ -50,7 +50,7 @@ def test_mixed_slurm(tmp_path, monkeypatch):
         return SimpleNamespace(submit=lambda: 7)
 
     client.JobSubmitDescription.side_effect = submit
-    client.Jobs.load.side_effect = lambda: {
+    client.Jobs.load.side_effect = lambda **_kwargs: {
         7: SimpleNamespace(state="COMPLETED", name=options["name"])
     }
     (tmp_path / "task_flow.py").write_text(
@@ -92,7 +92,7 @@ def test_mixed_slurm(tmp_path, monkeypatch):
     first, batch, last = session.execution_reports
     assert first.progress is last.progress is None
     assert batch.progress == TaskProgress(TaskExecutionStatus.RETRIEVING, "7")
-    client.Jobs.load.assert_called_once_with()
+    client.Jobs.load.assert_called_once()
     assert options["partitions"] == "debug"
     assert options["environment"]["PATH"] == os.environ["PATH"]
     assert options["cpus_per_task"] == 3
@@ -362,7 +362,7 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
     }
     try:
         monitor.poll()
-        client.Jobs.load.assert_called_once_with()
+        client.Jobs.load.assert_called_once()
         assert a.done()
         assert not b.done()
         cpu.shutdown(())
@@ -502,7 +502,7 @@ def test_monitor_restarts_after_close(monkeypatch):
 def test_completed_job_survives_controller_outage(tmp_path):
     monitor = slurm.SlurmMonitor(1)
     monitor.client = Mock()
-    monitor.client.Jobs.load.side_effect = lambda: {
+    monitor.client.Jobs.load.side_effect = lambda **_kwargs: {
         7: SimpleNamespace(state="COMPLETED")
     }
     directory = tmp_path / "job"
@@ -523,7 +523,7 @@ def test_completed_job_survives_controller_outage(tmp_path):
     (directory / "result").write_bytes(cloudpickle.dumps(result))
     monitor.poll()
     assert job.result(timeout=0).stdout == "ok"
-    monitor.client.Jobs.load.assert_called_once_with()
+    monitor.client.Jobs.load.assert_called_once()
 
 
 def test_job_record_survives_failure(tmp_path, monkeypatch):
@@ -580,7 +580,7 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
     client.Job.load.side_effect = lambda _n: SimpleNamespace(name=details())
     client.JobSubmitDescription.return_value.submit.side_effect = submit
     client.Job.return_value.cancel.side_effect = requested.set
-    client.Jobs.load.side_effect = lambda: {
+    client.Jobs.load.side_effect = lambda **_kwargs: {
         17: SimpleNamespace(state="COMPLETING", name=details())
     }
     session = Mock(config={"root": tmp_path})
@@ -596,7 +596,7 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
         release.set()
         assert requested.wait(5)
         assert executor.capacity().limit.n_workers == 1
-        client.Jobs.load.side_effect = lambda: {
+        client.Jobs.load.side_effect = lambda **_kwargs: {
             17: SimpleNamespace(state="CANCELLED", name=details())
         }
         with pytest.raises(CancelledError):
@@ -605,7 +605,7 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
         client.Job.assert_called_once_with(17)
     finally:
         release.set()
-        client.Jobs.load.side_effect = lambda: {
+        client.Jobs.load.side_effect = lambda **_kwargs: {
             17: SimpleNamespace(state="CANCELLED", name=details())
         }
         executor.shutdown(())
@@ -909,7 +909,7 @@ def test_running_job_wakes_scheduler(tmp_path, monkeypatch):
         (directory / "result").write_bytes(cloudpickle.dumps(result))
         return SimpleNamespace(submit=lambda: number)
 
-    def snapshot():
+    def snapshot(**_kwargs):
         state = "COMPLETED" if len(names) == 2 else "RUNNING"
         if time.monotonic() > deadline:
             state = "TIMEOUT"
@@ -965,7 +965,7 @@ def test_uncertain_job_blocks_exclusive_group(tmp_path, monkeypatch, scenario):
 
         return SimpleNamespace(submit=send)
 
-    def snapshot():
+    def snapshot(**_kwargs):
         if scenario == "offline":
             raise ConnectionError
         if scenario == "missing":
@@ -1109,7 +1109,7 @@ def test_restart_checks_history_in_bulk(tmp_path, monkeypatch):
         3: SimpleNamespace(name="three", state="CANCELLED"),
     }
     slurm.check_previous_jobs(tmp_path, accounting=True)
-    client.Jobs.load.assert_called_once_with()
+    client.Jobs.load.assert_called_once()
     assert set(db.JobFilter.call_args.kwargs["ids"]) == {2, 3}
     db.Jobs.load.assert_called_once()
     client.Job.assert_not_called()

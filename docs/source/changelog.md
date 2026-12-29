@@ -7,8 +7,8 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 ## Unreleased
 
-- {pull}`238` adds an experimental [Slurm executor](slurm.md) for shared filesystems.
-  It validates work-directory privacy before scanning, writes job scripts safely, blocks
+- {pull}`238` adds an experimental [Slurm executor](slurm.md) for shared filesystems. It
+  validates work-directory privacy before scanning, writes job scripts safely, blocks
   special-file reads, consumes late results after cancellation, chunks accounting
   queries, retries unresolved accounting failures per job, and documents work-directory
   and output-file trust limits.

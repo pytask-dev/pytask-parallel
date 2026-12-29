@@ -92,9 +92,9 @@ unchanged task.
 - `result_timeout` allows 300 seconds by default for a completed or missing job's result
   to appear, or for controller access to recover. After that grace period a job without
   a result fails: if Slurm reported `COMPLETED`, the missing result fails as a normal
-  task failure; if the controller or accounting state remains unresolved, it fails as
-  an unknown execution state. It does not limit queue time, runtime, or command
-  timeout. Use `time_limit` to bound runtime.
+  task failure; if the controller or accounting state remains unresolved, it fails as an
+  unknown execution state. It does not limit queue time, runtime, or command timeout.
+  Use `time_limit` to bound runtime.
 - `command_timeout` defaults to 60 seconds for `sbatch`, `squeue`, and `sacct`;
   `cancel_timeout` defaults to 10 seconds for `scancel`. Each Slurm command runs in a
   subprocess and is terminated when its timeout expires. Monitor shutdown waits for an
@@ -198,18 +198,17 @@ Before dispatching any tasks, including local tasks, pytask checks prior job rec
 each configured Slurm `work_dir`. This check runs for every configured Slurm executor,
 even when no task routes to that profile. `work_dir` expands `~` and environment
 variables and is anchored at the project root; workspace snapshot exclusion uses the
-same expansion. Existing paths are validated before their records are read:
-symlinked paths, non-directories, work directories with group or world permissions,
-and POSIX ancestor directories that are owned by another user or writable by group or
-others without the sticky bit are rejected. Root-level platform symlinks that resolve
-to a safe root-owned directory (for example `/tmp` on macOS) are accepted, but a
-symlinked `work_dir` itself is not. Group-writable or differently owned shared project
-roots do not meet the ancestor requirement; place `work_dir` in a directory owned by
-you, such as a private directory under your home or scratch area on the same cluster.
-Temporary directories under a normal root-owned sticky `/tmp` remain usable. Keep the
-chosen path stable between builds. A job that is still active or whose termination
-cannot be verified blocks the build. The message identifies the first conflicting
-record.
+same expansion. Existing paths are validated before their records are read: symlinked
+paths, non-directories, work directories with group or world permissions, and POSIX
+ancestor directories that are owned by another user or writable by group or others
+without the sticky bit are rejected. Root-level platform symlinks that resolve to a safe
+root-owned directory (for example `/tmp` on macOS) are accepted, but a symlinked
+`work_dir` itself is not. Group-writable or differently owned shared project roots do
+not meet the ancestor requirement; place `work_dir` in a directory owned by you, such as
+a private directory under your home or scratch area on the same cluster. Temporary
+directories under a normal root-owned sticky `/tmp` remain usable. Keep the chosen path
+stable between builds. A job that is still active or whose termination cannot be
+verified blocks the build. The message identifies the first conflicting record.
 
 1. Check the job name and ID using the commands above. Wait for active jobs to finish or
    cancel them after verifying ownership. Allow time for cancellation to complete.
@@ -246,9 +245,9 @@ block the coordinator indefinitely.
 
 The backend requests cancellation when pytask cancels a submitted future. If the worker
 publishes a valid result before cancellation is confirmed, pytask retrieves that late
-result once and removes the job directory instead of discarding it. If the
-coordinator dies or loses controller access, check for surviving jobs before restarting
-and use `scancel JOB_ID` for any unwanted jobs. Builds cannot reattach to earlier jobs.
+result once and removes the job directory instead of discarding it. If the coordinator
+dies or loses controller access, check for surviving jobs before restarting and use
+`scancel JOB_ID` for any unwanted jobs. Builds cannot reattach to earlier jobs.
 
 ```{warning}
 Use a trusted private shared directory for `work_dir`. Relative paths resolve

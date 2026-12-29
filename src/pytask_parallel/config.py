@@ -13,6 +13,7 @@ from pytask import Config
 from pytask import ConfigSchema
 from pytask import EnumChoice
 from pytask import Option
+from pytask import StashKey
 from pytask import hookimpl
 from pytask import is_experimental_execution
 
@@ -129,10 +130,13 @@ class ParallelState:
         return self.parallel_backend
 
 
+PARALLEL_STATE = StashKey[ParallelState]()
+
+
 def get_parallel_state(config: object) -> ParallelState:
     """Return the effective parallel state stored on a session configuration."""
     if isinstance(config, Config):
-        state = config.get_plugin_state(NAMESPACE, None)
+        state = config.stash.get(PARALLEL_STATE, None)
         if isinstance(state, ParallelState):
             return state
     msg = "Parallel runtime state is unavailable for this configuration."
@@ -169,7 +173,7 @@ def pytask_parse_config(config: Config) -> None:
         backend=config[BACKEND_KEY],
         experimental=is_experimental_execution(config),
     )
-    config.set_plugin_state(NAMESPACE, state)
+    config.stash[PARALLEL_STATE] = state
     _register_runtime_config(config, state, named=_runtime_named_executors(config))
 
 

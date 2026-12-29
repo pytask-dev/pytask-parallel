@@ -16,7 +16,7 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   removed in pytask 0.9. The dedicated CLI options `-n`/`--n-workers` and
   `--parallel-backend` do not emit deprecation warnings. Configured values such as
   `n_workers = "auto"` keep their configured value and provenance, while the effective
-  worker count and backend are stored as frozen runtime state. Cross-option
+  worker count and backend are stored as frozen state in `config.stash`. Cross-option
   configuration is validated consistently by `pytask config validate` and build
   execution without initializing backends. Flat keys can be moved with
   `pytask config migrate` to the canonical `n_workers` and `backend` keys; the migration

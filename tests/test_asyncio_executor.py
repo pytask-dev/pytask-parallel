@@ -18,6 +18,7 @@ from pytask import cli
 
 from pytask_parallel.asyncio_executor import AsyncioBackend
 from pytask_parallel.asyncio_executor import create_asyncio_executor
+from pytask_parallel.config import PARALLEL_STATE
 from pytask_parallel.event_loop import EventLoopRunner
 
 OPT = {"execution-engine": True}
@@ -146,7 +147,7 @@ async def task_good(produces=Path("result")):
     assert session.exit_code == ExitCode.FAILED
     config = session.config
     assert isinstance(config, Config)
-    state = config.get_plugin_state("parallel")
+    state = config.stash[PARALLEL_STATE]
     assert state.n_workers == 100
     assert state.parallel_backend == "asyncio"
     assert state.experimental is True

@@ -20,6 +20,7 @@ from pytask_parallel import ParallelBackend
 from pytask_parallel import execute
 from pytask_parallel.adapters import _as_future
 from pytask_parallel.backends import registry
+from pytask_parallel.config import PARALLEL_STATE
 
 OPT_IN = {"execution-engine": True}
 
@@ -46,7 +47,7 @@ def test_experimental_parallel_build(tmp_path, backend):
     assert "_parallel_executor" not in session.config
     config = session.config
     assert isinstance(config, Config)
-    state = config.get_plugin_state("parallel")
+    state = config.stash[PARALLEL_STATE]
     expected_backend = (
         backend.value if isinstance(backend, ParallelBackend) else backend
     )

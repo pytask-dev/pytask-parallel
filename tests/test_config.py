@@ -21,6 +21,7 @@ from pytask_parallel import ParallelBackend
 from pytask_parallel.backends import registry
 from pytask_parallel.config import BACKEND_KEY
 from pytask_parallel.config import N_WORKERS_KEY
+from pytask_parallel.config import PARALLEL_STATE
 from pytask_parallel.config import ParallelState
 from tests.conftest import skip_if_deadlock
 
@@ -36,7 +37,7 @@ def _config(session) -> Config:
 
 
 def _state(session) -> ParallelState:
-    state = _config(session).get_plugin_state("parallel")
+    state = _config(session).stash[PARALLEL_STATE]
     assert isinstance(state, ParallelState)
     return state
 
@@ -427,7 +428,7 @@ def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
     assert state.experimental is pytestconfig.getoption("--experimental-execution")
 
     view = session.settings
-    assert session.runtime.get_plugin_state("parallel") is state
+    assert session.config.stash[PARALLEL_STATE] is state
     assert view[N_WORKERS_KEY] == 2
     assert view[BACKEND_KEY] == ParallelBackend.THREADS
     assert view.get_value("plugins.parallel.n_workers") == 2

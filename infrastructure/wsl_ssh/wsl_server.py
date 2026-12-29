@@ -164,12 +164,8 @@ async def _handle_process(
     stdin_task = asyncio.create_task(
         _pump(process.stdin, proc.stdin, to_bytes=True, close_on_eof=True)
     )
-    stdout_task = asyncio.create_task(
-        _pump(proc.stdout, process.stdout, to_bytes=True)
-    )
-    stderr_task = asyncio.create_task(
-        _pump(proc.stderr, process.stderr, to_bytes=True)
-    )
+    stdout_task = asyncio.create_task(_pump(proc.stdout, process.stdout, to_bytes=True))
+    stderr_task = asyncio.create_task(_pump(proc.stderr, process.stderr, to_bytes=True))
     try:
         returncode = await proc.wait()
         await asyncio.gather(stdout_task, stderr_task)

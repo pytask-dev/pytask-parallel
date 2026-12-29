@@ -762,7 +762,8 @@ def test_remove_env_propagates_removal_failure(tmp_path, monkeypatch):
 
     def failing_unlink(self, *args, **kwargs):
         if self == locked:
-            raise PermissionError("locked")
+            msg = "locked"
+            raise PermissionError(msg)
         return original_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", failing_unlink)
@@ -783,7 +784,8 @@ def test_clean_reports_removal_failure_without_claiming_bytes(tmp_path, monkeypa
 
     def failing_unlink(self, *args, **kwargs):
         if self == locked:
-            raise PermissionError("locked")
+            msg = "locked"
+            raise PermissionError(msg)
         return original_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", failing_unlink)

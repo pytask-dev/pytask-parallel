@@ -10,6 +10,10 @@ from threading import Event
 from unittest.mock import Mock
 
 import pytest
+from _pytask.dag_graph import DAG
+from _pytask.execution import ExecutionLoop
+from _pytask.scheduler import SimpleScheduler
+from pytask import Capacity
 from pytask import PathNode
 from pytask import PythonNode
 from pytask import TaskWithoutPath
@@ -18,7 +22,6 @@ from pytask import TaskWorker
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import Executor
 from pytask_parallel.remote import OrchestratedBackend
-from pytask_parallel.remote import worker_capacity
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import run_remote_task
 
@@ -28,6 +31,29 @@ def runner():
     loop = EventLoopRunner("remote")
     yield loop
     loop.shutdown()
+
+
+def resource_loop(task, *, licenses=1):
+    graph = DAG()
+    for item in (
+        task,
+        TaskWithoutPath(name="next", function=lambda: None),
+        TaskWithoutPath(name="last", function=lambda: None),
+    ):
+        item.attributes["_resources"] = {"licenses": 1}
+        graph.add_node(item.signature, item)
+    scheduler = SimpleScheduler.from_dag(
+        graph, resource_limits={"default": {"licenses": licenses}}
+    )
+    return ExecutionLoop(Mock(scheduler=scheduler, execution_reports=[], warnings=[]))
+
+
+def check_release(loop, future, capacities):
+    # A settled future retains its reservation until the coordinator records it.
+    assert future.done()
+    assert not list(loop.queue.get_ready(capacities))
+    loop._finish(future)  # noqa: SLF001
+    assert len(list(loop.queue.get_ready(capacities))) == 1
 
 
 def make_task(root):
@@ -61,7 +87,7 @@ def backend(runner, root, submit=execute, limit=1):
 
     return Executor(
         OrchestratedBackend(FakeBackend(), runner, root, InlineTransport()),
-        worker_capacity(limit),
+        Capacity.fixed(limit),
     )
 
 
@@ -99,16 +125,22 @@ def test_blocked_io(tmp_path, runner, monkeypatch, phase):
         return execute(payload, worker)
 
     executor = backend(runner, tmp_path, submit)
-    future = executor.submit(make_task(tmp_path))
+    task = make_task(tmp_path)
+    loop = resource_loop(task)
+    executor.admission = Capacity.unlimited()
+    capacities = {"default": executor.capacity()}
+    assert list(loop.queue.get_ready(capacities)) == [task.signature]
+    future = executor.submit(task)
+    loop.pending[future] = (task, 0)
     try:
         assert started.wait(5)
         request_cancel(runner, future)
         assert not future.done()
-        assert executor.capacity().available.n_workers == 0
+        assert not list(loop.queue.get_ready(capacities))
         other = backend(runner, tmp_path)
         task = TaskWithoutPath(name="other", function=lambda: None)
         assert other.submit(task).result(5).exc_info is None
-        other.shutdown()
+        other.shutdown(())
         with pytest.raises(RuntimeError, match="closed"):
             other.submit(task)
     finally:
@@ -120,8 +152,8 @@ def test_blocked_io(tmp_path, runner, monkeypatch, phase):
     else:
         assert future.result(5).exc_info is None
         assert output.read_bytes() == b"input"
-    assert executor.capacity().available.n_workers == 1
-    executor.shutdown()
+    check_release(loop, future, capacities)
+    executor.shutdown(())
 
 
 @pytest.mark.parametrize("state", ["queued", "running", "cancel_error"])
@@ -152,7 +184,13 @@ def test_cancel_job(tmp_path, runner, state, during_submit):
 
     (tmp_path / "input").write_bytes(b"data")
     executor = backend(runner, tmp_path, submit)
-    future = executor.submit(make_task(tmp_path))
+    task = make_task(tmp_path)
+    loop = resource_loop(task)
+    executor.admission = Capacity.unlimited()
+    capacities = {"default": executor.capacity()}
+    assert list(loop.queue.get_ready(capacities)) == [task.signature]
+    future = executor.submit(task)
+    loop.pending[future] = (task, 0)
     try:
         assert started.wait(5)
         request_cancel(runner, future)
@@ -161,7 +199,7 @@ def test_cancel_job(tmp_path, runner, state, during_submit):
     try:
         assert requested.wait(5)
         if running:
-            assert executor.capacity().available.n_workers == 0
+            assert not list(loop.queue.get_ready(capacities))
     finally:
         if running:
             job.set_result(responses[0])
@@ -172,20 +210,25 @@ def test_cancel_job(tmp_path, runner, state, during_submit):
         with pytest.raises(CancelledError):
             future.result(5)
         assert not (tmp_path / "output").exists()
-    assert executor.capacity().available.n_workers == 1
+    check_release(loop, future, capacities)
 
 
 def test_failures_release_capacity(tmp_path, runner):
     executor = backend(runner, tmp_path)
     task = make_task(tmp_path)
+    loop = resource_loop(task)
+    capacities = {"default": Capacity.unlimited()}
+    assert list(loop.queue.get_ready(capacities)) == [task.signature]
+    failed = executor.submit(task)
+    loop.pending[failed] = (task, 0)
     with pytest.raises(FileNotFoundError):
-        executor.submit(task).result(5)
-    assert executor.capacity().available.n_workers == 1
+        failed.result(5)
+    check_release(loop, failed, capacities)
     (tmp_path / "input").touch()
     (tmp_path / "output").mkdir()
     result = executor.submit(task).result(5)
     assert issubclass(result.exc_info[0], OSError)
-    assert executor.capacity().available.n_workers == 1
+    assert executor.capacity().limit.n_workers == 1
 
 
 def test_remote_chain(tmp_path, runner):
@@ -257,14 +300,14 @@ def test_staging_slot_released_before_job_completion(tmp_path, runner):
         assert submitted.wait(5)
         assert not first.done()
         assert payloads[0]() is None
-        assert executor.capacity().available.n_workers == 1
+        assert executor.capacity().limit.n_workers == 3
     finally:
         release.set()
         for job, response in zip(jobs, responses, strict=True):
             job.set_result(response)
     assert first.result(5).exc_info is None
     assert second.result(5).exc_info is None
-    assert executor.capacity().available.n_workers == 3
+    assert executor.capacity().limit.n_workers == 3
 
 
 def test_staging_overlaps_one_initialization(tmp_path, runner, monkeypatch):
@@ -295,7 +338,7 @@ def test_staging_overlaps_one_initialization(tmp_path, runner, monkeypatch):
         staged.clear()
         second = executor.submit(task)
         assert staged.wait(5)
-        assert executor.capacity().available.n_workers == 0
+        assert executor.capacity().limit.n_workers == 2
         first.cancel()
         with pytest.raises(CancelledError):
             first.result(5)
@@ -306,7 +349,7 @@ def test_staging_overlaps_one_initialization(tmp_path, runner, monkeypatch):
     assert second.result(5).exc_info is None
     assert (tmp_path / "output").read_bytes() == b"input"
     calls.assert_called_once()
-    executor.shutdown()
+    executor.shutdown(())
 
 
 def test_startup_failure_is_cached(tmp_path, runner, monkeypatch):
@@ -320,10 +363,10 @@ def test_startup_failure_is_cached(tmp_path, runner, monkeypatch):
             job.result(5)
     with pytest.raises(ConnectionError, match="offline"):
         executor.submit(task).result(5)
-    assert executor.capacity().available.n_workers == 2
+    assert executor.capacity().limit.n_workers == 2
     initialize.assert_called_once()
     submit.assert_not_called()
-    executor.shutdown()
+    executor.shutdown(())
 
 
 def test_direct_cancellation_drains_startup(tmp_path, runner, monkeypatch):
@@ -350,10 +393,10 @@ def test_direct_cancellation_drains_startup(tmp_path, runner, monkeypatch):
             future.cancel()
             with pytest.raises(CancelledError):
                 future.result(5)
-            drain = pool.submit(executor.shutdown)
+            drain = pool.submit(executor.shutdown, ())
             other = backend(runner, tmp_path)
             assert other.submit(task).result(5).exc_info is None
-            other.shutdown()
+            other.shutdown(())
             assert not drain.done()
         finally:
             release.set()

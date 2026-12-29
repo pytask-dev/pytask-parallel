@@ -116,10 +116,10 @@ def test_cancellation_and_capacity():
     future = executor.submit(task)
     try:
         assert started.wait(timeout=10)
-        assert executor.capacity().available.n_workers == 0
+        assert executor.capacity().limit.n_workers == 1
     finally:
         future.cancel()
-        executor.shutdown()
+        executor.shutdown(())
     assert stopped.is_set()
     with pytest.raises(CancelledError):
         future.result()
@@ -170,7 +170,7 @@ def test_task_cannot_stop_shared_loop(error):
     task = Mock(markers=[], function=fail, execute=fail, depends_on={}, produces={})
     try:
         for _ in range(2):
-            assert executor.capacity().available.n_workers == 1
+            assert executor.capacity().limit.n_workers == 1
             future = executor.submit(task)
             if error is asyncio.CancelledError:
                 with pytest.raises(asyncio.CancelledError):
@@ -181,7 +181,7 @@ def test_task_cannot_stop_shared_loop(error):
                 assert result.exc_info is not None
                 assert result.exc_info[0] is error
     finally:
-        executor.shutdown()
+        executor.shutdown(())
 
 
 def test_failure_on_another_route_cancels_coroutine(tmp_path):
@@ -235,7 +235,7 @@ def test_coroutine_can_finish_after_cancel_request():
         assert future.result(timeout=5).exc_info is None
         assert not future.cancelled()
     finally:
-        executor.shutdown()
+        executor.shutdown(())
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -278,7 +278,7 @@ def test_cancel_during_product_write_preserves_outcome(fail):
             assert output.load() == 42
     finally:
         release.set()
-        executor.shutdown()
+        executor.shutdown(())
 
 
 def test_import_and_product_errors_in_fresh_process():
@@ -323,7 +323,7 @@ def _check_product_error(error):
         assert executor.submit(good).result(timeout=5).exc_info is None
         assert output.load() == 42
     finally:
-        executor.shutdown()
+        executor.shutdown(())
     assert executor.backend.runner.thread is not None
     assert not executor.backend.runner.thread.is_alive()
 
@@ -396,7 +396,7 @@ def test_cancel_waits_for_loading():
         assert not future.done()
     finally:
         release.set()
-        executor.shutdown()
+        executor.shutdown(())
     assert future.cancelled()
 
 

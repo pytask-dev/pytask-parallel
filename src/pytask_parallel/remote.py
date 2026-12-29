@@ -15,19 +15,21 @@ from typing import Generic
 from typing import Protocol
 from typing import TypeVar
 
-from pytask import Capacity
-from pytask import PTask
-from pytask import Resources
-from pytask import TaskResult
-
 from pytask_parallel.transport import Payload
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Collection
     from pathlib import Path
+
+    from pytask import PTask
+    from pytask import TaskResult
 
     from pytask_parallel.event_loop import EventLoopRunner
     from pytask_parallel.transport import Restoration
     from pytask_parallel.transport import Transport
+
+from pytask import Capacity
 
 from pytask_parallel.transport import stage_task
 
@@ -58,39 +60,6 @@ class WorkerBackend(Protocol[_In_contra, _Out]):
         """Release owned resources."""
 
 
-class CapacityPolicy(Protocol):
-    """Translate outstanding tasks into a scheduler capacity snapshot."""
-
-    def capacity(self, outstanding: int, /) -> Capacity:
-        """Report total and currently available capacity."""
-
-
-@dataclass(frozen=True)
-class FixedCapacity:
-    """Reserve one slot per outstanding task."""
-
-    n_workers: int
-
-    def capacity(self, outstanding: int, /) -> Capacity:
-        """Subtract outstanding tasks from the configured limit."""
-        return Capacity(
-            Resources(self.n_workers), Resources(max(0, self.n_workers - outstanding))
-        )
-
-
-class UnlimitedCapacity:
-    """Let the external scheduler manage concurrency."""
-
-    def capacity(self, _outstanding: int, /) -> Capacity:
-        """Accept work independently of the current backlog."""
-        return Capacity(Resources(None), Resources(None))
-
-
-def worker_capacity(limit: int | None) -> CapacityPolicy:
-    """Choose the default policy for a worker limit."""
-    return UnlimitedCapacity() if limit is None else FixedCapacity(limit)
-
-
 class _Cancellation:
     """Interrupt local waits only. Active I/O drains cooperatively."""
 
@@ -113,34 +82,31 @@ _B = TypeVar("_B", bound=TaskBackend)
 
 @dataclass
 class Executor(Generic[_B]):
-    """Count outer futures until the result is ready for the coordinator."""
+    """Adapt a task backend to the scheduler admission and shutdown protocol."""
 
     backend: _B
-    policy: CapacityPolicy
-    _pending: set[Future[TaskResult]] = field(default_factory=set, init=False)
+    admission: Capacity | Callable[[], Capacity]
     _closed: bool = field(default=False, init=False)
 
     def capacity(self) -> Capacity:
-        """Count each task until its outer future settles."""
-        self._pending = {f for f in self._pending if not f.done()}
-        return self.policy.capacity(len(self._pending))
+        """Report the admission ceiling including outstanding submissions."""
+        return (
+            self.admission if isinstance(self.admission, Capacity) else self.admission()
+        )
 
     def submit(self, task: PTask) -> Future[TaskResult]:
         """Track the whole submission against this route."""
         if self._closed:
             msg = "Cannot submit to a closed executor."
             raise RuntimeError(msg)
-        future = self.backend.submit(task)
-        self._pending.add(future)
-        return future
+        return self.backend.submit(task)
 
-    def shutdown(self) -> None:
-        """Drain this backend. The build owner closes the shared runner."""
+    def shutdown(self, pending: Collection[Future[TaskResult]], /) -> None:
+        """Drain this route before releasing its backend."""
         if self._closed:
             return
         self._closed = True
-        wait(f for f in self._pending if not f.done())
-        self._pending.clear()
+        wait(f for f in pending if not f.done())
         self.backend.shutdown()
 
 

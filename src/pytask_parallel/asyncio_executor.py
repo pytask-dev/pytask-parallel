@@ -5,12 +5,12 @@ from __future__ import annotations
 import inspect
 from typing import TYPE_CHECKING
 
+from pytask import Capacity
 from pytask import TaskResult
 from pytask import TaskWorker
 
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import Executor
-from pytask_parallel.remote import FixedCapacity
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -29,7 +29,7 @@ def create_asyncio_executor(
 ) -> Executor[AsyncioBackend]:
     """Bind the asynchronous entry point to a dedicated loop."""
     worker = worker or TaskWorker(shared_memory=True, exclusive_process=False)
-    return Executor(AsyncioBackend(worker), FixedCapacity(n_workers))
+    return Executor(AsyncioBackend(worker), Capacity.fixed(n_workers))
 
 
 class AsyncioBackend:

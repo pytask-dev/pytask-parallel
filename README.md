@@ -38,5 +38,5 @@ You find the documentation at <https://pytask-parallel.readthedocs.io> with a
 ## Changes
 
 Consult the
-[release notes](https://pytask-parallel.readthedocs.io/en/latest/changes.html) to find
+[release notes](https://pytask-parallel.readthedocs.io/en/latest/changelog.html) to find
 out about what is new.

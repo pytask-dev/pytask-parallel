@@ -145,7 +145,6 @@ path dependencies that are not copied into the preparation context must be expre
 through the source snapshot.
 
 Current limits: preparation runs on the coordinator only and uses the prepare host
-platform; shared-filesystem directory environments are the default. Executors
-opting into provisioning consume the same pure `RuntimeHandle` / `Activation`
-contract; remote host preparation layers are added by their owning executor
-integrations.
+platform; shared-filesystem directory environments are the default. Executors opting
+into provisioning consume the same pure `RuntimeHandle` / `Activation` contract; remote
+host preparation layers are added by their owning executor integrations.

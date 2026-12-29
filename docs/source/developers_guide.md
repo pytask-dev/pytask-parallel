@@ -49,12 +49,12 @@ modules. Only initialize processes owned by the executor.
 
 `WorkerInvocation` checks the runtime identity and calls pytask's short-lived
 `TaskWorker.run` or, for `persistent=True`, the shared persistent session runner
-(`run_persistent_task`, which reuses or closes worker sessions as needed).
-Direct tasks arrive as serialized bytes. For a staged payload, the transport
-materializes inputs and calls the same execution function before collecting products.
-Both paths remap failure frames before serializing results. The process worker publishes
-a complete `result` by renaming a temporary file. Job directories must be private and
-trusted because unpickling can execute code.
+(`run_persistent_task`, which reuses or closes worker sessions as needed). Direct tasks
+arrive as serialized bytes. For a staged payload, the transport materializes inputs and
+calls the same execution function before collecting products. Both paths remap failure
+frames before serializing results. The process worker publishes a complete `result` by
+renaming a temporary file. Job directories must be private and trusted because
+unpickling can execute code.
 
 Persistent workers use the shared `pytask_parallel.workers.session` adapter instead of
 branch-specific caches. Core `pytask.WorkerSession` owns synchronization, cached setup

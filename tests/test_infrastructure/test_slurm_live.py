@@ -375,13 +375,16 @@ def test_accounting_persists_after_controller_restart(
         assert record.startswith(
             f"{job_id}|COMPLETED|{slurm['PYTASK_LIVE_SLURM_USER']}"
         )
-        cleanup = _run(connection, "sacctmgr -i cleanup", check=False)
-        assert cleanup.returncode == 0 or "error" not in cleanup.stderr.lower()
+        assert (
+            _run(connection, f"squeue -h -j {job_id}", check=False).stdout.strip() == ""
+        )
         fields = _wait_sacct_fields(
             connection, job_id, "JobID,State,User,Account,Partition,NodeList"
         )
         assert fields[0] == job_id
         assert fields[1].startswith("COMPLETED")
+        assert fields[2] == slurm["PYTASK_LIVE_SLURM_USER"]
+        assert fields[5].split(",")[0] in {"compute1", "compute2"}
     finally:
         if job_id:
             _cancel_quietly(connection, job_id)

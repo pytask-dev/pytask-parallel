@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import glob
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -93,7 +94,9 @@ def test_configure_environments_ignores_project_store_paths(tmp_path):
     configure_environments(config)
 
     assert config["ignore"][0] == "existing-pattern"
-    assert glob.escape(str((tmp_path / ".pytask").resolve())) in config["ignore"]
+    store_pattern = glob.escape(str((tmp_path / ".pytask").resolve()))
+    assert store_pattern in config["ignore"]
+    assert f"{store_pattern}/**" in config["ignore"]
 
     config = config_for(
         tmp_path, environments={"custom": {"type": "uv", "store": ".envstore"}}
@@ -138,6 +141,19 @@ sync = false
     )
     session = build(paths=tmp_path, dry_run=True)
     assert session.exit_code == ExitCode.OK
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires symlink privileges")
+def test_symlinked_store_path_inside_project_is_rejected(tmp_path):
+    write_uv(tmp_path)
+    target = tmp_path / ".pytask" / "store"
+    target.mkdir(parents=True)
+    (tmp_path / "envstore").symlink_to(target, target_is_directory=True)
+    config = config_for(
+        tmp_path, environments={"custom": {"type": "uv", "store": "envstore"}}
+    )
+    with pytest.raises(ValueError, match="must not contain symlinks"):
+        configure_environments(config)
 
 
 def test_registered_executor_auto_detects_pixi_and_skips_work_dir(tmp_path):

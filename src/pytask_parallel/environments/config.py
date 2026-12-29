@@ -70,8 +70,27 @@ def _resolve_store(value: object, root: Path) -> Path:
         raise TypeError(msg)
     expanded = Path(os.path.expandvars(Path(value).expanduser()))
     path = expanded if expanded.is_absolute() else root / expanded
+    resolved_root = root.resolve()
+    lexical = Path(os.path.normpath(path))
+    try:
+        relative = lexical.relative_to(resolved_root)
+    except ValueError:
+        relative = None
+    if relative is not None:
+        current = resolved_root
+        for part in relative.parts:
+            if part == "..":
+                current = current.parent
+                continue
+            current = current / part
+            if current.is_symlink():
+                msg = (
+                    f"Environment store path {path} must not contain symlinks "
+                    "inside the project."
+                )
+                raise ValueError(msg)
     resolved = path.resolve()
-    if resolved == root.resolve():
+    if resolved == resolved_root:
         msg = (
             "Environment store must be a dedicated subdirectory, not the project "
             "root itself."
@@ -270,9 +289,12 @@ def _ignore_internal_paths(
         except (OSError, ValueError):
             continue
         patterns.append(glob.escape(str(spec.store.resolve())))
+    expanded: list[str] = []
     for pattern in patterns:
-        if pattern not in ignore:
-            ignore.append(pattern)
+        for candidate in (pattern, f"{pattern}/**"):
+            if candidate not in ignore and candidate not in expanded:
+                expanded.append(candidate)
+    ignore.extend(expanded)
     config["ignore"] = ignore
 
 

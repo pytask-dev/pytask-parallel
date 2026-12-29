@@ -79,7 +79,7 @@ build.targets.wheel.only-packages = true
 
 [tool.uv]
 # Development only. Set the released pytask minimum and remove this pin before publishing.
-sources.pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "8b98ef7b87a85c73c963230e264ac6a3fee828d1" }
+sources.pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "a1c1c267de13e59ac8dbe4bca663e02dd5da462e" }
 
 [tool.ruff]
 fix = true

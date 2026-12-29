@@ -85,7 +85,11 @@ def register_executors(config: dict[str, Any]) -> None:
 def pytask_unconfigure(session: Session) -> None:
     """Discard custom builders registered by the project."""
     registry.reset()
-    session.config.pop("_environment_manager", None)
+    manager = session.config.pop("_environment_manager", None)
+    if manager is not None:
+        close = getattr(manager, "close", None)
+        if callable(close):
+            close()
     runner = session.config.pop("_remote_runner", None)
     if runner is not None:
         runner.shutdown()

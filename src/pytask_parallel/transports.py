@@ -14,6 +14,9 @@ from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import SharedPath
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from collections.abc import MutableMapping
+
     from pytask_parallel.transport import Transfer
     from pytask_parallel.transport import Transport
 
@@ -74,7 +77,7 @@ def _mounts(root: Path, specs: object) -> tuple[tuple[Path, PurePath], ...]:
     return tuple(sorted(result.items(), key=lambda pair: -len(pair[0].parts)))
 
 
-def _resolve_transports(config: dict[str, Any]) -> dict[str, Transport]:
+def _resolve_transports(config: Mapping[str, Any]) -> dict[str, Transport]:
     """Resolve named fallback references before provisioning any executors."""
     specs = config.get("transports", {})
     if not isinstance(specs, dict):
@@ -118,7 +121,7 @@ def _resolve_transports(config: dict[str, Any]) -> dict[str, Transport]:
     return resolved
 
 
-def configure_transports(config: dict[str, Any]) -> None:
+def configure_transports(config: MutableMapping[str, Any]) -> None:
     """Check all executor references before workers start."""
     resolved = _resolve_transports(config)
     for spec in config["_named_executors"].values():

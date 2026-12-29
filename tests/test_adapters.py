@@ -10,6 +10,7 @@ import pytest
 from _pytask.logging import LiveLogHandler
 from distributed import Client
 from pytask import ExitCode
+from pytask import LegacyConfigDict
 from pytask import TaskOutcome
 from pytask import build
 from pytask import cli
@@ -43,7 +44,15 @@ def test_experimental_parallel_build(tmp_path, backend):
     assert (tmp_path / "result").read_text() == "first second"
     assert [r.outcome for r in session.execution_reports] == [TaskOutcome.SUCCESS] * 2
     assert "_parallel_executor" not in session.config
-    assert isinstance(session.config["parallel_backend"], str)
+    config = session.config
+    assert isinstance(config, LegacyConfigDict)
+    state = config.get_plugin_state("parallel")
+    expected_backend = (
+        backend.value if isinstance(backend, ParallelBackend) else backend
+    )
+    assert state.parallel_backend == expected_backend
+    assert state.n_workers == 2
+    assert state.experimental is True
 
 
 @pytest.mark.parametrize("mode", ["dry_run", "explain"])

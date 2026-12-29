@@ -31,7 +31,7 @@ pytask --parallel-backend dask -n 2
 ````{tab-item} Configuration
 ```toml
 [tool.pytask.plugins.parallel]
-parallel_backend = "dask"
+backend = "dask"
 n_workers = 2
 ```
 ````

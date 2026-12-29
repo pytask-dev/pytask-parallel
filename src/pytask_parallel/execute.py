@@ -22,6 +22,8 @@ from pytask_parallel.backends import ParallelBackend
 from pytask_parallel.backends import WorkerType
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
+from pytask_parallel.config import ParallelState
+from pytask_parallel.config import get_parallel_state
 from pytask_parallel.tracebacks import RICH_VERSION
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import create_kwargs_for_task
@@ -45,6 +47,13 @@ def _get_task_from_dag(session: Session, task_name: str) -> PTask:
     return task
 
 
+def _effective_legacy_backend(state: ParallelState) -> ParallelBackend:
+    if isinstance(state.parallel_backend, ParallelBackend):
+        return state.parallel_backend
+    msg = "Legacy execution requires a concrete parallel backend."
+    raise TypeError(msg)
+
+
 @hookimpl
 def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR0912, PLR0915
     """Execute tasks with a parallel backend.
@@ -60,12 +69,14 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
     __tracebackhide__ = True
     running_tasks: dict[str, Future[Any]] = {}
     any_coiled_task = any(is_coiled_function(task) for task in session.tasks)
+    state = get_parallel_state(session.config)
+    backend = _effective_legacy_backend(state)
 
     # The executor can only be created after the collection to give users the
     # possibility to inject their own executors.
     set_worker_root(session.config["root"])
     session.config["_parallel_executor"] = registry.get_parallel_backend(
-        session.config["parallel_backend"], n_workers=session.config["n_workers"]
+        backend, n_workers=state.n_workers
     )
 
     with session.config["_parallel_executor"]:
@@ -94,7 +105,7 @@ def pytask_execute_build(session: Session) -> bool | None:  # noqa: C901, PLR091
                 elif any_coiled_task:
                     n_new_tasks = 10_000
                 else:
-                    n_new_tasks = session.config["n_workers"] - len(running_tasks)
+                    n_new_tasks = state.n_workers - len(running_tasks)
 
                 ready_tasks = (
                     list(session.scheduler.get_ready(n_new_tasks))
@@ -207,10 +218,11 @@ def pytask_execute_task(session: Session, task: PTask) -> Future[TaskResult]:
     executor.
 
     """
+    state = get_parallel_state(session.config)
     return submit_task(
         session,
         task,
-        session.config["parallel_backend"],
+        _effective_legacy_backend(state),
         session.config["_parallel_executor"],
     )
 

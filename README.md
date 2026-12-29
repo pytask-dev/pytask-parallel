@@ -15,6 +15,21 @@ ______________________________________________________________________
 Parallelize the execution of tasks with `pytask-parallel`, a plugin for
 [pytask](https://github.com/pytask-dev/pytask).
 
+## Configuration
+
+Configure the parallel plugin in `[tool.pytask.plugins.parallel]`:
+
+```toml
+[tool.pytask.plugins.parallel]
+n_workers = "auto"
+backend = "threads"
+```
+
+The legacy flat `n_workers` and `parallel_backend` keys remain available as deprecated
+aliases and can be migrated with `pytask config migrate`. The dedicated CLI options
+`-n`/`--n-workers` and `--parallel-backend` remain available without deprecation
+warnings.
+
 ## Documentation
 
 You find the documentation at <https://pytask-parallel.readthedocs.io> with a

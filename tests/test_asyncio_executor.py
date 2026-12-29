@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 from pytask import ExitCode
+from pytask import LegacyConfigDict
 from pytask import PythonNode
 from pytask import TaskWithoutPath
 from pytask import build
@@ -143,7 +144,14 @@ async def task_good(produces=Path("result")):
 """)
     session = build(paths=tmp_path, experimental=OPT, parallel_backend="asyncio")
     assert session.exit_code == ExitCode.FAILED
-    assert session.config["n_workers"] == 100
+    config = session.config
+    assert isinstance(config, LegacyConfigDict)
+    state = config.get_plugin_state("parallel")
+    assert state.n_workers == 100
+    assert state.parallel_backend == "asyncio"
+    assert state.experimental is True
+    assert session.config["plugins.parallel.n_workers"] is None
+    assert session.config["plugins.parallel.backend"] == "asyncio"
     assert (tmp_path / "result").read_text() == "done"
     assert len(session.execution_reports) == 2
     assert not any(t.name == "pytask-asyncio" for t in threads())

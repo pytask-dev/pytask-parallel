@@ -4,6 +4,7 @@ from textwrap import dedent
 
 import pytest
 from pytask import ExitCode
+from pytask import LegacyConfigDict
 from pytask import TaskOutcome
 from pytask import build
 from pytask import cli
@@ -89,9 +90,19 @@ n_workers = 1
 def test_simple_auto(tmp_path, monkeypatch):
     monkeypatch.setattr("os.cpu_count", lambda: 5)
     session = build(paths=tmp_path, experimental=OPT, parallel_backend="threads")
-    assert session.config["n_workers"] == 4
+    config = session.config
+    assert isinstance(config, LegacyConfigDict)
+    state = config.get_plugin_state("parallel")
+    assert state.n_workers == 4
+    assert state.parallel_backend == "threads"
+    assert session.config["plugins.parallel.n_workers"] is None
     session = build(paths=tmp_path, experimental=OPT, n_workers="auto")
-    assert session.config["parallel_backend"] == "loky"
+    config = session.config
+    assert isinstance(config, LegacyConfigDict)
+    state = config.get_plugin_state("parallel")
+    assert state.n_workers == 4
+    assert state.parallel_backend == "loky"
+    assert session.config["plugins.parallel.n_workers"] == "auto"
 
 
 def test_skipped_task_never_opens_pool(tmp_path, monkeypatch):

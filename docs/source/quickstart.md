@@ -48,11 +48,15 @@ n_workers = "auto"
 `````
 
 ```{note}
-The legacy flat `n_workers` and `parallel_backend` options in
-`[tool.pytask.ini_options]` or `[tool.pytask]` still work in pytask 0.8, but emit a
-deprecation warning and will be removed in pytask 0.9. Run `pytask config migrate` to
-move them into `[tool.pytask.plugins.parallel]`; the migration command remains
-available in pytask 0.9 and is planned to be removed in pytask 0.10 unless still needed.
+The canonical options are `plugins.parallel.n_workers` and `plugins.parallel.backend` in
+`[tool.pytask.plugins.parallel]`. The legacy flat `n_workers` and `parallel_backend`
+options in `[tool.pytask.ini_options]` or `[tool.pytask]` still work in pytask 0.8 as
+deprecated aliases, but emit a deprecation warning and will be removed in pytask 0.9.
+The dedicated CLI options `-n`/`--n-workers` and `--parallel-backend` do not emit a
+deprecation warning. Run `pytask config migrate` to move flat options into
+`[tool.pytask.plugins.parallel]` with the canonical `n_workers` and `backend` keys; the
+migration command remains available in pytask 0.9 and is planned to be removed in pytask
+0.10 unless still needed.
 ```
 
 To specify the parallel backend, pass the `--parallel-backend` option. The following
@@ -71,7 +75,7 @@ pytask --parallel-backend loky
 
 ```toml
 [tool.pytask.plugins.parallel]
-parallel_backend = "loky"
+backend = "loky"
 ```
 ````
 `````
@@ -132,7 +136,7 @@ pytask --parallel-backend threads
 
 ```toml
 [tool.pytask.plugins.parallel]
-parallel_backend = "threads"
+backend = "threads"
 ```
 ````
 `````
@@ -150,7 +154,7 @@ pytask --parallel-backend processes
 
 ```toml
 [tool.pytask.plugins.parallel]
-parallel_backend = "processes"
+backend = "processes"
 ```
 ````
 `````
@@ -180,7 +184,7 @@ pytask --parallel-backend dask
 
 ```toml
 [tool.pytask.plugins.parallel]
-parallel_backend = "dask"
+backend = "dask"
 ```
 ````
 `````

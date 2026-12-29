@@ -27,6 +27,7 @@ from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
+from pytask_parallel.config import get_parallel_state
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import Executor
 from pytask_parallel.remote import FixedCapacity
@@ -40,6 +41,7 @@ from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import MutableMapping
 
     from distributed import Client
     from pytask import PTask
@@ -51,7 +53,7 @@ if TYPE_CHECKING:
     from pytask_parallel.transport import RemoteResult
 
 
-def register_executors(config: dict[str, Any]) -> None:
+def register_executors(config: MutableMapping[str, Any]) -> None:
     """Register factories for experimental execution."""
     # Importing pytask discovers this plugin while the executor may still be loading.
     from pytask_parallel.asyncio_executor import create_asyncio_executor  # noqa: PLC0415
@@ -145,7 +147,11 @@ def create_pool_executor(
     n_workers: int | None = None,
 ) -> Executor[PoolBackend] | Executor[OrchestratedBackend]:
     """Bind the common worker and let the coordinator measure capacity."""
-    limit = n_workers if n_workers is not None else session.config["n_workers"]
+    limit = (
+        n_workers
+        if n_workers is not None
+        else get_parallel_state(session.config).n_workers
+    )
     spec = registry.registry.get(kind)
     if spec is not None and spec.remote:
         worker = replace(worker, shared_memory=False, exclusive_process=False)
@@ -428,7 +434,7 @@ def create_dask_executor(  # noqa: PLR0913
         msg = "Expected a synchronous Dask client or 'current'."
         raise TypeError(msg)
     if local and n_workers is None:
-        n_workers = session.config["n_workers"]
+        n_workers = get_parallel_state(session.config).n_workers
     if local and transport is None:
         transport = "direct"
     factory = partial(DaskBackend, client=client, address=address, n_workers=n_workers)

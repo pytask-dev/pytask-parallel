@@ -86,18 +86,36 @@ def _restrict_mode(path: Path, mode: int) -> None:
         pass
 
 
+def _windows_permission_tool(name: str) -> str:
+    executable = shutil.which(name)
+    if executable is None:
+        msg = (
+            f"{name} not found on PATH; cannot restrict fixture permissions on Windows."
+        )
+        raise FixtureError(msg)
+    return executable
+
+
 def restrict_private_path(path: Path, *, directory: bool = False) -> None:
     """Restrict a secret file or private directory to the current user."""
     if os.name != "nt":
         _restrict_mode(path, 0o700 if directory else 0o600)
         return
-    icacls = shutil.which("icacls")
-    if icacls is None:
-        return
-    whoami = run_command(["whoami"], timeout=10)
-    user = whoami.stdout.strip() or os.environ.get("USERNAME", getpass.getuser())
+    icacls = _windows_permission_tool("icacls")
+    whoami_exe = _windows_permission_tool("whoami")
+    whoami = run_command([whoami_exe], timeout=10)
+    if whoami.returncode != 0:
+        msg = (
+            f"whoami failed with exit code {whoami.returncode}; cannot determine "
+            "the current user to restrict fixture permissions on Windows."
+        )
+        raise FixtureError(msg)
+    user = whoami.stdout.strip() or os.environ.get("USERNAME") or getpass.getuser()
+    if not user:
+        msg = "Could not determine the current user to restrict fixture permissions."
+        raise FixtureError(msg)
     grant = f"{user}:(OI)(CI)F" if directory else f"{user}:F"
-    run_command(
+    result = run_command(
         [
             icacls,
             str(path),
@@ -107,6 +125,12 @@ def restrict_private_path(path: Path, *, directory: bool = False) -> None:
         ],
         timeout=15,
     )
+    if result.returncode != 0:
+        msg = (
+            f"icacls failed with exit code {result.returncode}; cannot restrict "
+            "fixture permissions on Windows."
+        )
+        raise FixtureError(msg)
 
 
 def ensure_private_dir(path: Path) -> Path:

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from infrastructure import fixture_common
 from infrastructure.fixture_common import FatalFixtureError
 from infrastructure.fixture_common import FixtureError
 from infrastructure.fixture_common import format_env_exports
@@ -126,6 +127,119 @@ def test_poll_until_success_and_bounded_timeout() -> None:
     with pytest.raises(FatalFixtureError, match="container failed"):
         poll_until(fatal, timeout=5.0, interval=0.01)
     assert calls["count"] == 1
+
+
+def test_restrict_private_path_windows_uses_whoami_and_icacls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        fixture_common,
+        "os",
+        type("OS", (), {"name": "nt", "environ": {}})(),
+    )
+    monkeypatch.setattr(
+        fixture_common.shutil,
+        "which",
+        lambda name: f"C:/Windows/System32/{name}.exe",
+    )
+    calls: list[list[str]] = []
+
+    def fake_run_command(
+        args: list[str], **_kwargs: object
+    ) -> fixture_common.CommandResult:
+        calls.append([str(arg) for arg in args])
+        if "whoami.exe" in args[0]:
+            return fixture_common.CommandResult(
+                args=tuple(args),
+                returncode=0,
+                stdout="alice\n",
+                stderr="",
+            )
+        return fixture_common.CommandResult(
+            args=tuple(args),
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr(fixture_common, "run_command", fake_run_command)
+    fixture_common.restrict_private_path(tmp_path / "secret")
+    fixture_common.restrict_private_path(tmp_path / "private", directory=True)
+    assert len(calls) == 4
+    assert calls[1][-1] == "alice:F"
+    assert calls[3][-1] == "alice:(OI)(CI)F"
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_match"),
+    [
+        ("whoami-nonzero", "whoami failed"),
+        ("icacls-nonzero", "icacls failed"),
+        ("whoami-missing", "whoami not found"),
+        ("icacls-missing", "icacls not found"),
+    ],
+)
+def test_restrict_private_path_windows_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected_match: str,
+) -> None:
+    monkeypatch.setattr(
+        fixture_common,
+        "os",
+        type("OS", (), {"name": "nt", "environ": {}})(),
+    )
+    missing = failure.removesuffix("-missing")
+
+    def fake_which(name: str) -> str | None:
+        if failure.endswith("-missing") and name == missing:
+            return None
+        return f"C:/Windows/System32/{name}.exe"
+
+    def fake_run_command(
+        args: list[str], **_kwargs: object
+    ) -> fixture_common.CommandResult:
+        name = Path(str(args[0])).stem
+        returncode = 5 if failure == f"{name}-nonzero" else 0
+        return fixture_common.CommandResult(
+            args=tuple(args),
+            returncode=returncode,
+            stdout="alice\n" if name == "whoami" and returncode == 0 else "",
+            stderr="TOP-SECRET-CREDENTIAL" if returncode else "",
+        )
+
+    monkeypatch.setattr(fixture_common.shutil, "which", fake_which)
+    monkeypatch.setattr(fixture_common, "run_command", fake_run_command)
+    with pytest.raises(FixtureError, match=expected_match) as exc_info:
+        fixture_common.restrict_private_path(tmp_path / "secret")
+    assert "TOP-SECRET-CREDENTIAL" not in str(exc_info.value)
+
+
+def test_restrict_private_path_posix_does_not_use_windows_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        fixture_common,
+        "os",
+        type("OS", (), {"name": "posix", "environ": {}})(),
+    )
+    modes: list[int] = []
+    monkeypatch.setattr(
+        fixture_common,
+        "_restrict_mode",
+        lambda _path, mode: modes.append(mode),
+    )
+
+    def fail(*_args: object, **_kwargs: object) -> object:
+        msg = "Windows permission tooling must not run on POSIX"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(fixture_common.shutil, "which", fail)
+    monkeypatch.setattr(fixture_common, "run_command", fail)
+    fixture_common.restrict_private_path(tmp_path / "secret")
+    fixture_common.restrict_private_path(tmp_path / "private", directory=True)
+    assert modes == [0o600, 0o700]
 
 
 def test_load_live_env_disabled_returns_none() -> None:
@@ -247,7 +361,9 @@ def test_compose_and_docs_safety_invariants() -> None:
     assert suspicious == []
 
 
-def test_wsl_control_validation_and_safe_remove(tmp_path: Path) -> None:
+def test_wsl_control_validation_and_safe_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     control_path = INFRA / "wsl_ssh" / "wsl_control.py"
     spec = importlib.util.spec_from_file_location("wsl_control", control_path)
     assert spec is not None
@@ -285,6 +401,16 @@ def test_wsl_control_validation_and_safe_remove(tmp_path: Path) -> None:
         pass
     else:
         assert module._valid_workspace_marker(workspace) is False
+
+    monkeypatch.setattr(module.getpass, "getuser", lambda: "fixture-user")
+    default_args = module.build_parser().parse_args(
+        ["up", "--client-public-key", valid]
+    )
+    assert default_args.user == "fixture-user"
+    explicit_args = module.build_parser().parse_args(
+        ["up", "--client-public-key", valid, "--user", "explicit-user"]
+    )
+    assert explicit_args.user == "explicit-user"
 
 
 def test_parse_versions_from_live_probe_fixture() -> None:

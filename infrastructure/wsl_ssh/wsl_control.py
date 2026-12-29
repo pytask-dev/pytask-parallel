@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import getpass
 import json
 import os
 import re
@@ -685,7 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--workspace",
         default=str(Path.home() / "pytask-infra-workspaces" / "default"),
     )
-    up.add_argument("--user", default=os.environ.get("USER", "tobia"))
+    up.add_argument("--user", default=getpass.getuser())
     up.add_argument("--client-public-key", required=True)
     up.add_argument("--python-version", default=DEFAULT_PYTHON_VERSION)
     up.add_argument("--timeout", default="300")

@@ -28,8 +28,11 @@ if TYPE_CHECKING:
 _COMPLETE_MARKER = "complete"
 _METADATA_FILE = "metadata.json"
 _OWNER_FILE = "owner.json"
+_HEARTBEAT_FILE = "heartbeat"
 _POLL_INTERVAL = 0.05
 _LOCK_STALE_GRACE = 1.0
+_OWNERLESS_LOCK_GRACE = 5.0
+_MAX_HEARTBEAT_INTERVAL = 5.0
 _ALLOWED_NAME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 )
@@ -251,6 +254,30 @@ def _release_disk_lock(lock_dir: Path, token: str, *, owner_written: bool) -> No
     except OSError:
         with suppress(OSError):
             _remove_tree(lock_dir)
+
+
+@contextmanager
+def _held_lock_heartbeat(
+    lock_dir: Path, *, key: str, interval: float
+) -> Generator[None, None, None]:
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(interval):
+            with suppress(OSError):
+                _atomic_write_text(
+                    lock_dir / _HEARTBEAT_FILE, f"{time.time():.6f}\n"
+                )
+
+    thread = threading.Thread(
+        target=beat, name=f"pytask-lock-heartbeat-{key}", daemon=True
+    )
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=max(interval, 1.0))
 
 
 class LocalDirectoryStore:
@@ -477,7 +504,7 @@ class LocalDirectoryStore:
             mtime = lock_dir.lstat().st_mtime
         except OSError:
             return False
-        return now - mtime >= max(stale_age, 5.0)
+        return now - mtime >= stale_age
 
     def _lock_is_stale(  # noqa: PLR0911
         self, lock_dir: Path, *, timeout: float
@@ -488,21 +515,35 @@ class LocalDirectoryStore:
         try:
             raw_owner = owner_path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return self._mtime_is_stale(lock_dir, now=now, stale_age=stale_age)
+            return self._mtime_is_stale(
+                lock_dir, now=now, stale_age=_OWNERLESS_LOCK_GRACE
+            )
         except (OSError, UnicodeDecodeError):
             return False
         try:
             owner = json.loads(raw_owner)
         except json.JSONDecodeError:
-            return self._mtime_is_stale(lock_dir, now=now, stale_age=stale_age)
+            return self._mtime_is_stale(
+                lock_dir, now=now, stale_age=_OWNERLESS_LOCK_GRACE
+            )
         if not isinstance(owner, dict):
-            return self._mtime_is_stale(lock_dir, now=now, stale_age=stale_age)
+            return self._mtime_is_stale(
+                lock_dir, now=now, stale_age=_OWNERLESS_LOCK_GRACE
+            )
         created = owner.get("created", owner.get("created_at"))
         host = owner.get("host")
         pid = owner.get("pid")
         same_host = host in (None, "", socket.gethostname())
         if same_host and isinstance(pid, int) and not isinstance(pid, bool):
             return not _pid_is_alive(pid)
+        heartbeat_path = lock_dir / _HEARTBEAT_FILE
+        try:
+            heartbeat_mtime = heartbeat_path.lstat().st_mtime
+        except OSError:
+            heartbeat_mtime = None
+        if heartbeat_mtime is not None:
+            # Live remote owners refresh this file while holding the lock.
+            return now - heartbeat_mtime >= stale_age
         if (
             isinstance(created, (int, float))
             and not isinstance(created, bool)
@@ -575,6 +616,10 @@ class LocalDirectoryStore:
             owner_path = lock_dir / _OWNER_FILE
             owner_token = uuid.uuid4().hex
             owner_written = False
+            heartbeat_interval = min(
+                max(max(timeout, _LOCK_STALE_GRACE) / 3.0, _POLL_INTERVAL),
+                _MAX_HEARTBEAT_INTERVAL,
+            )
             try:
                 _atomic_write_text(
                     owner_path,
@@ -590,7 +635,10 @@ class LocalDirectoryStore:
                     + "\n",
                 )
                 owner_written = True
-                yield
+                with _held_lock_heartbeat(
+                    lock_dir, key=key, interval=heartbeat_interval
+                ):
+                    yield
             finally:
                 _release_disk_lock(lock_dir, owner_token, owner_written=owner_written)
         finally:

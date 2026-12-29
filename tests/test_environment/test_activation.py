@@ -47,10 +47,32 @@ def test_build_activation_combines_environment_and_source(tmp_path):
         str(source),
     )
     assert activation.environment["PYTHONPATH"] == os.pathsep.join(
-        [str(source / "src"), str(source), "/old"]
+        [str(source / "src"), str(source)]
     )
     assert activation.source_map == {"/original": str(source)}
     assert activation.command(["python", "-V"]) == [str(python), "python", "-V"]
+
+
+def test_build_activation_preserves_base_key_case_and_existing_pythonpath(tmp_path):
+    source = tmp_path / "project"
+    source.mkdir()
+    workspace = PreparedWorkspace(digest="", root=source)
+    prepared = PreparedEnvironment(
+        key="existing",
+        provider="existing",
+        root=source,
+    )
+
+    activation = build_activation(
+        prepared,
+        workspace,
+        base_env={"Path": "/usr/bin", "PythonPath": "/old"},
+        fallback_python="/usr/bin/python3",
+    )
+
+    assert activation.environment == {
+        "PythonPath": os.pathsep.join([str(source), "/old"]),
+    }
 
 
 def test_build_activation_existing_uses_fallback_python(tmp_path):

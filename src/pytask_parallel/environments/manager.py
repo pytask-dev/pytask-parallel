@@ -82,10 +82,20 @@ class RuntimeManager:
             tuple[object, ...], Future[PreparedWorkspace]
         ] = {}
         self._environment_futures: dict[
-            tuple[Path, str, Path, str], Future[PreparedEnvironment]
+            tuple[Path, str, Path, str, tuple[str, ...]], Future[PreparedEnvironment]
         ] = {}
-        self._environments: dict[tuple[Path, str, Path, str], PreparedEnvironment] = {}
+        self._environments: dict[
+            tuple[Path, str, Path, str, tuple[str, ...]], PreparedEnvironment
+        ] = {}
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _store_root(spec: EnvironmentSpec) -> Path:
+        """Resolve relative store paths against the project root, never process cwd."""
+        store = Path(spec.store)
+        if not store.is_absolute():
+            store = Path(spec.root) / store
+        return store.resolve()
 
     def store(self, root: Path) -> LocalDirectoryStore:
         """Return the shared store for one root path."""
@@ -165,13 +175,20 @@ class RuntimeManager:
 
         provider = provider_for(spec.provider)
         key = self.environment_key(spec, target)
-        store = self.store(spec.store)
+        store = self.store(self._store_root(spec))
         store.ensure()
-        cache_key = (store.root, key, spec.root, spec.lock_drift)
+        source_roots = tuple(spec.source_roots)
+        cache_key = (
+            store.root,
+            key,
+            spec.root,
+            spec.lock_drift,
+            source_roots,
+        )
         with self._lock:
             cached = self._environments.get(cache_key)
             if cached is not None:
-                return cached
+                return replace(cached, source_roots=source_roots)
             future = self._environment_futures.get(cache_key)
             leader = future is None
             if future is None:
@@ -225,11 +242,25 @@ class RuntimeManager:
                 try:
                     metadata = store.read_env_metadata(key)
                     prepared = PreparedEnvironment.from_metadata(key, metadata)
+                    if prepared.provider != spec.provider:
+                        msg = (
+                            f"Cached environment {key!r} has provider "
+                            f"{prepared.provider!r}, expected {spec.provider!r}."
+                        )
+                        code = "PYTASK-ENV-150"
+                        raise ProvisioningError(  # noqa: TRY301
+                            code,
+                            msg,
+                            phase="verify",
+                            remediation=(
+                                "Remove the cached environment and prepare it again."
+                            ),
+                        )
+                    prepared = replace(prepared, source_roots=spec.source_roots)
+                    self._check_prepared(prepared, store, key, log_path)
                 except ProvisioningError:
                     store.remove_env(key)
                 else:
-                    prepared = replace(prepared, source_roots=spec.source_roots)
-                    self._check_prepared(prepared, store, key, log_path)
                     return prepared
 
             store.remove_env(key)
@@ -307,6 +338,18 @@ class RuntimeManager:
                 if not self._is_within(prefix, env_dir):
                     valid = False
                     break
+        if valid and prepared.launch_prefix:
+            first = prepared.launch_prefix[0]
+            if prepared.provider == "image":
+                valid = first in {"apptainer", "singularity"}
+            else:
+                prefix_executable = Path(first)
+                valid = (
+                    prepared.executable is not None
+                    and prefix_executable.resolve() == prepared.executable.resolve()
+                )
+        if valid and prepared.provider == "existing" and prepared.launch_prefix:
+            valid = False
         if not valid:
             store.remove_env(key)
             msg = (
@@ -346,7 +389,19 @@ class RuntimeManager:
             resolved_store = store_root.resolve()
         except OSError:
             return workspace
-        if resolved_store == root or not resolved_store.is_relative_to(root):
+        if resolved_store == root:
+            msg = (
+                "Environment store must be a dedicated subdirectory, not the "
+                "project root itself."
+            )
+            code = "PYTASK-ENV-102"
+            raise ProvisioningError(
+                code,
+                msg,
+                phase="config",
+                remediation="Set a store path below the project root.",
+            )
+        if not resolved_store.is_relative_to(root):
             return workspace
         relative = resolved_store.relative_to(root).as_posix()
         exclude = (*workspace.exclude, relative, f"{relative}/**")
@@ -380,11 +435,33 @@ class RuntimeManager:
             exclude=workspace.exclude,
             max_bytes=workspace.max_bytes,
         )
+        store_root = self._store_root(env_spec)
         effective_workspace = self._workspace_with_store_excludes(
-            effective_workspace, env_spec.store
+            effective_workspace, store_root
         )
+        if (
+            env_spec.provider == "image"
+            and env_spec.image_uri
+            and "://" not in env_spec.image_uri
+        ):
+            try:
+                root = effective_workspace.root.resolve()
+                image_path = Path(env_spec.image_uri)
+                if not image_path.is_absolute():
+                    image_path = env_spec.root / image_path
+                relative_image = image_path.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                relative_image = ""
+            if relative_image:
+                effective_workspace = replace(
+                    effective_workspace,
+                    exclude=(
+                        *effective_workspace.exclude,
+                        relative_image,
+                    ),
+                )
         prepared_workspace = self.ensure_workspace(
-            effective_workspace, store_root=env_spec.store
+            effective_workspace, store_root=store_root
         )
         prepared_env = self.ensure_environment(
             env_spec,

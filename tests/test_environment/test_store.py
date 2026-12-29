@@ -520,3 +520,46 @@ def test_lock_blocks_another_process(tmp_path):
         if process.poll() is None:
             process.kill()
             process.wait(timeout=5.0)
+
+
+def test_remote_owner_with_fresh_heartbeat_is_not_reaped(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "remote-live"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    owner = {
+        "pid": 424242,
+        "host": "another-host",
+        "created": time.time() - 3600,
+        "token": "live",
+    }
+    owner_path = lock_dir / "owner.json"
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+    heartbeat = lock_dir / "heartbeat"
+    heartbeat.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+
+    with pytest.raises(ProvisioningError) as excinfo, store.lock(key, timeout=0.15):
+        pass
+    assert excinfo.value.code == "PYTASK-STORE-301"
+    assert lock_dir.is_dir()
+    assert json.loads(owner_path.read_text(encoding="utf-8")) == owner
+
+    old = time.time() - 3600
+    os.utime(heartbeat, (old, old))
+    with store.lock(key, timeout=1.0):
+        assert lock_dir.is_dir()
+        new_owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        assert new_owner["host"] == socket.gethostname()
+    assert not lock_dir.exists()
+
+
+def test_fresh_ownerless_lock_waits_for_short_grace(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "ownerless-live"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    with pytest.raises(ProvisioningError), store.lock(key, timeout=0.15):
+        pass
+    assert lock_dir.is_dir()

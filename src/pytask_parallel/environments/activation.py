@@ -64,6 +64,15 @@ def _get_case_insensitive(environment: Mapping[str, str], key: str) -> str:
     return ""
 
 
+def _environment_key(environment: Mapping[str, str], key: str) -> str:
+    """Keep the existing key spelling on case-insensitive environments."""
+    expected = key.upper()
+    for name in environment:
+        if name.upper() == expected:
+            return name
+    return key.upper()
+
+
 def _pop_case_insensitive(environment: dict[str, str], key: str) -> str:
     expected = key.upper()
     found = ""
@@ -136,7 +145,7 @@ def build_activation(
     prefixes = [str(path) for path in prepared.path_prefixes]
     if prefixes:
         base_path = _get_case_insensitive(base, "PATH") or os.defpath
-        environment["PATH"] = os.pathsep.join(
+        environment[_environment_key(base, "PATH")] = os.pathsep.join(
             [*prefixes, base_path] if base_path else prefixes
         )
 
@@ -146,11 +155,14 @@ def build_activation(
         pythonpath_parts.extend(extra_sys_path)
     if provider_pythonpath:
         pythonpath_parts.append(provider_pythonpath)
-    base_pythonpath = _get_case_insensitive(base, "PYTHONPATH")
-    if base_pythonpath:
-        pythonpath_parts.append(base_pythonpath)
+    if prepared.provider == "existing":
+        base_pythonpath = _get_case_insensitive(base, "PYTHONPATH")
+        if base_pythonpath:
+            pythonpath_parts.append(base_pythonpath)
     if pythonpath_parts:
-        environment["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+        environment[_environment_key(base, "PYTHONPATH")] = os.pathsep.join(
+            pythonpath_parts
+        )
 
     if workspace.digest:
         environment["PYTHONDONTWRITEBYTECODE"] = "1"

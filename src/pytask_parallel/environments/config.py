@@ -69,7 +69,14 @@ def _resolve_store(value: object, root: Path) -> Path:
         raise TypeError(msg)
     expanded = Path(os.path.expandvars(Path(value).expanduser()))
     path = expanded if expanded.is_absolute() else root / expanded
-    return path.resolve()
+    resolved = path.resolve()
+    if resolved == root.resolve():
+        msg = (
+            "Environment store must be a dedicated subdirectory, not the project "
+            "root itself."
+        )
+        raise ValueError(msg)
+    return resolved
 
 
 def _selection_from_spec(spec: dict[str, Any]) -> Selection:

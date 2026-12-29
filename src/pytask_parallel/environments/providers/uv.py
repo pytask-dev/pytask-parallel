@@ -12,8 +12,10 @@ from pytask_parallel.environments.providers.base import append_log
 from pytask_parallel.environments.providers.base import ensure_host_target
 from pytask_parallel.environments.providers.base import environment_key_inputs
 from pytask_parallel.environments.providers.base import failure_details
+from pytask_parallel.environments.providers.base import is_missing_tool_result
 from pytask_parallel.environments.providers.base import load_toml
 from pytask_parallel.environments.providers.base import mapping
+from pytask_parallel.environments.providers.base import missing_tool_error
 from pytask_parallel.environments.providers.base import spec_from_context
 from pytask_parallel.environments.providers.base import unique
 from pytask_parallel.environments.types import PreparedEnvironment
@@ -364,6 +366,9 @@ class UvProvider:
                 log=log,
             )
             if result.returncode != 0:
+                if is_missing_tool_result(result, "uv"):
+                    tool = "uv"
+                    raise missing_tool_error(tool)
                 if spec.lock_drift == "warn":
                     append_log(
                         log,

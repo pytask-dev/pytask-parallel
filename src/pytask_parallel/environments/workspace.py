@@ -920,10 +920,26 @@ def snapshot_workspace(  # noqa: C901
                 remediation="Retry after workspace files stop changing.",
             )
         digest = build.digest
-        if store.source_ready(digest):
+
+        def _artifacts_ready() -> bool:
+            if not store.source_ready(digest):
+                return False
+            destination = Path(store.source_dir(digest))
+            ready = all(
+                (
+                    (destination / _TREE_NAME).is_dir(),
+                    (destination / _MANIFEST_NAME).is_file(),
+                    (destination / _ARCHIVE_NAME).is_file(),
+                )
+            )
+            if not ready:
+                store.remove_source(digest)
+            return ready
+
+        if _artifacts_ready():
             return _prepared_workspace(root, store, digest)
         with store.lock(f"source-{digest}"):
-            if store.source_ready(digest):
+            if _artifacts_ready():
                 return _prepared_workspace(root, store, digest)
             try:
                 destination = Path(store.source_dir(digest))

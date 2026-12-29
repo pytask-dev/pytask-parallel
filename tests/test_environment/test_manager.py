@@ -7,6 +7,7 @@ import shutil
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from typing import Literal
@@ -299,7 +300,6 @@ def test_activation_merges_provider_pythonpath_and_preserves_workdir(tmp_path):
     assert activation.environment["PYTHONPATH"].split(os.pathsep) == [
         str(project),
         "/provider",
-        "/base",
     ]
     assert activation.environment["PATH"].endswith(os.defpath)
 
@@ -396,3 +396,125 @@ def test_uv_interpreter_and_member_drift_on_cache_hit(tmp_path, monkeypatch):
         RuntimeManager().ensure_runtime(provider.resolve(context), workspace)
     assert error.value.code == "PYTASK-ENV-110"
     assert python.is_file()
+
+
+def test_cache_hit_repairs_missing_interpreter_and_mismatched_provider(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "task.py").write_text("value = 1\n", encoding="utf-8")
+    store_root = tmp_path / "store"
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+
+    spec = make_spec(project, store_root)
+    workspace = WorkspaceSpec(root=project)
+    runtime = RuntimeManager().ensure_runtime(spec, workspace)
+    metadata_path = store_root / "envs" / runtime.environment.key / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["provider"] = "pixi"
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    second = RuntimeManager().ensure_runtime(spec, workspace)
+    assert second.environment.provider == "uv"
+    assert sum(call["action"] == "prepare" for call in provider.calls) == 2
+
+    assert second.environment.executable is not None
+    second.environment.executable.unlink()
+    third = RuntimeManager().ensure_runtime(spec, workspace)
+    assert third.environment.executable is not None
+    assert third.environment.executable.is_file()
+    assert sum(call["action"] == "prepare" for call in provider.calls) == 3
+
+
+def test_generic_prepare_exception_keeps_log_path(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    store_root = tmp_path / "store"
+    provider = FakeProvider()
+
+    def explode(*args, **kwargs):
+        msg = "unexpected"
+        raise RuntimeError(msg)
+
+    provider.prepare = explode  # type: ignore[method-assign]
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    spec = make_spec(project, store_root)
+    with pytest.raises(ProvisioningError) as exc:
+        RuntimeManager().ensure_runtime(spec, WorkspaceSpec(root=project))
+    assert exc.value.code == "PYTASK-ENV-130"
+    assert exc.value.log_path is not None
+    assert exc.value.log_path.parent.is_dir()
+
+
+def test_relative_store_resolves_against_project_root(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "task.py").write_text("value = 1\n", encoding="utf-8")
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    spec = EnvironmentSpec(
+        name="test",
+        provider="uv",
+        root=project,
+        store=Path(".pytask/store"),
+        lock_digest="lock",
+        manifest_digest="manifest",
+    )
+    runtime = RuntimeManager().ensure_runtime(spec, WorkspaceSpec(root=project))
+    assert (project / ".pytask" / "store" / "envs" / runtime.environment.key).is_dir()
+    assert not (other / ".pytask").exists()
+
+
+def test_store_equal_to_workspace_root_is_rejected(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: FakeProvider())
+    spec = make_spec(project, project)
+    with pytest.raises(ProvisioningError, match="dedicated subdirectory"):
+        RuntimeManager().ensure_runtime(spec, WorkspaceSpec(root=project))
+
+
+def test_local_image_is_excluded_from_snapshot(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "task.py").write_text("value = 1\n", encoding="utf-8")
+    image = project / "base.sif"
+    image.write_bytes(b"image")
+    spec = EnvironmentSpec(
+        "test",
+        "image",
+        project,
+        store=tmp_path / "store",
+        image_uri=str(image),
+    )
+    runtime = RuntimeManager().ensure_runtime(spec, WorkspaceSpec(root=project))
+    manifest = json.loads(
+        (runtime.workspace.manifest_path or Path()).read_text(encoding="utf-8")
+    )
+    paths = [entry["path"] for entry in manifest["entries"]]
+    assert "base.sif" not in paths
+    assert "task.py" in paths
+
+
+def test_cached_source_roots_are_refreshed(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    spec = make_spec(project, tmp_path / "store")
+    workspace = WorkspaceSpec(root=project)
+    manager = RuntimeManager()
+    first = manager.ensure_environment(spec, local_target_platform(), workspace)
+    second = manager.ensure_environment(
+        replace(spec, source_roots=("src", ".")),
+        local_target_platform(),
+        workspace,
+    )
+    assert first.source_roots == (".",)
+    assert second.source_roots == ("src", ".")
+    assert sum(call["action"] == "prepare" for call in provider.calls) == 1

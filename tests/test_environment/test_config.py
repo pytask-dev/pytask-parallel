@@ -278,3 +278,14 @@ def test_provisioning_failure_stops_build():
     report = SimpleNamespace(task=None, exc_info=(ProvisioningError, error, None))
     pytask_execute_task_process_report(session, cast("ExecutionReport", report))
     assert session.should_stop is True
+
+
+def test_store_cannot_equal_project_root(tmp_path):
+    write_uv(tmp_path)
+    for store in (".", str(tmp_path), "sub/.."):
+        config = config_for(
+            tmp_path,
+            environments={"test": {"type": "uv", "store": store}},
+        )
+        with pytest.raises(ValueError, match="dedicated subdirectory"):
+            configure_environments(config)

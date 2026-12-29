@@ -184,6 +184,27 @@ def failure_details(result: CommandResult, lines: int = 20) -> str:
     return f"Exit code {result.returncode}."
 
 
+def is_missing_tool_result(result: CommandResult, tool: str) -> bool:
+    """Detect a command that could not be started because its binary is absent."""
+    if result.returncode == 127:  # noqa: PLR2004
+        return True
+    output = result.output.casefold()
+    return f"failed to start '{tool}'" in output or f"failed to start {tool}:" in output
+
+
+def missing_tool_error(tool: str) -> ProvisioningError:
+    """Return an actionable error when a required preparation tool is absent."""
+    return ProvisioningError(
+        "PYTASK-ENV-130",
+        f"Required executable {tool!r} is not available on the prepare host.",
+        phase="detect",
+        remediation=(
+            f"Install {tool} and ensure it is on PATH on the preparation host, "
+            "or use a prebuilt image or environment = 'existing'."
+        ),
+    )
+
+
 def ensure_host_target(spec: EnvironmentSpec, target: TargetPlatform) -> None:
     """Reject a target that cannot be prepared on the current host."""
     local = local_target_platform(spec.python)

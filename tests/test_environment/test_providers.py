@@ -1210,6 +1210,7 @@ test = { features = [] }
     assert install_call["env"] == {
         "PIXI_NO_PROGRESS": "true",
         "PIXI_HOME": str(store.root / "pixi-home"),
+        "PIXI_CACHE_DIR": str(store.root / "cache" / "pixi"),
     }
     assert install_call["cancel"] is cancel
     assert install_call["log"] == log
@@ -1720,3 +1721,65 @@ def test_local_runner_cancel_raises_provisioning_error(tmp_path: Path) -> None:
         )
     assert exc_info.value.code == "PYTASK-ENV-131"
     assert exc_info.value.message == "Command was cancelled before it started."
+
+
+def test_validate_reports_missing_uv_tool(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write_uv_project(project, pyproject=MINIMAL_UV_PROJECT, lock=MINIMAL_UV_LOCK)
+    provider = UvProvider()
+    target = local_target_platform()
+    spec = provider.resolve(make_context(project, tmp_path / "store")).with_target(
+        target
+    )
+    runner = FakeRunner(results=[CommandResult(127, "Failed to start 'uv': not found")])
+    with pytest.raises(ProvisioningError) as exc_info:
+        provider.validate(
+            spec, target, project_root=project, runner=runner, log=tmp_path / "log"
+        )
+    assert exc_info.value.code == "PYTASK-ENV-130"
+    assert "uv" in exc_info.value.message
+    assert "Install uv" in (exc_info.value.remediation or "")
+
+
+def test_pixi_activation_script_content_changes_manifest_digest(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    manifest = (
+        MINIMAL_PIXI_MANIFEST
+        + """
+[activation]
+scripts = ["activate.sh"]
+"""
+    )
+    write_pixi_project(project, manifest=manifest)
+    script = project / "activate.sh"
+    script.write_text("export FOO=1\n", encoding="utf-8")
+    provider = PixiProvider()
+    first = provider.resolve(make_context(project, tmp_path / "store"))
+    script.write_text("export FOO=2\n", encoding="utf-8")
+    second = provider.resolve(make_context(project, tmp_path / "store"))
+    assert first.manifest_digest != second.manifest_digest
+    assert first.lock_digest == second.lock_digest
+
+
+def test_validate_reports_missing_pixi_tool(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write_pixi_project(project, manifest=MINIMAL_PIXI_MANIFEST)
+    provider = PixiProvider()
+    target = local_target_platform()
+    manifest = MINIMAL_PIXI_MANIFEST
+    if target.conda_subdir and target.conda_subdir not in {"win-64", "linux-64"}:
+        manifest = manifest.replace(
+            'platforms = ["win-64", "linux-64"]',
+            f'platforms = ["win-64", "linux-64", "{target.conda_subdir}"]',
+        )
+        write_pixi_project(project, manifest=manifest)
+    spec = provider.resolve(make_context(project, tmp_path / "store")).with_target(
+        target
+    )
+    runner = FakeRunner(results=[CommandResult(127, "Failed to start 'pixi'")])
+    with pytest.raises(ProvisioningError) as exc_info:
+        provider.validate(
+            spec, target, project_root=project, runner=runner, log=tmp_path / "log"
+        )
+    assert exc_info.value.code == "PYTASK-ENV-130"
+    assert "pixi" in exc_info.value.message

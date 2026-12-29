@@ -17,8 +17,10 @@ from pytask_parallel.environments.providers.base import append_log
 from pytask_parallel.environments.providers.base import ensure_host_target
 from pytask_parallel.environments.providers.base import environment_key_inputs
 from pytask_parallel.environments.providers.base import failure_details
+from pytask_parallel.environments.providers.base import is_missing_tool_result
 from pytask_parallel.environments.providers.base import load_toml
 from pytask_parallel.environments.providers.base import mapping
+from pytask_parallel.environments.providers.base import missing_tool_error
 from pytask_parallel.environments.providers.base import spec_from_context
 from pytask_parallel.environments.providers.base import unique
 from pytask_parallel.environments.types import PreparedEnvironment
@@ -432,6 +434,7 @@ def _pixi_env(store: object) -> dict[str, str]:
     store_root = getattr(store, "root", None)
     if store_root is not None:
         env["PIXI_HOME"] = str(Path(store_root) / "pixi-home")
+        env["PIXI_CACHE_DIR"] = str(Path(store_root) / "cache" / "pixi")
     return env
 
 
@@ -459,13 +462,25 @@ class PixiProvider:
         environment = _select_environment(context.selection, pixi_cfg)
         _validate_platform(pixi_cfg, context.target, root)
         resolved_selection = replace(context.selection, pixi_environment=environment)
+        manifest_inputs = {
+            key: value for key, value in pixi_cfg.items() if key != "tasks"
+        }
+        script_digests: dict[str, str | None] = {}
+        for script in _activation_scripts(pixi_cfg):
+            relative = Path(script)
+            if relative.is_absolute() or ".." in relative.parts:
+                continue
+            script_path = root / relative
+            script_digests[script] = (
+                file_digest(script_path) if script_path.is_file() else None
+            )
+        if script_digests:
+            manifest_inputs["_activation_scripts"] = script_digests
         return spec_from_context(
             context,
             "pixi",
             lock_digest=file_digest(lock_path),
-            manifest_digest=digest_json(
-                {key: value for key, value in pixi_cfg.items() if key != "tasks"}
-            ),
+            manifest_digest=digest_json(manifest_inputs),
             source_roots=_source_roots(root, pixi_cfg),
             selection=resolved_selection,
         )
@@ -501,6 +516,9 @@ class PixiProvider:
             log=log,
         )
         if result.returncode != 0:
+            if is_missing_tool_result(result, "pixi"):
+                tool = "pixi"
+                raise missing_tool_error(tool)
             if spec.lock_drift == "warn":
                 append_log(
                     log,

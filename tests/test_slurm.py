@@ -150,6 +150,19 @@ def test_cancel_skips_terminal_controller_state(tmp_path):
     assert not job.done()
 
 
+def test_retry_cancel_acquires_rpc_lock(tmp_path):
+    client = Mock()
+    client.Job.load.return_value = SimpleNamespace(name="ours", state="RUNNING")
+    job = SlurmJob(client, 9, tmp_path)
+    job.record = {"name": "ours"}
+    job.requested = True
+    job.cancel_since = 0.0
+    job.running_ids = set()
+    job.retry_cancel()
+    client.Job.assert_called_once_with(9)
+    assert job.cancel_sent
+
+
 def test_cancel_rpc_failure(tmp_path):
     client = Mock()
     client.Job.return_value.cancel.side_effect = RuntimeError("offline")

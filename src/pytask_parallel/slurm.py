@@ -504,8 +504,8 @@ class SlurmJob(Future[TaskResult]):
         return True
 
     def retry_cancel(self) -> None:
-        """Attempt a pending cancellation; the caller holds the RPC lock."""
-        with self._lock:
+        """Attempt a pending cancellation with its own RPC lock section."""
+        with _RPC, self._lock:
             self._attempt_cancel()
 
     def is_completed(self) -> bool:
@@ -808,11 +808,10 @@ class SlurmMonitor:
         """Read native state under the RPC lock, then handle files outside it."""
         with _RPC:
             pending = self.jobs.copy()
-            for job, _ in pending.values():
-                job.retry_cancel()
-            active = [
-                key for key, (job, _) in pending.items() if not job.is_completed()
-            ]
+        for job, _ in pending.values():
+            job.retry_cancel()
+        active = [key for key, (job, _) in pending.items() if not job.is_completed()]
+        with _RPC:
             observation = self._cached_controller_states(pending, active)
         for key, (job, grace) in pending.items():
             self._update_job(key, job, grace, observation)

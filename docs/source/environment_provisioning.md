@@ -85,13 +85,15 @@ environment; no additional packages are installed afterward.
 
 Prepared environments, caches and snapshots live in the configured store (default
 `.pytask/store`, relative to the project root). The store also contains tool caches
-(`cache/uv`, `pixi-home`, `apptainer-cache`) and logs at `logs/<key>.log`; logs are
-retained when preparation fails and the partial environment is removed. The store is
-per-user and grows without automatic garbage collection; delete old keys manually or
-point `store` at scratch space. On a shared filesystem, the store must be visible at the
-same absolute path on the coordinator/submission host and compute nodes. On Unix, uv
-environments link to a base Python interpreter that must also be accessible at the same
-path on compute nodes.
+(`cache/uv`, `cache/pixi`, `pixi-home`, `apptainer-cache`) and logs at
+`logs/<key>.log`; logs are retained when preparation fails and the partial environment
+is removed. The store is per-user and grows without automatic garbage collection; delete
+old keys manually or point `store` at scratch space. On a shared filesystem, the store
+must be visible at the same absolute path on the coordinator/submission host and compute
+nodes. On Unix, uv environments link to a base Python interpreter that must also be
+accessible at the same path on compute nodes. Local image files configured inside the
+project are excluded from source snapshots; Pixi activation script contents contribute to
+the environment key.
 
 ## Project code
 

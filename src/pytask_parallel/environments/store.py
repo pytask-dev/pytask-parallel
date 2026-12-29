@@ -33,6 +33,7 @@ _POLL_INTERVAL = 0.05
 _LOCK_STALE_GRACE = 1.0
 _OWNERLESS_LOCK_GRACE = 5.0
 _MAX_HEARTBEAT_INTERVAL = 5.0
+_HEARTBEAT_STALE_GRACE = 15.0
 _ALLOWED_NAME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 )
@@ -541,7 +542,8 @@ class LocalDirectoryStore:
             heartbeat_mtime = None
         if heartbeat_mtime is not None:
             # Live remote owners refresh this file while holding the lock.
-            return now - heartbeat_mtime >= stale_age
+            # Do not let a short waiter timeout steal a live remote owner.
+            return now - heartbeat_mtime >= _HEARTBEAT_STALE_GRACE
         if (
             isinstance(created, (int, float))
             and not isinstance(created, bool)

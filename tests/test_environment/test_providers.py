@@ -489,7 +489,7 @@ def test_uv_key_inputs_are_source_and_content_addressed(tmp_path: Path) -> None:
     assert provider.key_inputs(spec, different_target) != inputs
 
 
-def test_uv_validate_lock_check_and_target_preflight(tmp_path: Path) -> None:
+def test_uv_validate_lock_check_and_target_validation(tmp_path: Path) -> None:
     project = tmp_path / "project"
     write_uv_project(project, pyproject=MINIMAL_UV_PROJECT, lock=MINIMAL_UV_LOCK)
     provider = UvProvider()

@@ -538,6 +538,8 @@ def test_remote_owner_with_fresh_heartbeat_is_not_reaped(tmp_path):
     owner_path.write_text(json.dumps(owner), encoding="utf-8")
     heartbeat = lock_dir / "heartbeat"
     heartbeat.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+    recent = time.time() - 2.0
+    os.utime(heartbeat, (recent, recent))
 
     with pytest.raises(ProvisioningError) as excinfo, store.lock(key, timeout=0.15):
         pass

@@ -925,22 +925,21 @@ def snapshot_workspace(  # noqa: C901
             if not store.source_ready(digest):
                 return False
             destination = Path(store.source_dir(digest))
-            ready = all(
+            return all(
                 (
                     (destination / _TREE_NAME).is_dir(),
                     (destination / _MANIFEST_NAME).is_file(),
                     (destination / _ARCHIVE_NAME).is_file(),
                 )
             )
-            if not ready:
-                store.remove_source(digest)
-            return ready
 
         if _artifacts_ready():
             return _prepared_workspace(root, store, digest)
         with store.lock(f"source-{digest}"):
             if _artifacts_ready():
                 return _prepared_workspace(root, store, digest)
+            if store.source_ready(digest):
+                store.remove_source(digest)
             try:
                 destination = Path(store.source_dir(digest))
                 _materialize_source(destination, build)

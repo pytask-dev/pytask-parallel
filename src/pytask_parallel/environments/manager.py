@@ -92,9 +92,10 @@ class RuntimeManager:
     @staticmethod
     def _store_root(spec: EnvironmentSpec) -> Path:
         """Resolve relative store paths against the project root, never process cwd."""
+        root = Path(spec.root).resolve()
         store = Path(spec.store)
         if not store.is_absolute():
-            store = Path(spec.root) / store
+            store = root / store
         return store.resolve()
 
     def store(self, root: Path) -> LocalDirectoryStore:
@@ -173,9 +174,26 @@ class RuntimeManager:
                 spec, key="existing", root=workspace.root
             )
 
+        store_root = self._store_root(spec)
+        try:
+            project_root = Path(spec.root).resolve()
+        except OSError:
+            project_root = Path(spec.root)
+        if store_root == project_root:
+            msg = (
+                "Environment store must be a dedicated subdirectory, not the "
+                "project root itself."
+            )
+            code = "PYTASK-ENV-102"
+            raise ProvisioningError(
+                code,
+                msg,
+                phase="config",
+                remediation="Set a store path below the project root.",
+            )
         provider = provider_for(spec.provider)
         key = self.environment_key(spec, target)
-        store = self.store(self._store_root(spec))
+        store = self.store(store_root)
         store.ensure()
         source_roots = tuple(spec.source_roots)
         cache_key = (
@@ -315,7 +333,7 @@ class RuntimeManager:
             and str(python.resolve()) == prepared.metadata.get("base_interpreter")
         )
 
-    def _check_prepared(
+    def _check_prepared(  # noqa: C901
         self,
         prepared: PreparedEnvironment,
         store: LocalDirectoryStore,
@@ -338,18 +356,17 @@ class RuntimeManager:
                 if not self._is_within(prefix, env_dir):
                     valid = False
                     break
+        if valid and prepared.provider in {"uv", "pixi"} and not prepared.launch_prefix:
+            valid = False
         if valid and prepared.launch_prefix:
             first = prepared.launch_prefix[0]
             if prepared.provider == "image":
                 valid = first in {"apptainer", "singularity"}
-            elif prepared.executable is not None:
-                prefix_executable = Path(first)
-                valid = (
-                    prefix_executable.resolve() == prepared.executable.resolve()
-                )
+            elif prepared.executable is None:
+                valid = False
             else:
-                prefix = Path(first)
-                valid = prefix.is_absolute() and prefix.is_file()
+                prefix_executable = Path(first)
+                valid = prefix_executable.resolve() == prepared.executable.resolve()
         if valid and prepared.provider == "existing" and prepared.launch_prefix:
             valid = False
         if not valid:

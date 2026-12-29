@@ -22,7 +22,6 @@ from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import ProviderName
 from pytask_parallel.environments.types import digest_json
 from pytask_parallel.environments.types import file_digest
-from pytask_parallel.environments.types import local_target_platform
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -279,14 +278,6 @@ def _selection_args(selection: Selection) -> list[str]:
     return args
 
 
-def _needs_target_preflight(target: TargetPlatform, python: str | None) -> bool:
-    local = local_target_platform(python)
-    if target.os.lower() != local.os.lower():
-        return True
-    uv_platform = target.uv_platform
-    return uv_platform is None or uv_platform != local.uv_platform
-
-
 def _uv_env(env_root: Path, store: object) -> dict[str, str]:
     env = {
         "UV_NO_PROGRESS": "1",
@@ -368,7 +359,7 @@ class UvProvider:
             if result.returncode != 0:
                 if is_missing_tool_result(result, "uv"):
                     tool = "uv"
-                    raise missing_tool_error(tool)
+                    raise missing_tool_error(tool, log_path=log)
                 if spec.lock_drift == "warn":
                     append_log(
                         log,
@@ -388,71 +379,6 @@ class UvProvider:
                             "file and commit the result, or set lock_drift to 'warn'."
                         ),
                     )
-
-    def _preflight(
-        self,
-        spec: EnvironmentSpec,
-        target: TargetPlatform,
-        *,
-        project_root: Path,
-        runner: CommandRunner,
-        log: Path,
-    ) -> None:
-        uv_platform = target.uv_platform
-        if uv_platform is None:
-            msg = (
-                f"The target platform {target.os}/{target.arch} cannot be "
-                "mapped to a uv platform."
-            )
-            code = "PYTASK-ENV-120"
-            raise ProvisioningError(
-                code,
-                msg,
-                phase="detect",
-                log_path=log,
-                remediation=(
-                    "Configure a target OS and architecture supported by uv or use "
-                    "a different environment provider."
-                ),
-            )
-        python = spec.python or target.python_version or None
-        argv = [
-            "uv",
-            "sync",
-            "--frozen",
-            "--dry-run",
-            "--no-install-project",
-            "--no-install-workspace",
-            "--no-install-local",
-            *_selection_args(spec.selection),
-        ]
-        if python:
-            argv.extend(["--python", python])
-        argv.extend(["--python-platform", uv_platform])
-        result = runner.run(
-            argv,
-            cwd=project_root,
-            env={"UV_NO_PROGRESS": "1"},
-            log=log,
-        )
-        if result.returncode != 0:
-            msg = (
-                f"uv could not satisfy the lock file for target platform {uv_platform}."
-            )
-            code = "PYTASK-ENV-120"
-            raise ProvisioningError(
-                code,
-                msg,
-                phase="detect",
-                log_path=log,
-                details=failure_details(result),
-                remediation=(
-                    f"Run `uv sync --frozen --dry-run --python-platform "
-                    f"{uv_platform}` in {project_root}, check that uv.lock contains "
-                    "the target platform, and regenerate the lock with `uv lock` if "
-                    "necessary."
-                ),
-            )
 
     def prepare(  # noqa: PLR0913
         self,
@@ -492,6 +418,9 @@ class UvProvider:
             log=log,
         )
         if result.returncode != 0:
+            if is_missing_tool_result(result, "uv"):
+                tool = "uv"
+                raise missing_tool_error(tool, log_path=log)
             msg = f"Failed to prepare uv environment {spec.name!r}."
             code = "PYTASK-ENV-130"
             raise ProvisioningError(

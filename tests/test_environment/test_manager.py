@@ -507,7 +507,7 @@ def test_cached_source_roots_are_refreshed(tmp_path, monkeypatch):
     provider = FakeProvider()
     monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
     spec = make_spec(project, tmp_path / "store")
-    workspace = WorkspaceSpec(root=project)
+    workspace = PreparedWorkspace(digest="", root=project)
     manager = RuntimeManager()
     first = manager.ensure_environment(spec, local_target_platform(), workspace)
     second = manager.ensure_environment(

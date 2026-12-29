@@ -518,7 +518,7 @@ class PixiProvider:
         if result.returncode != 0:
             if is_missing_tool_result(result, "pixi"):
                 tool = "pixi"
-                raise missing_tool_error(tool)
+                raise missing_tool_error(tool, log_path=log)
             if spec.lock_drift == "warn":
                 append_log(
                     log,
@@ -539,7 +539,7 @@ class PixiProvider:
                 ),
             )
 
-    def prepare(  # noqa: PLR0913
+    def prepare(  # noqa: C901, PLR0913
         self,
         spec: EnvironmentSpec,
         target: TargetPlatform,
@@ -604,6 +604,9 @@ class PixiProvider:
             log=log,
         )
         if result.returncode != 0:
+            if is_missing_tool_result(result, "pixi"):
+                tool = "pixi"
+                raise missing_tool_error(tool, log_path=log)
             msg = f"Failed to prepare pixi environment {spec.name!r}."
             code = "PYTASK-ENV-130"
             raise ProvisioningError(

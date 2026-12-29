@@ -192,12 +192,13 @@ def is_missing_tool_result(result: CommandResult, tool: str) -> bool:
     return f"failed to start '{tool}'" in output or f"failed to start {tool}:" in output
 
 
-def missing_tool_error(tool: str) -> ProvisioningError:
+def missing_tool_error(tool: str, *, log_path: Path | None = None) -> ProvisioningError:
     """Return an actionable error when a required preparation tool is absent."""
     return ProvisioningError(
         "PYTASK-ENV-130",
         f"Required executable {tool!r} is not available on the prepare host.",
         phase="detect",
+        log_path=log_path,
         remediation=(
             f"Install {tool} and ensure it is on PATH on the preparation host, "
             "or use a prebuilt image or environment = 'existing'."

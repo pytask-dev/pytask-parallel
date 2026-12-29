@@ -791,3 +791,111 @@ def test_env_list_json_accepts_secret_like_lease_label(tmp_path, runner):
         assert "***" in labels[0]
     finally:
         lease.release()
+
+
+def test_env_clean_cli_rejects_project_root_store_override(tmp_path, runner):
+    project = tmp_path / "project"
+    write_project(project)
+    result = runner.invoke(
+        cli,
+        [
+            "env",
+            "clean",
+            "--root",
+            str(project),
+            "--store",
+            str(project),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "dedicated subdirectory" in result.output
+    for name in ("envs", "sources", "logs", "tmp", "locks", "leases"):
+        assert not (project / name).exists()
+
+
+def test_env_clean_cli_resolves_relative_store_against_project(
+    tmp_path, runner, monkeypatch
+):
+    project = tmp_path / "project"
+    write_project(project)
+    store = LocalDirectoryStore(project / "scratch-store")
+    store.ensure()
+    (store.tmp_dir / "junk").write_text("junk", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    result = runner.invoke(
+        cli,
+        [
+            "env",
+            "clean",
+            "--root",
+            str(project),
+            "--store",
+            "scratch-store",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert Path(payload["root"]).resolve() == (project / "scratch-store").resolve()
+    assert any(entry["name"] == "junk" for entry in payload["removed"])
+
+
+def test_env_clean_cli_rejects_symlinked_store_override(tmp_path, runner):
+    project = tmp_path / "project"
+    write_project(project)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = project / "linked-store"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    result = runner.invoke(
+        cli,
+        [
+            "env",
+            "clean",
+            "--root",
+            str(project),
+            "--store",
+            "linked-store",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "symlinks" in result.output
+
+
+def test_env_list_accepts_project_with_slurm_environment_policy(tmp_path, runner):
+    project = tmp_path / "project"
+    write_project(project)
+    (project / "pyproject.toml").write_text(
+        """\
+[project]
+name = "demo"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.pytask.ini_options.experimental]
+execution-engine = true
+
+[tool.pytask.ini_options.environments.project]
+type = "uv"
+
+[tool.pytask.ini_options.executors.batch]
+type = "slurm"
+environment = "project"
+work_dir = ".pytask/slurm"
+""",
+        encoding="utf-8",
+    )
+    config = load_environment_config(project)
+    assert config.config["_named_executors"]["batch"]["environment"] == "project"
+    assert ".pytask/slurm" in config.workspace.exclude
+    result = runner.invoke(cli, ["env", "list", "--root", str(project), "--json"])
+    assert result.exit_code == 0, result.output
+    assert "environments" in json.loads(result.output)

@@ -98,7 +98,7 @@ def validate_prepared_environment(  # noqa: C901, PLR0912
             issues.append(f"path prefix {prefix} points outside {env_dir}")
         elif not prefix.exists():
             issues.append(f"path prefix {prefix} does not exist")
-    if prepared.provider in {"uv", "pixi"} and not prepared.launch_prefix:
+    if prepared.provider in {"uv", "pixi", "image"} and not prepared.launch_prefix:
         issues.append("launch prefix is missing")
     elif prepared.provider in {"uv", "pixi"} and len(prepared.launch_prefix) != 1:
         issues.append("launch prefix must contain only the interpreter")

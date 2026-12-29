@@ -654,7 +654,14 @@ def clean_command(  # noqa: C901, PLR0912, PLR0913, PLR0917
         include_cache = False if cache is None else bool(cache)
         include_tmp = True if tmp is None else bool(tmp)
         if store_root is not None:
-            roots = [store_root.expanduser().resolve()]
+            project_root = project_path
+            if project_root is None:
+                project_root = (
+                    Path(config_path).resolve().parent
+                    if config_path is not None
+                    else Path.cwd()
+                )
+            roots = [resolve_store_path(str(store_root), project_root)]
         else:
             project = load_environment_config(project_path, config_path=config_path)
             roots = _store_roots(

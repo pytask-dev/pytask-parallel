@@ -217,6 +217,9 @@ def _configure_management_config(
         register_environment_support(config, "isolated", default="auto")
         register_environment_support(config, "dask:ssh", default="auto")
         register_environment_support(config, "dask-ssh", default="auto")
+        register_environment_support(
+            config, "slurm", default="auto", work_dir_option="work_dir"
+        )
     configure_environments(config)
     return raw, config
 
@@ -437,6 +440,9 @@ class EnvironmentEntry:
     lease_tokens: tuple[str, ...]
     issues: tuple[str, ...]
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    _raw_metadata: Mapping[str, Any] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the entry for JSON output."""
@@ -747,7 +753,8 @@ def _inspect_environment_entry(  # noqa: C901
         leased=leased,
         lease_tokens=tokens,
         issues=tuple(dict.fromkeys(issues)),
-        metadata=metadata,
+        metadata=_sanitize_value(dict(metadata)),
+        _raw_metadata=dict(metadata),
     )
 
 
@@ -951,7 +958,7 @@ def _inspect_source_entry(
 def _list_cache_entries(store: LocalDirectoryStore) -> list[CacheEntry]:
     entries: list[CacheEntry] = []
     cache_root = store.root / "cache"
-    if cache_root.is_dir():
+    if cache_root.is_dir() and not _is_link_like(cache_root):
         children = sorted(cache_root.iterdir(), key=lambda item: item.name)
         if children:
             for child in children:
@@ -1275,6 +1282,9 @@ class PrepareEntry:
     error_code: str | None
     log_tail: str | None
     metadata: Mapping[str, Any]
+    _raw_metadata: Mapping[str, Any] = field(
+        default_factory=dict, repr=False, compare=False
+    )
     prepared: PreparedEnvironment | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -1638,7 +1648,8 @@ def _prepare_one(  # noqa: PLR0913
         error=None if entry.ready else "Prepared environment is not ready.",
         error_code=None if entry.ready else "PYTASK-ENV-140",
         log_tail=None,
-        metadata=dict(entry.metadata),
+        metadata=_sanitize_value(dict(entry._raw_metadata)),  # noqa: SLF001
+        _raw_metadata=dict(entry._raw_metadata),  # noqa: SLF001
         prepared=prepared,
     )
 
@@ -1845,7 +1856,9 @@ def _inspect_environment_key(  # noqa: C901, PLR0912, PLR0913, PLR0915
         entry = _inspect_environment_entry(
             store, key, lease_env_tokens=lease_envs, now=now
         )
-    metadata: dict[str, Any] = dict(entry.metadata) if entry is not None else {}
+    metadata: dict[str, Any] = (
+        dict(entry._raw_metadata) if entry is not None else {}  # noqa: SLF001
+    )
     prepared: PreparedEnvironment | None = None
     if metadata:
         try:
@@ -2948,7 +2961,10 @@ def _doctor_worker_checks(  # noqa: PLR0913
             )
             continue
         try:
-            prepared = PreparedEnvironment.from_metadata(key, entry.metadata)
+            prepared = PreparedEnvironment.from_metadata(
+                key,
+                entry._raw_metadata,  # noqa: SLF001
+            )
         except ProvisioningError as error:
             checks.append(
                 DiagnosticCheck(

@@ -749,3 +749,77 @@ def test_store_rejects_symlinked_layout_directory(tmp_path):
     with pytest.raises(ProvisioningError):
         clean_store(store, dry_run=True)
     assert sentinel.exists()
+
+
+def test_remove_env_propagates_removal_failure(tmp_path, monkeypatch):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    store.write_env_metadata("abc", {"provider": "uv"})
+    env_dir = store.env_dir("abc")
+    locked = env_dir / "locked.txt"
+    locked.write_text("content", encoding="utf-8")
+    original_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self == locked:
+            raise PermissionError("locked")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with pytest.raises(OSError, match="Could not remove"):
+        store.remove_env("abc")
+    assert env_dir.exists()
+
+
+def test_clean_reports_removal_failure_without_claiming_bytes(tmp_path, monkeypatch):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    store.write_env_metadata("key", {"provider": "uv"})
+    store.mark_env_ready("key")
+    env_dir = store.env_dir("key")
+    locked = env_dir / "locked.txt"
+    locked.write_text("payload", encoding="utf-8")
+    original_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self == locked:
+            raise PermissionError("locked")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    report = clean_store(store, all=True, recent_grace=0)
+    assert report.errors
+    assert not any(entry.kind == "environment" for entry in report.removed)
+    assert any(
+        entry.kind == "environment" and entry.reason == "removal failed"
+        for entry in report.skipped
+    )
+    assert report.freed_bytes == 0
+    assert report.remaining_bytes > 0
+    assert env_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["cache", "cache/uv", "cache/pixi", "pixi-home", "apptainer-cache"],
+)
+def test_store_rejects_symlinked_cache_layout_paths(tmp_path, relative):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    link = store.root / relative
+    if relative.startswith("cache/"):
+        (store.root / "cache").mkdir(exist_ok=True)
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    with pytest.raises(ProvisioningError) as exc_info:
+        store.ensure()
+    assert exc_info.value.code == "PYTASK-STORE-300"
+    with pytest.raises(ProvisioningError):
+        clean_store(store, dry_run=True)
+    assert sentinel.exists()

@@ -1244,6 +1244,9 @@ def test_prepare_json_redacts_metadata_secrets(tmp_path, monkeypatch):
     assert environment["DB_PASSWORD"] == "***"
     assert environment["SIGNING_KEY"] == "***"
     assert environment["VIRTUAL_ENV"] == "env"
+    public_environment = report.entries[0].metadata["environment"]
+    assert public_environment["API_TOKEN"] == "***"
+    assert "super-secret" not in repr(report.entries[0].metadata)
 
 
 def test_doctor_probe_timeout_and_oserror_return_unhealthy_not_config_error(
@@ -2199,3 +2202,34 @@ def test_doctor_reports_store_inventory_validation_errors(tmp_path, monkeypatch)
     check = next(item for item in report.checks if item.name == "store.inventory")
     assert check.status == "error"
     assert "Store root is invalid." in check.message
+
+
+def test_validation_rejects_image_without_launch_prefix(tmp_path):
+    env_dir = tmp_path / "env"
+    env_dir.mkdir()
+    prepared = PreparedEnvironment(
+        key="key",
+        provider="image",
+        root=env_dir,
+        executable=None,
+        launch_prefix=(),
+        path_prefixes=(),
+        source_roots=(),
+    )
+    issues = management_module.validate_prepared_environment(prepared, env_dir)
+    assert "launch prefix is missing" in issues
+
+
+def test_inventory_entry_metadata_redacts_secrets(tmp_path):
+    store = make_store(tmp_path)
+    make_env(
+        store,
+        "secret-env",
+        environment={"VIRTUAL_ENV": "env", "API_TOKEN": "super-secret"},
+    )
+    entry = next(
+        item for item in list_inventory(store).environments if item.key == "secret-env"
+    )
+    assert entry.metadata["environment"]["API_TOKEN"] == "***"
+    assert "super-secret" not in repr(entry)
+    assert "super-secret" not in repr(entry.metadata)

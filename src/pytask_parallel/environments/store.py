@@ -189,7 +189,17 @@ def _unlink_link(path: Path) -> None:
             path.rmdir()
 
 
-def _remove_tree(path: Path) -> None:  # noqa: C901, PLR0912
+def _lexists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _remove_tree(path: Path) -> None:  # noqa: C901, PLR0912, PLR0915
     """Remove a tree without following symlinks, junctions or reparse points."""
     try:
         info = path.lstat()
@@ -197,37 +207,64 @@ def _remove_tree(path: Path) -> None:  # noqa: C901, PLR0912
         return
     if _stat_is_link(info):
         _unlink_link(path)
+        if _lexists(path):
+            msg = f"Could not remove link {path}."
+            raise OSError(msg)
         return
     if not stat.S_ISDIR(info.st_mode):
-        with suppress(OSError):
+        try:
             path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            _handle_remove_error(
+                lambda target: Path(target).unlink(), str(path), error
+            )
+            if _lexists(path):
+                msg = f"Could not remove file {path}: {error}"
+                raise OSError(msg) from error
         return
+    errors: list[OSError] = []
     stack: list[tuple[Path, bool]] = [(path, False)]
     while stack:
         current, visited = stack.pop()
         if visited:
             try:
                 current.rmdir()
-            except OSError:
+            except FileNotFoundError:
+                continue
+            except OSError as error:
                 _handle_remove_error(
-                    lambda target: Path(target).rmdir(), str(current), None
+                    lambda target: Path(target).rmdir(), str(current), error
                 )
+                if _lexists(current):
+                    errors.append(
+                        OSError(f"Could not remove directory {current}: {error}")
+                    )
             continue
         try:
             children = list(os.scandir(current))
         except FileNotFoundError:
             continue
-        except OSError:
+        except OSError as error:
+            errors.append(
+                OSError(f"Could not scan directory {current} for removal: {error}")
+            )
             continue
         stack.append((current, True))
         for child in children:
             child_path = Path(child.path)
             try:
                 child_info = child_path.lstat()
-            except OSError:
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                errors.append(OSError(f"Could not inspect {child_path}: {error}"))
                 continue
             if _stat_is_link(child_info):
                 _unlink_link(child_path)
+                if _lexists(child_path):
+                    errors.append(OSError(f"Could not remove link {child_path}"))
             elif stat.S_ISDIR(child_info.st_mode):
                 stack.append((child_path, False))
             else:
@@ -235,10 +272,16 @@ def _remove_tree(path: Path) -> None:  # noqa: C901, PLR0912
                     child_path.unlink()
                 except FileNotFoundError:
                     continue
-                except OSError:
+                except OSError as error:
                     _handle_remove_error(
-                        lambda target: Path(target).unlink(), str(child_path), None
+                        lambda target: Path(target).unlink(), str(child_path), error
                     )
+                    if _lexists(child_path):
+                        errors.append(
+                            OSError(f"Could not remove file {child_path}: {error}")
+                        )
+    if errors:
+        raise OSError(str(errors[0])) from errors[0]
 
 
 def _atomic_write_text(path: Path, text: str, *, create_parents: bool = True) -> None:
@@ -852,7 +895,19 @@ class LocalDirectoryStore:
                 phase="store",
                 remediation="Choose a directory path for the environment store.",
             )
-        for name in ("envs", "sources", "locks", "logs", "tmp", "leases"):
+        for name in (
+            "envs",
+            "sources",
+            "locks",
+            "logs",
+            "tmp",
+            "leases",
+            "cache",
+            "cache/uv",
+            "cache/pixi",
+            "pixi-home",
+            "apptainer-cache",
+        ):
             child = self._root / name
             try:
                 child_stat = child.lstat()

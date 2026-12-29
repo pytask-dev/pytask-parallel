@@ -201,7 +201,9 @@ def test_cli_submit_invalid_response(tmp_path):
 
 def test_cli_accounting_query():
     runner = Runner(
-        "123|COMPLETED|job-a\n123.batch|RUNNING|step\n456|CANCELLED by 1000|job-b\n"
+        "123|COMPLETED|2024-01-01T00:00:00|job-a\n"
+        "123.batch|RUNNING|2024-01-01T00:00:00|step\n"
+        "456|CANCELLED by 1000|2024-01-01T00:00:00|job-b\n"
     )
     client = SlurmCLI(runner=runner)
     rows = client.db.Jobs.load(
@@ -216,7 +218,7 @@ def test_cli_accounting_query():
         "--noheader",
         "--parsable2",
         "--allocations",
-        "--format=JobID,State,JobName",
+        "--format=JobID,State,Submit,JobName",
     ]
     assert "--jobs=123,456" in args
     assert "--name=job-a,job-b" in args
@@ -226,7 +228,7 @@ def test_cli_accounting_query():
 def test_cli_parsers_preserve_delimiters_in_names():
     runner = Runner(
         "12|12|N/A|RUNNING|None|job|name\n",
-        "12|COMPLETED|job|name\n",
+        "12|COMPLETED|2024-01-01T00:00:00|job|name\n",
     )
     client = SlurmCLI(runner=runner)
     assert client.Jobs.load()[12].name == "job|name"

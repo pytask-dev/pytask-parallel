@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import os
 import subprocess
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -21,7 +22,7 @@ _DEFAULT_CANCEL_TIMEOUT = 10.0
 _SQUEUE_FORMAT = "%i|%F|%K|%T|%r|%j"
 _SQUEUE_FIELD_COUNT = 6
 _QUERY_CHUNK_SIZE = 100
-_SACCT_FIELD_COUNT = 3
+_SACCT_FIELD_COUNT = 4
 _EMPTY_VALUES = ("", "N/A", "None")
 _OPTION_FLAGS = {
     "partitions": "--partition",
@@ -80,6 +81,7 @@ class SlurmJobInfo:
     array_id: int | None = None
     array_task_id: int | None = None
     array_tasks_waiting: str | None = None
+    submit_time: float | None = None
 
 
 class SlurmJobFilter:
@@ -153,14 +155,18 @@ def _parse_sacct(output: str) -> dict[int, SlurmJobInfo]:
             continue
         raw_id = parts[0].strip()
         raw_state = parts[1].strip()
-        name = parts[2]
+        raw_time = parts[2].strip()
+        name = parts[3]
+        submit_time = None
+        with suppress(ValueError):
+            submit_time = datetime.fromisoformat(raw_time).timestamp()
         try:
             number = int(raw_id)
         except ValueError:
             continue
         state = raw_state.split()[0].rstrip("+") if raw_state else ""
         if state:
-            jobs[number] = SlurmJobInfo(name, state)
+            jobs[number] = SlurmJobInfo(name, state, submit_time=submit_time)
     return jobs
 
 
@@ -426,7 +432,7 @@ class _AccountingJobsAPI:
             "--noheader",
             "--parsable2",
             "--allocations",
-            "--format=JobID,State,JobName",
+            "--format=JobID,State,Submit,JobName",
         ]
         if job_filter is not None:
             if job_filter.ids:

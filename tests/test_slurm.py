@@ -685,6 +685,39 @@ def test_restart_accounting_matches_normalized_job_name(tmp_path, monkeypatch):
     slurm.check_previous_jobs(tmp_path, accounting=True)
 
 
+def test_restart_accounting_rejects_stale_timestamp(tmp_path, monkeypatch):
+    client, db = Mock(), Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    client.Jobs.load.return_value = {}
+    path = _prior_job(tmp_path, "old", None, "SUBMITTING")
+    record = json.loads(path.read_text())
+    record["created_at"] = 5000.0
+    path.write_text(json.dumps(record))
+    db.Jobs.load.return_value = {
+        42: SimpleNamespace(name="old", state="FAILED", submit_time=1000.0)
+    }
+    with pytest.raises(ExecutionStateUnknownError, match="Cannot confirm"):
+        slurm.check_previous_jobs(tmp_path, accounting=True)
+    db.Jobs.load.return_value = {
+        42: SimpleNamespace(name="old", state="FAILED", submit_time=5001.0)
+    }
+    slurm.check_previous_jobs(tmp_path, accounting=True)
+
+
+def test_restart_reports_accounting_error(tmp_path, monkeypatch):
+    client, db = Mock(), Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    client.Jobs.load.return_value = {}
+    db.Jobs.load.side_effect = RuntimeError("slurmdbd unavailable")
+    _prior_job(tmp_path, "old", 42)
+    with pytest.raises(
+        ExecutionStateUnknownError, match=r"Accounting query failed.*slurmdbd"
+    ):
+        slurm.check_previous_jobs(tmp_path, accounting=True)
+
+
 def test_restart_controller_error_can_fall_back_to_accounting(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
     monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
@@ -1416,7 +1449,14 @@ def test_restart_rejects_wrong_name_for_idless_record(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "record", [{"name": "bad", "state": ["invalid"]}, {"name": "bad"}]
+    "record",
+    [
+        {"name": "bad", "state": ["invalid"]},
+        {"name": "bad"},
+        {"name": "bad", "state": "SUBMITTING", "created_at": float("nan")},
+        {"name": "bad", "state": "SUBMITTING", "job_id": -1},
+        {"name": "bad", "state": "   "},
+    ],
 )
 def test_restart_rejects_malformed_record(tmp_path, record):
     folder = tmp_path / "bad"

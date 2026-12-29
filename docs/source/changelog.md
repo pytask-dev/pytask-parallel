@@ -12,6 +12,9 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   special-file reads, consumes late results after cancellation, chunks accounting
   queries, retries unresolved accounting failures per job, and documents work-directory
   and output-file trust limits.
+- Add advanced Slurm options: opt-in compatible task arrays and batching, submission
+  throttling and array concurrency limits, persistent allocation reuse, plus `pytask
+  slurm` inspection, cancellation and reconciliation with safe startup cleanup.
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
 - Add lazy [environment provisioning](environment_provisioning.md) for opt-in executors

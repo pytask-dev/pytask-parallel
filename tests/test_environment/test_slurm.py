@@ -149,6 +149,128 @@ def test_slurm_backend_existing_without_runtime_restores_imports(tmp_path, monke
     backend.shutdown()
 
 
+def test_slurm_array_uses_prepared_runtime_for_every_element(tmp_path, monkeypatch):
+    runtime = make_runtime(tmp_path)
+    handle = FakeHandle(runtime)
+    client = Mock()
+    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    client.Jobs.load.return_value = {}
+    client.JobSubmitDescription.return_value.submit.return_value = 7
+    monitor = SlurmMonitor(100)
+    work_dir = tmp_path / "jobs"
+    backend = SlurmBackend(
+        TaskWorker(),
+        work_dir,
+        {},
+        monitor,
+        30,
+        runtime=cast("RuntimeHandle", handle),
+        array_size=2,
+        batch_window=10.0,
+    )
+    backend.initialize()
+    assert handle.calls == 1
+    try:
+        tasks = [
+            Task(
+                base_name=f"example_{index}",
+                path=tmp_path / f"task_{index}.py",
+                function=json.dumps,
+            )
+            for index in range(2)
+        ]
+        for task in tasks:
+            backend.submit(task, task)
+        backend.flush()
+        kwargs = client.JobSubmitDescription.call_args.kwargs
+        assert kwargs["array"] == "1-2"
+        assert kwargs["working_directory"] == str(tmp_path / "original")
+        assert kwargs["environment"]["VIRTUAL_ENV"] == str(runtime.environment.root)
+        assert str(runtime.workspace.root) in kwargs["environment"]["PYTHONPATH"]
+        assert "pytask_parallel.workers.process" in kwargs["script"]
+        assert str(runtime.environment.executable) in kwargs["script"]
+        directories = client.JobSubmitDescription.call_args_list
+        assert len(directories) == 1
+        primary = Path(kwargs["standard_output"]).parent
+        assert primary.is_dir()
+        bootstraps = []
+        for child in work_dir.iterdir():
+            if (child / "bootstrap.json").exists():
+                bootstrap = WorkerBootstrap.read(child)
+                bootstraps.append(bootstrap)
+                assert bootstrap.import_paths == (str(runtime.workspace.root),)
+                assert bootstrap.source_map == runtime.workspace.source_map
+                assert bootstrap.working_directory == str(tmp_path / "original")
+                assert (child / "input").is_file()
+        assert len(bootstraps) == 2
+        assert {item.runtime_id for item in bootstraps} == {bootstraps[0].runtime_id}
+    finally:
+        monitor.jobs.clear()
+        backend.shutdown()
+
+
+def test_slurm_persistent_uses_prepared_runtime_for_allocation_and_tasks(
+    tmp_path, monkeypatch
+):
+    runtime = make_runtime(tmp_path)
+    handle = FakeHandle(runtime)
+    client = Mock()
+    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    client.Jobs.load.return_value = {}
+    client.JobSubmitDescription.return_value.submit.return_value = 7
+    monitor = SlurmMonitor(100)
+    work_dir = tmp_path / "jobs"
+    backend = SlurmBackend(
+        TaskWorker(),
+        work_dir,
+        {},
+        monitor,
+        30,
+        runtime=cast("RuntimeHandle", handle),
+        allocation="persistent",
+        max_tasks_per_allocation=4,
+        allocation_idle_timeout=120,
+    )
+    backend.initialize()
+    assert handle.calls == 1
+    try:
+        task = Task(
+            base_name="example",
+            path=tmp_path / "task_example.py",
+            function=json.dumps,
+        )
+        backend.submit(task, task)
+        kwargs = client.JobSubmitDescription.call_args.kwargs
+        assert kwargs["working_directory"] == str(tmp_path / "original")
+        assert kwargs["environment"]["VIRTUAL_ENV"] == str(runtime.environment.root)
+        assert str(runtime.workspace.root) in kwargs["environment"]["PYTHONPATH"]
+        assert "pytask_parallel.workers.persistent" in kwargs["script"]
+        assert str(runtime.environment.executable) in kwargs["script"]
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        allocation_bootstrap = WorkerBootstrap.read(allocation.directory)
+        assert allocation_bootstrap.import_paths == (str(runtime.workspace.root),)
+        assert allocation_bootstrap.source_map == runtime.workspace.source_map
+        assert allocation_bootstrap.working_directory == str(tmp_path / "original")
+        config = json.loads((allocation.directory / "worker.json").read_text())
+        assert config == {"max_tasks": 4, "idle_timeout": 120}
+        task_dirs = [
+            child
+            for child in work_dir.iterdir()
+            if child != allocation.directory and (child / "task.json").exists()
+        ]
+        assert len(task_dirs) == 1
+        task_bootstrap = WorkerBootstrap.read(task_dirs[0])
+        assert task_bootstrap.runtime_id == allocation_bootstrap.runtime_id
+        assert (task_dirs[0] / "input").is_file()
+    finally:
+        (allocation.directory / "stopped").write_text(
+            json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+            encoding="utf-8",
+        )
+        monitor.jobs.clear()
+        backend.shutdown()
+
+
 def test_slurm_activation_merges_exported_env_and_launcher(tmp_path, monkeypatch):
     runtime = make_runtime(tmp_path)
     handle = FakeHandle(runtime)

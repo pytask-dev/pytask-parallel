@@ -1,8 +1,10 @@
 # Run tasks on Slurm
 
-Use a named Slurm executor to send individual tasks to a cluster while pytask runs the
-rest of the workflow locally. Each ready Slurm task gets one batch job. Keep the
-submitting process alive so it can collect results and schedule dependent tasks.
+Use a named Slurm executor to send tasks to a cluster while pytask runs the rest of the
+workflow locally. Keep the submitting process alive so it can collect results and
+schedule dependent tasks. By default each ready Slurm task gets one batch job. Opt in
+explicitly to compatible task arrays, submission throttling, or persistent worker
+allocations when that matches your workload.
 
 ## Prepare the submission host
 
@@ -149,6 +151,157 @@ request. Configure the following optional settings directly on the executor.
   image and mounts expose the same interpreter and project paths. Each list item is one
   argument. Shell expressions are not expanded.
 
+All advanced options are validated before contacting Slurm. Omitting them preserves the
+one-job-per-task behavior of earlier versions. The option table is:
+
+| Option                     | Default      | Purpose                                                       |
+| -------------------------- | ------------ | ------------------------------------------------------------- |
+| `array_size`               | `1`          | Maximum compatible tasks per Slurm array (`1` disables arrays) |
+| `batch_window`             | `0.05`       | Seconds to wait for more compatible tasks before flushing      |
+| `array_concurrency`        | `null`       | Optional `%N` limit passed in `sbatch --array`                 |
+| `max_pending_arrays`       | `null`       | Maximum submitted arrays whose elements are not all finished   |
+| `max_submissions`          | `null`       | Maximum `sbatch` submissions per `submission_window`           |
+| `submission_window`        | `60`         | Rolling window in seconds for `max_submissions`                |
+| `min_submission_interval`  | `0`          | Minimum seconds between consecutive `sbatch` calls             |
+| `allocation`               | `"per_task"` | `"per_task"` or `"persistent"` worker allocation reuse         |
+| `max_tasks_per_allocation` | `null`       | Tasks before a persistent worker exits and is replaced         |
+| `allocation_idle_timeout`  | `300`        | Seconds an idle persistent worker stays alive                  |
+| `reconcile`                | `"check"`    | `"check"` or `"clean"` safe terminal records at build startup  |
+
+## Arrays and batching
+
+Set `array_size` above one to batch compatible tasks into one Slurm array job:
+
+```toml
+[tool.pytask.ini_options.executors.batch]
+type = "slurm"
+n_workers = 8
+array_size = 4
+batch_window = 0.05
+array_concurrency = 2
+partitions = "debug"
+```
+
+pytask stages each task in its own private payload directory under `work_dir`, then
+groups tasks whose submission request is identical. The compatibility key includes the
+resolved Slurm job options from the profile and task markers (partition, account, QoS,
+time limit, CPU, memory and GPU request), the full task resource request, priority
+markers (`try_first` and `try_last`), exported and activated environment values, the
+launcher and the resolved runtime/working directory. Tasks with different resource
+overrides or markers are never mixed in one array. A group of one task is submitted as
+an ordinary job.
+
+The buffer flushes deterministically when a group reaches `array_size`, when
+`batch_window` elapses from the first buffered task, when `flush()` is called, or during
+shutdown, which performs a final drain. Setting `batch_window = 0` disables batching.
+Cancelling a buffered task removes its payload before submission without contacting
+Slurm. Buffered tasks remain admitted against the executor's capacity, and
+`max_pending_arrays` backpressure holds additional arrays until earlier arrays finish.
+No group waits indefinitely: every buffered group has a finite window.
+
+Array jobs use one-based indices `--array=1-N` (or `1-N%M` with `array_concurrency`).
+The batch script maps `SLURM_ARRAY_TASK_ID` with an explicit shell `case` statement to
+the corresponding private payload directory; an unexpected index exits with an error.
+Each element has its own `job.json` with `array_task_id` and `array_size`, its own
+future, result file, cancellation request identity (`JOBID_INDEX` in progress reports)
+and its own payload and result directory. The first element directory also holds the
+shared `job.sh` and Slurm `slurm.log`; it is cleaned with that element's result.
+
+Monitoring queries the controller by array parent ID and resolves either exact element
+rows or compressed pending ranges such as `1,3-5:2%2`. A failed, timed out or cancelled
+element fails only its own future; sibling elements can still succeed. Cancelling one
+element verifies its name before calling `scancel JOBID_INDEX`. Cancelling an array by
+parent ID or job name is available through the inspection commands described below.
+If an element disappears from the controller, accounting can supply terminal states
+when `accounting = true`; without terminal evidence the element fails as unknown after
+`result_timeout`, preserving its files instead of guessing success. Parent array rows
+never authorize a missing element. Restart checks validate array element records under
+the same strict rules as ordinary job records, including duplicate identities and
+mixed array/non-array shapes.
+
+## Throttling and limits
+
+Submission rate limits apply to `sbatch` calls (one per ordinary job or array):
+
+- `min_submission_interval` enforces a minimum delay between consecutive submissions.
+- `max_submissions` allows at most that many submissions inside any rolling
+  `submission_window` seconds.
+- `array_concurrency` passes `%N` in `--array`, so Slurm limits concurrent elements of
+  one array.
+- `max_pending_arrays` limits how many submitted arrays (groups of two or more tasks)
+  may have unfinished elements at once.
+
+Limits are evaluated in FIFO order across compatible and incompatible groups, so tasks
+are not starved by later arrivals. When a limit blocks a group, its tasks stay buffered
+and capacity-accounted; when elements finish or are cancelled, the next group proceeds.
+The limiter is a pure state machine with an injectable clock, so tests do not need to
+sleep. Defaults disable all throttling. Explicit `flush()` and final shutdown drain
+submit buffered groups immediately so a shutdown cannot be held indefinitely by a rate
+limit; ongoing scheduling respects the configured limits.
+
+## Persistent allocations
+
+Set `allocation = "persistent"` to let one Slurm allocation execute multiple tasks
+sequentially. This is opt-in and cannot be combined with `array_size > 1`.
+
+```toml
+[tool.pytask.ini_options.executors.batch]
+type = "slurm"
+n_workers = 4
+allocation = "persistent"
+max_tasks_per_allocation = 20
+allocation_idle_timeout = 300
+```
+
+pytask submits a persistent allocation job per compatible resource request only when
+no idle allocation is available. The allocation runs
+`python -m pytask_parallel.workers.persistent` with the prepared runtime or interpreter.
+Before decoding any task it initializes the worker bootstrap/runtime once (interpreter,
+import paths, source map and working directory). The coordinator assigns tasks through
+private per-allocation `inbox` files; the worker claims assignments atomically, verifies
+that the task's runtime ID matches the allocation runtime, executes one task at a time,
+and publishes each task result into that task's own payload directory. The worker also
+writes `running`, `cancelled`, `stopped` markers and a `state.json` heartbeat for
+diagnostics and recovery. Each allocation holds at most one active task, which bounds
+shared-storage queue and memory use; parallelism comes from multiple allocations.
+`max_tasks_per_allocation` limits reuse and `allocation_idle_timeout` lets an idle
+allocation exit cleanly so resources are not held forever. Task results clean their
+directories as usual; a normal allocation stop removes its allocation directory, while
+failures and unknown states preserve them.
+
+Task exceptions are ordinary per-task `TaskResult` failures and do not kill the
+allocation, so later tasks can reuse it. Infrastructure failures have explicit
+semantics:
+
+- A known terminal allocation failure (`NODE_FAIL`, `TIMEOUT`, `FAILED`, `CANCELLED`)
+  fails the assigned task with a `RuntimeError` naming the allocation state, preserving
+  both directories.
+- A missing controller record or controller outage past `result_timeout` fails the task
+  as `ExecutionStateUnknownError`, records the allocation state as `UNKNOWN`, preserves
+  all files and blocks the next startup until reconciled.
+- A clean worker stop without a task result fails that task as `RuntimeError` and cleans
+  the confirmed stopped allocation; a later submission starts a fresh allocation.
+- Cancelling a persistent task writes a `cancel` marker. If the worker has not started
+  the task it acknowledges with `cancelled` and the future is cancelled; if the task is
+  already running, a completed result still wins. If cancellation is unconfirmed past
+  `result_timeout`, the task fails as unknown, the allocation is retired and preserved.
+  To stop a running task immediately, cancel its allocation with the CLI/admin tools
+  (the active task then fails as unknown because it was terminated without a result).
+
+Persistent reuse is not beneficial for a handful of tasks, when tasks have
+heterogeneous resource requests or markers (each compatibility group needs its own
+allocation), or when task runtime is large compared with interpreter startup. It also
+does not provide a fresh interpreter per task: tasks run sequentially in one process, so
+process-global changes such as `os.chdir`, `os.environ`, module globals or logging setup
+can outlive a task. Each task still gets an independent result, capture context and
+payload directory, and tracebacks remap through the same runtime source map, but choose
+`per_task` or `array_size` when tasks require strict per-process isolation.
+
+Environment provisioning and source snapshots work in both array and persistent modes:
+the resolved runtime is baked into `bootstrap.json`, exported/activation environment and
+launch command, and persistent workers refuse to decode a task whose runtime ID differs
+from the allocation.
+
 ## Monitor jobs
 
 Use `pytask` in an interactive terminal to see the latest observed state and Slurm job
@@ -188,6 +341,40 @@ failed or interrupted job. Verify ownership and job name before cancelling an ol
 Slurm can recycle IDs. The backend checks the name before cancellation and ignores
 mismatched controller and accounting records.
 
+## Inspect, cancel and reconcile recorded jobs
+
+The `pytask slurm` command group works without a running build and reads only records
+directly below `--work-dir` (default `.pytask/slurm`). It never follows symlinked job
+directories or records. JSON output is available with `--json` for scripts.
+
+```console
+pytask slurm jobs --work-dir .pytask/slurm
+pytask slurm inspect 12345 --json
+pytask slurm inspect JOB_NAME
+pytask slurm cancel 12345 --dry-run
+pytask slurm cancel 12345 --yes
+pytask slurm cancel 12345_2 --yes
+pytask slurm reconcile --action report
+```
+
+`jobs` lists each record's kind, task, job ID/array element ID, record state, age,
+owning record path, classification and diagnostics. `inspect` shows the same detail for
+a selector (numeric ID, `JOBID_INDEX`, job name, task name or directory). Add
+`--accounting` to check Slurm accounting when the controller no longer has a record.
+
+`cancel` always queries the controller again and verifies that the record belongs to
+this work directory, that the controller row has the recorded job name and expected
+ID/array element, and that the job is not already terminal. Recycled IDs, missing rows,
+name mismatches, malformed records and controller failures are refused without calling
+`scancel`. Select a parent array ID (or array job name) to cancel the whole array, or an
+element ID `JOBID_INDEX` to cancel just that element. Cancelling a persistent task
+verifies its allocation first and writes a cooperative cancel marker instead of calling
+`scancel`. `--dry-run` performs all verification and prints planned actions without
+cancelling. Without `--yes`, the CLI prompts for confirmation. `--all` selects every
+valid record. The API exposes the same operations as `SlurmBackend.inspect_jobs()`,
+`SlurmBackend.reconcile(action=...)`, `SlurmBackend.cancel_jobs([...], dry_run=...,
+yes=...)` and the module functions in `pytask_parallel.slurm_admin`.
+
 Avoid editing inputs or project code while jobs are queued. Workers read shared files
 when they run, possibly long after pytask checked those files. Write job files outside
 directories that your tasks scan for inputs.
@@ -208,7 +395,10 @@ not meet the ancestor requirement; place `work_dir` in a directory owned by you,
 a private directory under your home or scratch area on the same cluster. Temporary
 directories under a normal root-owned sticky `/tmp` remain usable. Keep the chosen path
 stable between builds. A job that is still active or whose termination cannot be
-verified blocks the build. The message identifies the first conflicting record.
+verified blocks the build. The message identifies the first conflicting record. For
+array records, each element is checked independently through its parent array ID;
+compressed pending rows count as active and parent accounting rows do not prove an
+element stopped.
 
 1. Check the job name and ID using the commands above. Wait for active jobs to finish or
    cancel them after verifying ownership. Allow time for cancellation to complete.
@@ -224,6 +414,61 @@ verified blocks the build. The message identifies the first conflicting record.
 The check uses existing records. It cannot protect builds that start simultaneously
 before either writes a record, jobs in a different directory, or missing records. Run
 one coordinator at a time. Pytask does not resume or cancel earlier jobs.
+
+The default `reconcile = "check"` keeps this behavior and leaves terminal records on
+disk. Set `reconcile = "clean"` on the executor to automatically clean records that are
+provably terminal with a valid result or provably terminal without a result before the
+same guard runs. Active and uncertain records still block the build; profiles sharing a
+`work_dir` must use the same `reconcile` and `accounting` settings.
+
+`pytask slurm reconcile` classifies every record without changing files for
+`--action report` (the default), or removes safe records with `--action clean` and
+moves them under `work_dir/.reconciled/` with `--action archive`. It uses the same
+evidence as the restart guard:
+
+- **terminal with valid result**: the record/controller/accounting proves the job ended
+  and `result` is a readable `TaskResult`. Safe to clean or archive. Reconciliation
+  never adopts this result into a new build or another task run; it only validates the
+  file type and removes/archives the whole job directory. New task runs execute fresh
+  submissions, and pytask's own skipping rules decide whether a task is up to date.
+- **terminal without result**: the job is definitely terminal (record state, controller,
+  accounting, or a valid allocation `stopped` marker) but has no result. Safe to clean
+  or archive and allow a new run under your policy; check external side effects first.
+- **active**: the controller reports a pending or running job (including array elements
+  represented by compressed pending rows). Protect and block it; cancel explicitly only
+  after ownership/name verification.
+- **uncertain**: the controller is unreachable, the record is missing/purged without
+  accounting evidence, the name does not match (possibly a recycled ID), a record is
+  malformed, a result file is invalid, an array element is missing, or a persistent task
+  has no matching allocation record. Never resubmit or delete automatically; files stay
+  in place with actionable diagnostics.
+
+For persistent allocations, `job.json` tracks the allocation while each task has its
+own `task.json` and result directory. Task classification follows its allocation:
+active or uncertain allocations protect all their task directories; once the allocation
+is provably terminal, task directories with valid results are terminal with result,
+those without a result are terminal without result, and a missing allocation record is
+uncertain.
+
+Recovery procedure during an interruption at any boundary:
+
+1. Run `pytask slurm jobs` (add `--accounting` if available) or `pytask slurm reconcile`
+   to see the classification and diagnostics. A record after creation but before
+   submission has no numeric ID; after submission but before state update it has an ID
+   and name; during monitoring it carries the last observed state; after a result it has
+   a valid result file.
+1. Check active jobs by name and ID above. Wait for them to finish or cancel them after
+   verifying ownership with `pytask slurm cancel ... --dry-run` and `--yes`. Allow time
+   for cancellation to complete.
+1. If the controller purged a record, `accounting = true` lets pytask check historical
+   states by known ID and name, or by unique name and creation time for records without
+   an ID, and by array parent/element identity.
+1. Apply `pytask slurm reconcile --action clean` or `--action archive` only for safe
+   terminal records, or automatically with `reconcile = "clean"`. Uncertain records must
+   be resolved manually: confirm they have stopped before moving their directory outside
+   `work_dir`. Keep files private.
+1. Run pytask again. Tasks can run again even if a previous worker wrote outputs. Check
+   for external side effects before restarting.
 
 ## Diagnose a failed build
 
@@ -243,11 +488,14 @@ terminal failure follows the ordinary failure limit. Each Slurm command runs as 
 subprocess with a configurable timeout, so a slow controller or accounting query cannot
 block the coordinator indefinitely.
 
-The backend requests cancellation when pytask cancels a submitted future. If the worker
-publishes a valid result before cancellation is confirmed, pytask retrieves that late
-result once and removes the job directory instead of discarding it. If the coordinator
-dies or loses controller access, check for surviving jobs before restarting and use
-`scancel JOB_ID` for any unwanted jobs. Builds cannot reattach to earlier jobs.
+The backend requests cancellation when pytask cancels a submitted future. For arrays it
+cancels only the affected element. If the worker publishes a valid result before
+cancellation is confirmed, pytask retrieves that late result once and removes the job
+directory instead of discarding it. Use `pytask slurm cancel` for a whole array or other
+recorded jobs. If the coordinator dies or loses controller access, run
+`pytask slurm reconcile` and inspect surviving jobs before restarting; use
+`pytask slurm cancel JOB_ID --yes` (or `scancel` after verifying ownership) for unwanted
+jobs. Builds cannot reattach to earlier jobs or adopt their results.
 
 ```{warning}
 Use a trusted private shared directory for `work_dir`. Relative paths resolve

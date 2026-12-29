@@ -120,6 +120,7 @@ def pytask_unconfigure(session: Session) -> None:
     for monitor in monitors.values():
         monitor.fail_pending("Slurm coordinator unconfigured")
     session.config.pop("_slurm_checked", None)
+    session.config.pop("_slurm_reconcile", None)
     session.config.pop("_slurm_timeouts", None)
     reset_slurm_client()
     session.config.pop("_environment_manager", None)
@@ -504,6 +505,17 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
     export: list[str] | None = None,
     launcher: list[str] | None = None,
     environment: str | None = None,
+    array_size: int = 1,
+    batch_window: float = 0.05,
+    array_concurrency: int | None = None,
+    max_submissions: int | None = None,
+    submission_window: float = 60.0,
+    min_submission_interval: float = 0.0,
+    max_pending_arrays: int | None = None,
+    allocation: str = "per_task",
+    max_tasks_per_allocation: int | None = None,
+    allocation_idle_timeout: float = 300.0,
+    reconcile: str = "check",
     **job_defaults: object,
 ) -> Executor[OrchestratedBackend]:
     """Bind a named Slurm resource profile to a shared-filesystem worker."""
@@ -542,6 +554,77 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if max_pending is not None and (type(max_pending) is not int or max_pending < 1):
         msg = "Slurm max_pending must be a positive integer."
         raise ValueError(msg)
+    if type(array_size) is not int or array_size < 1:
+        msg = "Slurm array_size must be a positive integer."
+        raise ValueError(msg)
+    if (
+        type(batch_window) not in (float, int)
+        or not isfinite(batch_window)
+        or batch_window < 0
+    ):
+        msg = "Slurm batch_window must be a nonnegative finite number of seconds."
+        raise ValueError(msg)
+    if array_concurrency is not None and (
+        type(array_concurrency) is not int or array_concurrency < 1
+    ):
+        msg = "Slurm array_concurrency must be a positive integer or null."
+        raise ValueError(msg)
+    if array_concurrency is not None and array_size <= 1:
+        msg = "Slurm array_concurrency requires array_size greater than one."
+        raise ValueError(msg)
+    if max_submissions is not None and (
+        type(max_submissions) is not int or max_submissions < 1
+    ):
+        msg = "Slurm max_submissions must be a positive integer or null."
+        raise ValueError(msg)
+    if (
+        type(submission_window) not in (float, int)
+        or not isfinite(submission_window)
+        or submission_window <= 0
+    ):
+        msg = "Slurm submission_window must be a positive finite number of seconds."
+        raise ValueError(msg)
+    if (
+        type(min_submission_interval) not in (float, int)
+        or not isfinite(min_submission_interval)
+        or min_submission_interval < 0
+    ):
+        msg = (
+            "Slurm min_submission_interval must be a nonnegative finite number "
+            "of seconds."
+        )
+        raise ValueError(msg)
+    if max_pending_arrays is not None and (
+        type(max_pending_arrays) is not int or max_pending_arrays < 1
+    ):
+        msg = "Slurm max_pending_arrays must be a positive integer or null."
+        raise ValueError(msg)
+    if max_pending_arrays is not None and array_size <= 1:
+        msg = "Slurm max_pending_arrays requires array_size greater than one."
+        raise ValueError(msg)
+    if allocation not in ("per_task", "persistent"):
+        msg = "Slurm allocation must be 'per_task' or 'persistent'."
+        raise ValueError(msg)
+    if max_tasks_per_allocation is not None and (
+        type(max_tasks_per_allocation) is not int or max_tasks_per_allocation < 1
+    ):
+        msg = "Slurm max_tasks_per_allocation must be a positive integer or null."
+        raise ValueError(msg)
+    if (
+        type(allocation_idle_timeout) not in (float, int)
+        or not isfinite(allocation_idle_timeout)
+        or allocation_idle_timeout <= 0
+    ):
+        msg = (
+            "Slurm allocation_idle_timeout must be a positive finite number of seconds."
+        )
+        raise ValueError(msg)
+    if reconcile not in ("check", "clean"):
+        msg = "Slurm reconcile must be 'check' or 'clean'."
+        raise ValueError(msg)
+    if allocation == "persistent" and array_size > 1:
+        msg = "Slurm array_size cannot be combined with persistent allocations."
+        raise ValueError(msg)
     validate_job_options(job_defaults)
     for value in (export, launcher):
         if value is not None and (
@@ -565,6 +648,7 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
     validate_work_dir(configured_directory)
     directory = configured_directory.resolve()
     checked = session.config.setdefault("_slurm_checked", {})
+    reconciles = session.config.setdefault("_slurm_reconcile", {})
     if directory in checked:
         if checked[directory] != accounting:
             msg = (
@@ -572,10 +656,20 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 f"accounting setting: {checked[directory]} != {accounting}."
             )
             raise ValueError(msg)
+        if reconciles.get(directory, "check") != reconcile:
+            msg = (
+                f"Slurm profiles sharing work_dir {directory!s} must use the same "
+                f"reconcile setting."
+            )
+            raise ValueError(msg)
     else:
         configure_slurm_timeouts(*timeouts)
-        check_previous_jobs(directory, accounting=accounting)
+        if reconcile != "check":
+            check_previous_jobs(directory, accounting=accounting, reconcile=reconcile)
+        else:
+            check_previous_jobs(directory, accounting=accounting)
         checked[directory] = accounting
+        reconciles[directory] = reconcile
     monitors = session.config.setdefault("_slurm_monitors", {})
     monitor_key = (poll_interval, status_interval)
     if monitor_key not in monitors:
@@ -596,6 +690,16 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
         launcher=launcher,
         working_directory=session.config["root"],
         runtime=runtime,
+        array_size=array_size,
+        batch_window=batch_window,
+        array_concurrency=array_concurrency,
+        max_submissions=max_submissions,
+        submission_window=submission_window,
+        min_submission_interval=min_submission_interval,
+        max_pending_arrays=max_pending_arrays,
+        allocation=allocation,
+        max_tasks_per_allocation=max_tasks_per_allocation,
+        allocation_idle_timeout=allocation_idle_timeout,
     )
     return Executor(
         OrchestratedBackend(

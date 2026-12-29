@@ -47,7 +47,9 @@ comparison. Output checks have 0.5 s resolution.
   [Nextflow](https://github.com/nextflow-io/nextflow/blob/master/modules/nextflow/src/main/groovy/nextflow/executor/SlurmExecutor.groovy)
   carries array identity into its executor. Group only ready tasks with identical
   resources and launch settings. Preserve independent futures, cancellation and output
-  paths for each element. The current backend submits individual jobs.
+  paths for each element. The default backend still submits individual jobs; opt-in
+  `array_size`/`batch_window` productionizes the grouping described below, and
+  `allocation = "persistent"` provides allocation reuse separately.
 - [Snakemake](https://github.com/snakemake/snakemake-executor-plugin-slurm/blob/main/snakemake_executor_plugin_slurm/__init__.py)
   checks scheduler tool availability.
   [Parsl](https://github.com/Parsl/parsl/blob/master/parsl/providers/slurm/slurm.py)
@@ -161,8 +163,9 @@ private to the experiment.
 Buffer consecutive admitted tasks with matching priorities and resource requests for up
 to 50 ms from the first task. Flush earlier when full. Submit a single remaining task as
 an ordinary job. Each task keeps its own future, result, cancellation and capacity
-accounting, including while buffered. The installed backend currently submits individual
-jobs only.
+accounting, including while buffered. This experiment led to the opt-in production
+`array_size` and `batch_window` executor options; the default of one job per task is
+unchanged.
 
 ### Experiment
 
@@ -205,6 +208,39 @@ In a live three-element probe, cancelling one running element left its siblings 
 report a task exception and a success independently. In a separate six-element probe a
 cancelled pending element disappeared without a terminal controller or accounting
 record. Only the other five started. The prototype reports `ExecutionStateUnknownError`
-after the grace period in that case. Check the cluster before retrying. Production use
-would also require integrating the backend's pending limits and restart checks for
-individual elements.
+after the grace period in that case. Check the cluster before retrying. The production
+backend now integrates pending limits, element cancellation, array-aware accounting,
+strict array records and restart/reconciliation checks for individual elements.
+
+## Simulated advanced overhead
+
+`experiments/slurm_advanced.py` is a reproducible local comparison for arrays,
+batching, submission throttling and persistent allocation protocol overhead. It uses a
+fake controller, real private payload/result files and no Slurm commands. The throttle
+entry uses a fake clock; the persistent entry simulates an idle worker processing one
+task per wave with four workers. It does not include Slurm queueing, real RPC latency,
+network storage or Python interpreter startup.
+
+```sh
+python -m experiments.slurm_advanced --tasks 64 --array-size 8 --workers 4
+```
+
+Local simulated measurements on Windows with Python 3.12.2, a fake controller and a
+local temporary filesystem. Values are medians of three runs (64 tasks, 64 KiB
+payloads); all runs made the same number of submissions. Times are noisy on local
+filesystems and are not live cluster measurements.
+
+| Mode                   | Submissions / allocations | Submit s | Collect s | Total s (range)  |
+| ---------------------- | ------------------------: | -------: | --------: | ---------------: |
+| Per task               |                   64 jobs |     1.82 |      1.38 | 3.16 (2.98–4.15) |
+| Array (size 8)         |                   8 jobs |     1.21 |      1.38 | 2.59 (2.43–3.10) |
+| Persistent (4 workers) |             4 allocations |        — |         — | 3.22 (3.15–3.24) |
+| Throttle (4 per 10 s)  |                   64 jobs |        — |         — | simulated 150.0 s |
+
+For the throttle entry, the simulated window to admit 64 submissions is 150 seconds
+under 4 submissions per 10 seconds (15 intervals of 10 seconds); limiter wall time was
+under 1 ms. These numbers compare adapter/protocol overhead only. No live cluster
+benchmark was run in this environment; the earlier live prototype numbers above remain
+separate historical measurements. A local subprocess test in
+`tests/test_slurm_persistent.py` executes two successful tasks and one failing task in
+one persistent worker process to verify correctness, not throughput.

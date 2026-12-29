@@ -225,8 +225,8 @@ def _parse_squeue(output: str) -> dict[int | str, SlurmJobInfo]:
     return jobs
 
 
-def _parse_sacct(output: str) -> dict[int, SlurmJobInfo]:
-    jobs = {}
+def _parse_sacct(output: str) -> dict[int | str, SlurmJobInfo]:
+    jobs: dict[int | str, SlurmJobInfo] = {}
     for line in output.splitlines():
         parts = line.split("|", _SACCT_FIELD_COUNT - 1)
         if len(parts) < _SACCT_FIELD_COUNT:
@@ -238,13 +238,25 @@ def _parse_sacct(output: str) -> dict[int, SlurmJobInfo]:
         submit_time = None
         with suppress(ValueError):
             submit_time = datetime.fromisoformat(raw_time).timestamp()
-        try:
-            number = int(raw_id)
-        except ValueError:
+        base, separator, suffix = raw_id.partition("_")
+        if not base.isdecimal():
             continue
+        array_task_id = None
+        if separator:
+            if not suffix.isdecimal():
+                continue
+            array_task_id = int(suffix)
+        number = int(base)
         state = raw_state.split()[0].rstrip("+") if raw_state else ""
         if state:
-            jobs[number] = SlurmJobInfo(name, state, submit_time=submit_time)
+            key: int | str = raw_id if array_task_id is not None else number
+            jobs[key] = SlurmJobInfo(
+                name,
+                state,
+                submit_time=submit_time,
+                array_id=number if array_task_id is not None else None,
+                array_task_id=array_task_id,
+            )
     return jobs
 
 
@@ -386,14 +398,15 @@ class SlurmCLI:
             return {
                 key: row
                 for key, row in _parse_squeue(output).items()
-                if isinstance(key, int) and key in requested
+                if (isinstance(key, int) and key in requested)
+                or (row.array_id is not None and row.array_id in requested)
             }
         return _parse_squeue(output)
 
     def _load_job(self, number: int) -> SlurmJobInfo | None:
         return self._load_jobs(ids=[number]).get(number)
 
-    def _cancel_job(self, number: int) -> None:
+    def _cancel_job(self, number: int | str) -> None:
         self._execute(["scancel", str(number)], timeout=self.cancel_timeout)
 
 
@@ -417,12 +430,12 @@ class _JobAPI:
     def load(self, number: int) -> SlurmJobInfo | None:
         return self._client._load_job(number)  # noqa: SLF001
 
-    def __call__(self, number: int) -> _JobHandle:
+    def __call__(self, number: int | str) -> _JobHandle:
         return _JobHandle(self._client, number)
 
 
 class _JobHandle:
-    def __init__(self, client: SlurmCLI, number: int) -> None:
+    def __init__(self, client: SlurmCLI, number: int | str) -> None:
         self._client = client
         self.number = number
 
@@ -550,7 +563,9 @@ class _AccountingJobsAPI:
     def __init__(self, client: SlurmCLI) -> None:
         self._client = client
 
-    def load(self, job_filter: SlurmJobFilter | None = None) -> dict[int, SlurmJobInfo]:
+    def load(
+        self, job_filter: SlurmJobFilter | None = None
+    ) -> dict[int | str, SlurmJobInfo]:
         """Load accounting rows, chunking large ID or name filters.
 
         Small combined filters are passed to one ``sacct`` query. If either
@@ -562,7 +577,7 @@ class _AccountingJobsAPI:
         start_time = job_filter.start_time if job_filter is not None else None
         if len(ids) <= _QUERY_CHUNK_SIZE and len(names) <= _QUERY_CHUNK_SIZE:
             return self._load_chunk(ids, names, start_time)
-        jobs: dict[int, SlurmJobInfo] = {}
+        jobs: dict[int | str, SlurmJobInfo] = {}
         if ids:
             for start in range(0, len(ids), _QUERY_CHUNK_SIZE):
                 chunk = ids[start : start + _QUERY_CHUNK_SIZE]
@@ -578,7 +593,7 @@ class _AccountingJobsAPI:
         ids: Sequence[int],
         names: Sequence[str],
         start_time: float | None,
-    ) -> dict[int, SlurmJobInfo]:
+    ) -> dict[int | str, SlurmJobInfo]:
         args = [
             "sacct",
             "--noheader",

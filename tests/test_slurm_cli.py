@@ -351,6 +351,40 @@ def test_cli_submit_invalid_response(tmp_path):
         ).submit()
 
 
+def test_cli_accounting_array_elements_and_array_cancel():
+    runner = Runner(
+        "100|COMPLETED|2024-01-01T00:00:00|wave\n"
+        "100_1|COMPLETED|2024-01-01T00:00:00|wave\n"
+        "100_2|FAILED|2024-01-01T00:00:00|wave\n"
+        "100_1.batch|COMPLETED|2024-01-01T00:00:00|wave\n",
+        "",
+    )
+    client = SlurmCLI(runner=runner)
+    rows = client.db.Jobs.load(client.db.JobFilter(ids=[100]))
+    assert rows[100].state == "COMPLETED"
+    assert rows[100].array_id is None
+    assert rows["100_1"].array_id == 100
+    assert rows["100_1"].array_task_id == 1
+    assert rows["100_2"].state == "FAILED"
+    assert "100_1.batch" not in rows
+    client.Job("100_2").cancel()
+    assert runner.calls[-1][0] == ["scancel", "100_2"]
+
+
+def test_cli_missing_id_fallback_keeps_array_rows():
+    failure = SimpleNamespace(
+        returncode=1,
+        stdout="",
+        stderr="slurm_load_jobs error: Invalid job id specified",
+    )
+    fallback = "12|12|N/A|RUNNING|None|job\n123_1|123|1|RUNNING|None|wave\n"
+    runner = Runner(failure, fallback)
+    client = SlurmCLI(runner=runner, user="tester")
+    rows = client.Jobs.load(ids=[12, 123])
+    assert set(rows) == {12, "123_1"}
+    assert rows["123_1"].array_id == 123
+
+
 def test_cli_accounting_query():
     runner = Runner(
         "123|COMPLETED|2024-01-01T00:00:00|job-a\n"

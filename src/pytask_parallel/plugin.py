@@ -8,6 +8,7 @@ from pytask import hookimpl
 
 from pytask_parallel import build
 from pytask_parallel import config
+from pytask_parallel import slurm_commands
 
 if TYPE_CHECKING:
     from pluggy import PluginManager
@@ -18,3 +19,4 @@ def pytask_add_hooks(pm: PluginManager) -> None:
     """Register plugins."""
     pm.register(build)
     pm.register(config)
+    pm.register(slurm_commands)

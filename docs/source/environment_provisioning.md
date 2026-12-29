@@ -188,12 +188,6 @@ preparation layers are added by their owning executor integrations.
 Apptainer/Singularity images are a separate experimental provider described above and do
 not share the uv/Pixi provider adapters.
 
-platform; shared-filesystem directory environments are the default. Executors
-opting into provisioning consume the same pure `RuntimeHandle` / `Activation`
-contract; remote host preparation layers are added by their owning executor
-integrations.
-
-
 ## Managing environments with `pytask env`
 
 The `pytask env` command group loads project configuration from `pyproject.toml`
@@ -263,23 +257,22 @@ same resources through `RuntimeHandle.pin()` or `RuntimeManager.acquire_lease()`
 Preparation and snapshot creation hold per-item `env-<key>` / `source-<digest>` locks.
 Lease reads, writes, ownership-checked updates, releases and stale reaping are
 serialized under the store guard so concurrent refreshes cannot resurrect or remove
-another owner's record. Cleanup takes an exclusive store cleanup lock, reaps leases
-only after their TTL expires
-(using same-host PID liveness plus process-start tokens to detect PID reuse), and then
-re-checks leases, locks and each candidate under a non-blocking per-item lock. A
-candidate whose status, size or modification time changed between scanning and locking
-is skipped as recently recreated; locked, leased, recently active or currently
-referenced entries are never removed. Stale lease/lock reaping failures are reported as
-still active rather than removed. Cleanup only deletes paths inside the store layout;
-direct symlinks under `envs/` or `sources/` and entries with invalid names are rejected
-or skipped. Temporary scratch cleanup and tool-cache cleanup are skipped while active
-leases or preparation locks exist; cache recency uses the newest modification time in
-the cache tree. Stale locks and leases are removed only after their age thresholds, and
-entries whose owner PID and start token match a live same-host process remain protected.
-Cleanup cannot make an environment or snapshot referenced by a future job safe after it
-has already been deleted, so jobs must acquire their lease before cleanup can run; the
-TTL/recent-activity window is not a substitute for a long-lived lease. Tool caches are
-only removed when `--cache` (or `include_cache=True`) is explicitly enabled, because
-they can be shared by concurrent preparations. The public API lives in
-`pytask_parallel.environments.management` and is re-exported from
-`pytask_parallel.environments`.
+another owner's record. Cleanup takes an exclusive store cleanup lock, reaps leases only
+after their TTL expires (using same-host PID liveness plus process-start tokens to
+detect PID reuse), and then re-checks leases, locks and each candidate under a
+non-blocking per-item lock. A candidate whose status, size or modification time changed
+between scanning and locking is skipped as recently recreated; locked, leased, recently
+active or currently referenced entries are never removed. Stale lease/lock reaping
+failures are reported as still active rather than removed. Cleanup only deletes paths
+inside the store layout; direct symlinks under `envs/` or `sources/` and entries with
+invalid names are rejected or skipped. Temporary scratch cleanup and tool-cache cleanup
+are skipped while active leases or preparation locks exist; cache recency uses the
+newest modification time in the cache tree. Stale locks and leases are removed only
+after their age thresholds, and entries whose owner PID and start token match a live
+same-host process remain protected. Cleanup cannot make an environment or snapshot
+referenced by a future job safe after it has already been deleted, so jobs must acquire
+their lease before cleanup can run; the TTL/recent-activity window is not a substitute
+for a long-lived lease. Tool caches are only removed when `--cache` (or
+`include_cache=True`) is explicitly enabled, because they can be shared by concurrent
+preparations. The public API lives in `pytask_parallel.environments.management` and is
+re-exported from `pytask_parallel.environments`.

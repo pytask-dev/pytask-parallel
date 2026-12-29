@@ -34,6 +34,7 @@ PUBLIC_KEY_RE = re.compile(
     r"[A-Za-z0-9+/=]+(?: [^\r\n]*)?$"
 )
 WORKSPACE_MARKER = ".pytask-wsl-ssh-workspace"
+WORKSPACE_MARKER_TEXT = "owned by pytask local infrastructure fixture\n"
 
 
 class ControlError(RuntimeError):
@@ -454,8 +455,15 @@ def cmd_up(args: argparse.Namespace) -> int:
     workspace.mkdir(parents=True, exist_ok=True)
     os.chmod(workspace, 0o700)
     marker = workspace / WORKSPACE_MARKER
-    if not marker.exists() and (workspace_created or not any(workspace.iterdir())):
-        _atomic_write(marker, "owned by pytask local infrastructure fixture\n", 0o600)
+    if marker.exists() or marker.is_symlink():
+        if not _valid_workspace_marker(workspace):
+            msg = (
+                f"Workspace {workspace} contains an unrecognized fixture marker; "
+                "refusing to adopt it."
+            )
+            raise ControlError(msg)
+    elif workspace_created or not any(workspace.iterdir()):
+        _atomic_write(marker, WORKSPACE_MARKER_TEXT, 0o600)
 
     client_key = _validate_public_key(args.client_public_key)
     _stop_server(state_dir)
@@ -605,6 +613,20 @@ def cmd_down(args: argparse.Namespace) -> int:
     return 0
 
 
+def _valid_workspace_marker(workspace: Path) -> bool:
+    marker = workspace / WORKSPACE_MARKER
+    try:
+        info = marker.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return False
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and info.st_uid != geteuid():
+            return False
+        return marker.read_text(encoding="utf-8") == WORKSPACE_MARKER_TEXT
+    except OSError:
+        return False
+
+
 def _safe_remove_dir(path: Path, *, min_parts: int, forbidden: list[Path]) -> bool:
     try:
         resolved = path.resolve()
@@ -626,8 +648,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).expanduser()
     result = _stop_server(state_dir) if state_dir.exists() else {"stopped": False}
     removed_workspace = False
-    workspace_marker = workspace / WORKSPACE_MARKER
-    if workspace_marker.is_file():
+    if _valid_workspace_marker(workspace):
         removed_workspace = _safe_remove_dir(
             workspace,
             min_parts=4,

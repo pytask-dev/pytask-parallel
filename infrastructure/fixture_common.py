@@ -52,6 +52,10 @@ class FixtureError(RuntimeError):
     """Raised when a fixture lifecycle operation fails."""
 
 
+class FatalFixtureError(FixtureError):
+    """A non-retryable fixture failure that should abort polling immediately."""
+
+
 @dataclass(frozen=True)
 class CommandResult:
     """Result of a bounded subprocess invocation."""
@@ -288,6 +292,8 @@ def poll_until(
     while True:
         try:
             value = predicate()
+        except FatalFixtureError:
+            raise
         except FixtureError as exc:
             last_error = exc
             value = None

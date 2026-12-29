@@ -139,6 +139,14 @@ async def _pump(
                     await wait_closed()
 
 
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+
+
 async def _handle_process(
     process: asyncssh.SSHServerProcess,
     *,
@@ -171,7 +179,7 @@ async def _handle_process(
     stdout = proc.stdout
     stderr = proc.stderr
     if proc.stdin is None or stdout is None or stderr is None:
-        proc.kill()
+        _kill_process_group(proc)
         msg = "failed to create SSH command pipes"
         raise RuntimeError(msg)
     stdin_task = asyncio.create_task(
@@ -183,8 +191,7 @@ async def _handle_process(
         returncode = await proc.wait()
         await asyncio.gather(stdout_task, stderr_task)
     except asyncio.CancelledError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
+        _kill_process_group(proc)
         raise
     finally:
         if not stdin_task.done():

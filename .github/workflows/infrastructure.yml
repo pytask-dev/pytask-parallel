@@ -73,7 +73,8 @@ jobs:
         env:
           PYTASK_LIVE_SLURM: '1'
         run: >-
-          uv run --group test pytest -q tests -m live -p no:cacheprovider
+          uv run --group test pytest -q tests/test_infrastructure -m live
+          -p no:cacheprovider
 
       - name: Run feature Slurm live tests inside login container
         timeout-minutes: 15
@@ -103,21 +104,14 @@ jobs:
           docker exec "$login" bash -lc '
             set -euo pipefail
             cd /shared/pytask-feature-live
-            uv venv /tmp/pytask-feature-live-venv --python 3.12
-            uv pip install --python /tmp/pytask-feature-live-venv/bin/python \
-              hatchling hatch-vcs setuptools-scm \
-              "pytask @ git+https://github.com/pytask-dev/pytask.git@9e57dc9c673d9598fb8fa9cea5b2bc68f178e69c"
-            SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 uv pip install \
-              --python /tmp/pytask-feature-live-venv/bin/python --no-deps --no-build-isolation -e .
-            uv pip install --python /tmp/pytask-feature-live-venv/bin/python \
-              --no-deps click click-default-group cloudpickle loky msgspec optree \
-              packaging pluggy rich typing-extensions universal-pathlib pytest tomli_w
+            export SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0
+            uv sync --group test --python /usr/bin/python3
             export PYTASK_LIVE_SLURM=1
             export PYTASK_LIVE_SLURM_SHARED_PATH=/shared
             export PYTASK_LIVE_SLURM_PARTITION=debug
-            /tmp/pytask-feature-live-venv/bin/python -m pytest -o addopts= -q \
-              tests -m live -p no:cacheprovider
-          '
+            .venv/bin/python -m pytest -o addopts= -q "$@" \
+              -m live -p no:cacheprovider
+          ' bash "${feature_tests[@]}"
 
       - name: Collect fixture logs on failure
         if: failure()

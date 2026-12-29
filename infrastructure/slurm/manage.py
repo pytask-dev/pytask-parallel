@@ -18,6 +18,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from infrastructure.fixture_common import FatalFixtureError
 from infrastructure.fixture_common import FixtureError
 from infrastructure.fixture_common import atomic_write_text
 from infrastructure.fixture_common import ensure_private_dir
@@ -399,7 +400,7 @@ def _wait_ready(port: int, timeout: float) -> dict[str, Any]:
                     + "; ".join(fatal)
                     + f"\nRecent logs:\n{logs}"
                 )
-                raise FixtureError(msg)
+                raise FatalFixtureError(msg)
         healthy, output, states = _ssh_probe(port, timeout=10.0)
         last_probe = output
         if healthy:
@@ -658,6 +659,23 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         ],
         timeout=20,
     )
+    cleanup_queries = (
+        ("containers", containers),
+        ("volumes", volumes),
+        ("networks", networks),
+    )
+    failed_queries = [
+        f"{name}: {result.stderr.strip() or result.stdout.strip()}"
+        for name, result in cleanup_queries
+        if result.returncode != 0
+    ]
+    if failed_queries:
+        msg = (
+            f"Cannot verify Slurm fixture cleanup leftovers for project "
+            f"{_project()}: {'; '.join(failed_queries)}. Local credentials were kept "
+            "so cleanup can be retried."
+        )
+        raise FixtureError(msg)
     leftover = [
         line.strip()
         for text in (containers.stdout, volumes.stdout, networks.stdout)

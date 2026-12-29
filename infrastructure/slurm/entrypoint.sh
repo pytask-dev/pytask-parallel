@@ -163,8 +163,6 @@ install_login_credentials() {
 
     install -d -m 0700 -o pytask -g pytask /home/pytask/.ssh
     install -m 0600 -o pytask -g pytask "${src}/authorized_keys" /home/pytask/.ssh/authorized_keys
-    install -d -m 0700 -o root -g root /root/.ssh
-    install -m 0600 -o root -g root "${src}/authorized_keys" /root/.ssh/authorized_keys
     install -d -m 0755 -o root -g root /run/sshd
 }
 

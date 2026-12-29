@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from infrastructure.fixture_common import FatalFixtureError
 from infrastructure.fixture_common import FixtureError
 from infrastructure.fixture_common import format_env_exports
 from infrastructure.fixture_common import known_hosts_entry
@@ -113,6 +114,17 @@ def test_poll_until_success_and_bounded_timeout() -> None:
 
     with pytest.raises(FixtureError, match="Timed out"):
         poll_until(never, timeout=0.05, interval=0.01, description="nothing")
+
+    calls = {"count": 0}
+
+    def fatal() -> None:
+        calls["count"] += 1
+        msg = "container failed"
+        raise FatalFixtureError(msg)
+
+    with pytest.raises(FatalFixtureError, match="container failed"):
+        poll_until(fatal, timeout=5.0, interval=0.01)
+    assert calls["count"] == 1
 
 
 def test_load_live_env_disabled_returns_none() -> None:
@@ -223,6 +235,21 @@ def test_wsl_control_validation_and_safe_remove(tmp_path: Path) -> None:
     assert target.exists()
     assert module._safe_remove_dir(target, min_parts=2, forbidden=[Path("/")]) is True
     assert not target.exists()
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    marker = workspace / module.WORKSPACE_MARKER
+    marker.write_text("foreign content", encoding="utf-8")
+    assert module._valid_workspace_marker(workspace) is False
+    marker.write_text(module.WORKSPACE_MARKER_TEXT, encoding="utf-8")
+    assert module._valid_workspace_marker(workspace) is True
+    marker.unlink()
+    try:
+        marker.symlink_to(tmp_path / "other")
+    except OSError:
+        pass
+    else:
+        assert module._valid_workspace_marker(workspace) is False
 
 
 def test_parse_versions_from_live_probe_fixture() -> None:

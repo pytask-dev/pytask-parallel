@@ -1,16 +1,18 @@
 """Reuse persistent pytask worker sessions inside long-lived worker processes.
 
-This module is the shared worker-side session adapter for every executor. Core
-``pytask.WorkerSession`` owns synchronization, setup failures and teardown; this
-module only keeps the worker-local cache keyed by runtime and worker policy.
-Executors own worker process lifetime and explicitly close these sessions at
-shutdown or after a cached setup failure.
+Core ``pytask.WorkerSession`` owns synchronization, setup failures and teardown.
+Owned workers create an explicit :class:`PersistentSessions` registry with
+:func:`owned_sessions`; only deserialized distributed callables fall back to a
+worker-side module registry because they have no driver process object to attach
+the cache to. Executors own process lifetime and close their registry explicitly.
 """
 
 from __future__ import annotations
 
 import atexit
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import fields
 from threading import RLock
 from typing import TYPE_CHECKING
@@ -18,6 +20,8 @@ from typing import TYPE_CHECKING
 from pytask_parallel.environments.types import digest_json
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from pytask import PTask
     from pytask import TaskResult
     from pytask import TaskWorker
@@ -25,8 +29,108 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_SESSIONS: dict[tuple[str, str], WorkerSession] = {}
-_LOCK = RLock()
+
+class PersistentSessions:
+    """Worker-local cache of persistent sessions keyed by runtime and policy."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[tuple[str, str], WorkerSession] = {}
+        self._lock = RLock()
+
+    def get_session(self, worker: TaskWorker, runtime_id: str) -> WorkerSession:
+        """Return a live session for the runtime and policy, replacing closing ones."""
+        key = worker_session_key(worker, runtime_id)
+        with self._lock:
+            session = self._sessions.get(key)
+            if session is None or session.closing:
+                session = worker.session()
+                self._sessions[key] = session
+            return session
+
+    def discard(self, key: tuple[str, str], session: WorkerSession) -> None:
+        """Forget the session only when it is still the cached value for the key."""
+        with self._lock:
+            if self._sessions.get(key) is session:
+                self._sessions.pop(key, None)
+
+    def run_task(self, worker: TaskWorker, runtime_id: str, task: PTask) -> TaskResult:
+        """Run one synchronous task in this registry's cached session."""
+        key = worker_session_key(worker, runtime_id)
+        while True:
+            session = self.get_session(worker, runtime_id)
+            try:
+                return session.run(task)
+            except RuntimeError as error:
+                if not _is_unusable_session_error(error) or not session.closing:
+                    raise
+                self.discard(key, session)
+
+    async def run_task_async(
+        self, worker: TaskWorker, runtime_id: str, task: PTask
+    ) -> TaskResult:
+        """Run one asynchronous task in this registry's cached session."""
+        key = worker_session_key(worker, runtime_id)
+        while True:
+            session = self.get_session(worker, runtime_id)
+            try:
+                return await session.run_async(task)
+            except RuntimeError as error:
+                if not _is_unusable_session_error(error) or not session.closing:
+                    raise
+                self.discard(key, session)
+
+    def needs_restart(self, worker: TaskWorker, runtime_id: str) -> bool:
+        """Return whether the cached session failed setup or is closing."""
+        key = worker_session_key(worker, runtime_id)
+        with self._lock:
+            session = self._sessions.get(key)
+        if session is None:
+            return False
+        return session.closing or session.setup_error is not None
+
+    def close(
+        self, runtime_id: str | None = None, *, worker: TaskWorker | None = None
+    ) -> list[BaseException]:
+        """Close matching sessions and return every teardown failure."""
+        policy = worker_policy_key(worker) if worker is not None else None
+        with self._lock:
+            keys = [
+                key
+                for key in self._sessions
+                if (runtime_id is None or key[0] == runtime_id)
+                and (policy is None or key[1] == policy)
+            ]
+            sessions = [self._sessions.pop(key) for key in keys]
+        errors: list[BaseException] = []
+        for session in sessions:
+            try:
+                session.close()
+            except BaseException as error:
+                errors.append(error)
+                logger.exception("Failed to close a pytask worker session.")
+        return errors
+
+
+_DESERIALIZED_SESSIONS = PersistentSessions()
+_ACTIVE_SESSIONS: ContextVar[PersistentSessions | None] = ContextVar(
+    "pytask_parallel_worker_sessions", default=None
+)
+
+
+def current_sessions() -> PersistentSessions:
+    """Return the explicit worker registry or the deserialized-callable registry."""
+    return _ACTIVE_SESSIONS.get() or _DESERIALIZED_SESSIONS
+
+
+@contextmanager
+def owned_sessions() -> Generator[PersistentSessions, None, None]:
+    """Own a fresh session registry for one worker process."""
+    sessions = PersistentSessions()
+    token = _ACTIVE_SESSIONS.set(sessions)
+    try:
+        yield sessions
+    finally:
+        _ACTIVE_SESSIONS.reset(token)
 
 
 def worker_policy_key(worker: TaskWorker) -> str:
@@ -45,65 +149,30 @@ def worker_session_key(worker: TaskWorker, runtime_id: str) -> tuple[str, str]:
     return runtime_id, worker_policy_key(worker)
 
 
-def _get_session(worker: TaskWorker, runtime_id: str) -> WorkerSession:
-    key = worker_session_key(worker, runtime_id)
-    with _LOCK:
-        session = _SESSIONS.get(key)
-        if session is None or session.closing:
-            session = worker.session()
-            _SESSIONS[key] = session
-        return session
-
-
-def get_worker_session(worker: TaskWorker, runtime_id: str) -> WorkerSession:
-    """Return a lazy persistent session for this runtime and worker policy."""
-    return _get_session(worker, runtime_id)
-
-
 def _is_unusable_session_error(error: RuntimeError) -> bool:
     return "closed WorkerSession" in str(error)
 
 
+def get_worker_session(worker: TaskWorker, runtime_id: str) -> WorkerSession:
+    """Return a lazy persistent session for this runtime and worker policy."""
+    return current_sessions().get_session(worker, runtime_id)
+
+
 def run_persistent_task(worker: TaskWorker, runtime_id: str, task: PTask) -> TaskResult:
-    """Run a synchronous task in the cached persistent worker session."""
-    key = worker_session_key(worker, runtime_id)
-    while True:
-        session = _get_session(worker, runtime_id)
-        try:
-            return session.run(task)
-        except RuntimeError as error:
-            if not _is_unusable_session_error(error) or not session.closing:
-                raise
-            with _LOCK:
-                if _SESSIONS.get(key) is session:
-                    _SESSIONS.pop(key, None)
+    """Run a synchronous task in the current registry's persistent session."""
+    return current_sessions().run_task(worker, runtime_id, task)
 
 
 async def run_persistent_task_async(
     worker: TaskWorker, runtime_id: str, task: PTask
 ) -> TaskResult:
-    """Run an async worker task in the cached persistent worker session."""
-    key = worker_session_key(worker, runtime_id)
-    while True:
-        session = _get_session(worker, runtime_id)
-        try:
-            return await session.run_async(task)
-        except RuntimeError as error:
-            if not _is_unusable_session_error(error) or not session.closing:
-                raise
-            with _LOCK:
-                if _SESSIONS.get(key) is session:
-                    _SESSIONS.pop(key, None)
+    """Run an async task in the current registry's persistent session."""
+    return await current_sessions().run_task_async(worker, runtime_id, task)
 
 
 def persistent_session_needs_restart(worker: TaskWorker, runtime_id: str) -> bool:
     """Return whether the cached session failed setup or was closed."""
-    key = worker_session_key(worker, runtime_id)
-    with _LOCK:
-        session = _SESSIONS.get(key)
-    if session is None:
-        return False
-    return session.closing or session.setup_error is not None
+    return current_sessions().needs_restart(worker, runtime_id)
 
 
 def validate_worker_session_api() -> None:
@@ -140,33 +209,12 @@ def validate_worker_session_api() -> None:
 def close_worker_sessions(
     runtime_id: str | None = None, *, worker: TaskWorker | None = None
 ) -> list[BaseException]:
-    """Close matching cached sessions and return every teardown failure.
-
-    Errors are logged per session so worker shutdown continues and other
-    sessions are still closed. Callers that want to surface failures can act on
-    the returned list.
-    """
-    policy = worker_policy_key(worker) if worker is not None else None
-    with _LOCK:
-        keys = [
-            key
-            for key in _SESSIONS
-            if (runtime_id is None or key[0] == runtime_id)
-            and (policy is None or key[1] == policy)
-        ]
-        sessions = [_SESSIONS.pop(key) for key in keys]
-    errors: list[BaseException] = []
-    for session in sessions:
-        try:
-            session.close()
-        except BaseException as error:
-            errors.append(error)
-            logger.exception("Failed to close a pytask worker session.")
-    return errors
+    """Close matching sessions in the current registry and return every error."""
+    return current_sessions().close(runtime_id, worker=worker)
 
 
 def _close_at_exit() -> None:
-    close_worker_sessions()
+    _DESERIALIZED_SESSIONS.close()
 
 
 atexit.register(_close_at_exit)

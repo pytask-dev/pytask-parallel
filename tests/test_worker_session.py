@@ -20,6 +20,7 @@ from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.serialization import serialize_argument
 from pytask_parallel.workers.session import close_worker_sessions
 from pytask_parallel.workers.session import get_worker_session
+from pytask_parallel.workers.session import owned_sessions
 from pytask_parallel.workers.session import persistent_session_needs_restart
 from pytask_parallel.workers.session import run_persistent_task
 from pytask_parallel.workers.session import run_persistent_task_async
@@ -310,6 +311,26 @@ def test_cancelled_async_waiter_releases_contended_session_lock(monkeypatch):
 
     asyncio.run(scenario())
     assert len([event for event in plugin.events if event[0] == "setup"]) == 1
+
+
+def test_explicit_owned_worker_registry_is_isolated_from_deserialized_cache(
+    monkeypatch,
+):
+    plugin = RecordingPlugin()
+    install_plugin(monkeypatch, plugin)
+    worker = TaskWorker()
+    assert run_persistent_task(worker, "runtime", make_task("default")).exc_info is None
+    with owned_sessions() as sessions:
+        assert (
+            run_persistent_task(worker, "runtime", make_task("owned")).exc_info is None
+        )
+        assert len(plugin.sessions) == 2
+        assert sessions.close(runtime_id="runtime") == []
+        assert plugin.sessions[0].closed is False
+        assert plugin.sessions[1].closed is True
+    assert close_worker_sessions(runtime_id="runtime") == []
+    assert plugin.sessions[0].closed is True
+    assert len([event for event in plugin.events if event[0] == "teardown"]) == 2
 
 
 def test_persistent_session_restarts_after_selective_close(monkeypatch):

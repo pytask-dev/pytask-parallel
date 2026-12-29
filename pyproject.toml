@@ -10,6 +10,7 @@ readme.file = "README.md"
 license.text = "MIT"
 authors = [ { name = "Tobias Raabe", email = "raabe@posteo.de" } ]
 requires-python = ">=3.11"
+<<<<<<< HEAD
 classifiers = [
   "Development Status :: 4 - Beta",
   "License :: OSI Approved :: MIT License",
@@ -20,6 +21,15 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
   "Programming Language :: Python :: 3.15",
+=======
+dependencies = [
+    "click>=8.1.8,!=8.2.0",
+    "cloudpickle",
+    "loky",
+    "pluggy>=1.0.0",
+    "pytask>=0.7.2",
+    "rich",
+>>>>>>> 8568f82 (build: pin consolidated core revision)
 ]
 dynamic = [ "version" ]
 dependencies = [
@@ -80,7 +90,7 @@ build.targets.wheel.only-packages = true
 
 [tool.uv]
 # Development only. Set the released pytask minimum and remove this pin before publishing.
-sources.pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "01fe7f60fd6756125efd1f96a0da9b89af7a1ee2" }
+sources.pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "4c53d1dca990299e7c4fe778864928712e3f188f" }
 
 [tool.ruff]
 fix = true

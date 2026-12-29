@@ -1,8 +1,9 @@
 # Slurm experiments
 
-The experiment drivers use `pytask_parallel.slurm_cli.SlurmCLI` and the Slurm CLI. Run the
-following commands in an environment containing this checkout and the pinned pytask. The local benchmark uses a fake controller, writes payloads to temporary storage
-and never submits a job.
+The experiment drivers use `pytask_parallel.slurm_cli.SlurmCLI` and the Slurm CLI. Run
+the following commands in an environment containing this checkout and the pinned pytask.
+The local benchmark uses a fake controller, writes payloads to temporary storage and
+never submits a job.
 
 ```sh
 python -m experiments.slurm_local
@@ -33,11 +34,10 @@ python -m experiments.slurm_benchmark --jobs 8
 ```
 
 In the earlier PySlurm prototype on a single Slurm 24.11.5 node with PySlurm 24.11.0,
-individual submissions took 13.9 ms
-and all outputs appeared within 3.52 s. The array took 1.7 ms to submit and 11.51 s for
-all outputs. The array had a two-element concurrency limit and the individual jobs used
-the site default. This is a submission experiment, not a controlled throughput
-comparison. Output checks have 0.5 s resolution.
+individual submissions took 13.9 ms and all outputs appeared within 3.52 s. The array
+took 1.7 ms to submit and 11.51 s for all outputs. The array had a two-element
+concurrency limit and the individual jobs used the site default. This is a submission
+experiment, not a controlled throughput comparison. Output checks have 0.5 s resolution.
 
 ## Implications for pytask
 
@@ -196,8 +196,9 @@ The simulated controller tests in `tests/test_slurm_arrays.py` separately exerci
 engine dispatch, including dependencies, generated tasks and boundaries between
 priorities and resource requests. Slurm controls the actual start order.
 
-The array experiment uses one-based indices. Track the array ID and index together. Pending elements can share a compressed controller row,
-and numeric job IDs need not follow index order.
+The array experiment uses one-based indices. Track the array ID and index together.
+Pending elements can share a compressed controller row, and numeric job IDs need not
+follow index order.
 
 In a live three-element probe, cancelling one running element left its siblings free to
 report a task exception and a success independently. In a separate six-element probe a

@@ -12,9 +12,9 @@ long-running processes, check that `sinfo` shows your partition and that you can
 a job. Load your site's Slurm environment first.
 
 The backend runs the Slurm command-line tools `sbatch`, `squeue`, `sacct`, and `scancel`
-as subprocesses on the submission host. Ensure they are on `PATH` and that the submitting
-user can use them. No Python bindings are required. `sacct` is optional and only needed
-with `accounting = true`.
+as subprocesses on the submission host. Ensure they are on `PATH` and that the
+submitting user can use them. No Python bindings are required. `sacct` is optional and
+only needed with `accounting = true`.
 
 ```console
 sbatch --version
@@ -60,9 +60,9 @@ def task_job(produces=Path("job.txt")):
     produces.write_text(os.environ["SLURM_JOB_ID"])
 ```
 
-Run `pytask` from the project directory without `-n` or `--parallel-backend`. Batch
-jobs start in the project root. Check `job.txt` for the job ID. A second run should skip
-the unchanged task.
+Run `pytask` from the project directory without `-n` or `--parallel-backend`. Batch jobs
+start in the project root. Check `job.txt` for the job ID. A second run should skip the
+unchanged task.
 
 ## Choose resources
 
@@ -96,9 +96,9 @@ from pytask import mark, task
 def task_fit(): ...
 ```
 
-The worker receives the requested CPU count in `SLURM_CPUS_PER_TASK`, or `1` when no
-CPU request is set. For GPU jobs use a suitable partition and add `"gpus": 1` to the
-task request. Configure the following optional settings directly on the executor.
+The worker receives the requested CPU count in `SLURM_CPUS_PER_TASK`, or `1` when no CPU
+request is set. For GPU jobs use a suitable partition and add `"gpus": 1` to the task
+request. Configure the following optional settings directly on the executor.
 
 - `max_pending = 2` starts with room for two submissions. At each scheduling decision
   the executor can admit up to two jobs beyond those observed running, still respecting
@@ -142,8 +142,8 @@ cat .pytask/slurm/*/job.json
 Before calling Slurm, pytask writes the task name, a unique job name, a creation time
 and the state `SUBMITTING`. After Slurm replies, pytask adds the job ID and updates the
 state and pending reason as it polls. A failure to create the initial record prevents
-submission. If a later update fails, pytask logs the ID and continues tracking the job in
-memory.
+submission. If a later update fails, pytask logs the ID and continues tracking the job
+in memory.
 
 If a record stays at `SUBMITTING` after a crash or network error, the job may already be
 running. Search for the exact name from the record before retrying.
@@ -200,10 +200,10 @@ submission fails after the request may have reached the controller, the job may 
 be queued. If controller access or a missing job's status remains unresolved past
 `result_timeout` and no result is available, a worker may still be writing files. In
 either uncertain case pytask stops submitting tasks across all executors, even below
-`--max-failures`. Check the recorded name or job ID before retrying. A confirmed terminal
-failure follows the ordinary failure limit. Each Slurm command runs as a subprocess
-with a 30 second timeout, so a slow controller or accounting query cannot block the
-coordinator indefinitely.
+`--max-failures`. Check the recorded name or job ID before retrying. A confirmed
+terminal failure follows the ordinary failure limit. Each Slurm command runs as a
+subprocess with a 30 second timeout, so a slow controller or accounting query cannot
+block the coordinator indefinitely.
 
 The backend requests cancellation when pytask cancels a submitted future. If the
 coordinator dies or loses controller access, check for surviving jobs before restarting

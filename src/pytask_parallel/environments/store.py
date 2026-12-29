@@ -265,9 +265,7 @@ def _held_lock_heartbeat(
     def beat() -> None:
         while not stop.wait(interval):
             with suppress(OSError):
-                _atomic_write_text(
-                    lock_dir / _HEARTBEAT_FILE, f"{time.time():.6f}\n"
-                )
+                _atomic_write_text(lock_dir / _HEARTBEAT_FILE, f"{time.time():.6f}\n")
 
     thread = threading.Thread(
         target=beat, name=f"pytask-lock-heartbeat-{key}", daemon=True

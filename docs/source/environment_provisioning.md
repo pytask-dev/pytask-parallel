@@ -76,10 +76,9 @@ environment; no additional packages are installed afterward.
    manifest fields, selection, host target platform, Python, runtime versions and image
    identity - not the source code. Each build checks lock freshness once per requested
    environment, including cache hits. Valid cache hits skip installation. Container
-   mounts are chosen at activation so a reused image sees the current snapshot. A
-   live lock refreshes a heartbeat and is never stolen, even if preparation takes
-   longer than the lock timeout; ownerless or expired locks are reaped after a short
-   grace period.
+   mounts are chosen at activation so a reused image sees the current snapshot. A live
+   lock refreshes a heartbeat and is never stolen, even if preparation takes longer than
+   the lock timeout; ownerless or expired locks are reaped after a short grace period.
 1. **Activation** is pure data: interpreter/container command prefix, environment
    variable delta, `PYTHONPATH` and `source_map`. It never invokes `uv`, `pixi`,
    `conda`, `pip` or `apptainer pull` on compute nodes.

@@ -139,6 +139,7 @@ async def _handle_process(
     workspace: Path,
     bin_dir: Path,
 ) -> None:
+    process.channel.set_encoding(None)
     command = process.command
     if command is None:
         command = "/bin/bash -l"
@@ -156,7 +157,7 @@ async def _handle_process(
             start_new_session=True,
         )
     except OSError as exc:
-        process.stderr.write(f"failed to start command: {exc}\n")
+        process.stderr.write(f"failed to start command: {exc}\n".encode())
         process.exit(127)
         return
 
@@ -164,10 +165,10 @@ async def _handle_process(
         _pump(process.stdin, proc.stdin, to_bytes=True, close_on_eof=True)
     )
     stdout_task = asyncio.create_task(
-        _pump(proc.stdout, process.stdout, to_bytes=False)
+        _pump(proc.stdout, process.stdout, to_bytes=True)
     )
     stderr_task = asyncio.create_task(
-        _pump(proc.stderr, process.stderr, to_bytes=False)
+        _pump(proc.stderr, process.stderr, to_bytes=True)
     )
     try:
         returncode = await proc.wait()
@@ -212,7 +213,7 @@ async def _main(args: argparse.Namespace) -> None:
         except Exception:
             LOG.exception("SSH session handler failed")
             with contextlib.suppress(Exception):
-                process.stderr.write("internal SSH fixture error\n")
+                process.stderr.write(b"internal SSH fixture error\n")
                 process.exit(1)
 
     server = await asyncssh.create_server(

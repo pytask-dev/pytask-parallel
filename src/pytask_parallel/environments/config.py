@@ -77,14 +77,19 @@ def _string_tuple(value: object, field: str) -> tuple[str, ...]:
     return cast("tuple[str, ...]", tuple(value))
 
 
+def expand_configured_path(value: str, root: Path) -> Path:
+    """Expand user and environment variables and anchor relative paths at root."""
+    expanded = Path(os.path.expandvars(Path(value).expanduser()))
+    return expanded if expanded.is_absolute() else root / expanded
+
+
 def _resolve_store(value: object, root: Path) -> Path:
     if value is None:
         return root / ".pytask" / "store"
     if not isinstance(value, str) or not value:
         msg = "Environment store must be a nonempty path string."
         raise TypeError(msg)
-    expanded = Path(os.path.expandvars(Path(value).expanduser()))
-    path = expanded if expanded.is_absolute() else root / expanded
+    path = expand_configured_path(value, root)
     resolved_root = root.resolve()
     lexical = Path(os.path.normpath(path))
     try:

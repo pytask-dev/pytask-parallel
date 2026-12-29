@@ -360,3 +360,38 @@ def test_store_cannot_equal_project_root(tmp_path):
         )
         with pytest.raises(ValueError, match="dedicated subdirectory"):
             configure_environments(config)
+
+
+def test_nested_deployment_policy_selection_and_fallback(tmp_path):
+    write_uv(tmp_path)
+    config = {
+        "root": tmp_path,
+        "_named_executors": {
+            "nested": {
+                "type": "dask",
+                "deployment": {"type": "ssh"},
+                "work_dir": "nested-scratch",
+            },
+            "fallback": {
+                "type": "dask",
+                "deployment": {"type": "local"},
+            },
+            "malformed": {
+                "type": "dask",
+                "deployment": "ssh",
+            },
+        },
+    }
+    register_environment_support(
+        config, "dask", default="existing", work_dir_option="work_dir"
+    )
+    register_environment_support(
+        config, "dask:ssh", default="auto", work_dir_option="work_dir"
+    )
+    configure_environments(config)
+    named = config["_named_executors"]
+    assert named["nested"]["environment"] == "auto"
+    assert "environment" not in named["fallback"]
+    assert "environment" not in named["malformed"]
+    assert "nested-scratch" in config["_workspace_spec"].exclude
+    assert "nested-scratch/**" in config["_workspace_spec"].exclude

@@ -47,7 +47,9 @@ process. A worker can accept repeated invocations for the same runtime. Start a 
 interpreter when the environment or snapshot changes because Python caches imported
 modules. Only initialize processes owned by the executor.
 
-`WorkerInvocation` checks the runtime identity and calls pytask's `TaskWorker.run`.
+`WorkerInvocation` checks the runtime identity and calls pytask's short-lived
+`TaskWorker.run` or, for `persistent=True`, the shared persistent session runner
+(`run_persistent_task`, which reuses or closes worker sessions as needed).
 Direct tasks arrive as serialized bytes. For a staged payload, the transport
 materializes inputs and calls the same execution function before collecting products.
 Both paths remap failure frames before serializing results. The process worker publishes

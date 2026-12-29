@@ -5,6 +5,7 @@ import logging
 from typing import TYPE_CHECKING
 from typing import Any
 
+import cloudpickle
 import pytest
 from _pytask import pluginmanager
 from pytask import PathNode
@@ -198,6 +199,8 @@ def test_worker_invocation_persistent_direct_and_staged(
     monkeypatch.setattr(bootstrap_module, "_active", bootstrap)
     worker = TaskWorker()
     invocation = WorkerInvocation(worker, bootstrap.runtime_id, persistent=persistent)
+    invocation = cloudpickle.loads(cloudpickle.dumps(invocation))
+    assert invocation.persistent is persistent
     output = tmp_path / "output.txt"
     source = tmp_path / "input.txt"
     source.write_text("input", encoding="utf-8")

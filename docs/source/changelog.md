@@ -15,7 +15,7 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   side effects during validation. ({issue}`246`)
 - Add a shared worker session/invocation adapter over pytask's `WorkerSession` for
   persistent workers, with explicit owned-worker registries and deserialized-callable
-  fallback semantics instead of branch-specific session copies.
+  fallback semantics instead of branch-specific session copies. ({pull}`251`)
 
 ## 0.6.0 - 2026-12-26
 

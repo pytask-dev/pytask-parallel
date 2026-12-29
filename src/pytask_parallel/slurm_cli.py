@@ -11,6 +11,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -351,7 +352,7 @@ class JobSubmitDescription:
         self.script = str(kwargs.pop("script", ""))
         self.working_directory = str(kwargs.pop("working_directory", ""))
         self.standard_output = str(kwargs.pop("standard_output", ""))
-        environment = kwargs.pop("environment", None)
+        environment = cast("Mapping[str, str] | None", kwargs.pop("environment", None))
         self.environment = dict(environment) if environment is not None else None
         self.is_requeueable = bool(kwargs.pop("is_requeueable", True))
         self.options = dict(kwargs)

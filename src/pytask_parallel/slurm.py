@@ -46,6 +46,7 @@ from pytask_parallel.workers.serialization import write_invocation
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     from pytask import PTask
     from pytask import TaskWorker
@@ -208,7 +209,7 @@ def _remove_directory(directory: Path) -> None:
 
 def _record_created_at(record: dict[str, Any], path: Path) -> float:
     created = record.get("created_at")
-    if type(created) in (int, float):
+    if type(created) is int or type(created) is float:
         return float(created)
     try:
         return path.stat().st_mtime
@@ -399,7 +400,7 @@ def _history_names(
 
 
 def _history(
-    records: list[tuple[int | None, str, float | None]],
+    records: Sequence[tuple[int | None, str, float | None]],
 ) -> tuple[dict[tuple[int | None, str], str], Exception | None]:
     """Match ID or unique name and time to avoid stale accounting records."""
     if not records:
@@ -807,9 +808,10 @@ class SlurmMonitor:
                 else:
                     states[key] = None
             missing = [
-                (meta[key][0], meta[key][1], None)
+                (number, name, None)
                 for key in active
-                if states[key] is None and meta[key][2] and meta[key][1] is not None
+                for number, name, accounting in (meta[key],)
+                if states[key] is None and accounting and name is not None
             ]
             history, accounting_error = _history(missing)
             if accounting_error is not None:
@@ -1021,7 +1023,7 @@ class SlurmBackend:
             raise ValueError(msg)
         return {key: os.environ[key] for key in self.export}
 
-    def submit(self, task: PTask, argument: PTask) -> Future[TaskResult]:
+    def submit(self, task: PTask, argument: PTask) -> SlurmJob:
         """Serialize before submission so compute nodes never read partial input."""
         environment = self._environment()
         publish = (

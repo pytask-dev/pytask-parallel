@@ -418,6 +418,7 @@ def test_unconfigure_stops_monitor_threads(tmp_path, monkeypatch):
     session = Mock(config={"root": tmp_path})
     executor = create_slurm_executor(session, worker=Mock(), poll_interval=0.02)
     backend = executor.backend.worker_backend
+    assert isinstance(backend, slurm.SlurmBackend)
     backend.initialize()
     monitor = backend.monitor
     assert monitor.thread.is_alive()
@@ -435,6 +436,7 @@ def test_unconfigure_settles_pending_jobs_before_runner_shutdown(tmp_path, monke
     monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
     session = Mock(config={"root": tmp_path})
     executor = create_slurm_executor(session, worker=TaskWorker(), poll_interval=0.02)
+    assert isinstance(executor.backend.worker_backend, slurm.SlurmBackend)
     monitor = executor.backend.worker_backend.monitor
     future = executor.submit(
         Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
@@ -1028,6 +1030,7 @@ def test_submit_uses_project_root_as_working_directory(tmp_path):
     session = Mock(config={"root": root})
     executor = create_slurm_executor(session, worker=TaskWorker(), work_dir="jobs")
     backend = executor.backend.worker_backend
+    assert isinstance(backend, slurm.SlurmBackend)
     backend.directory.mkdir(parents=True)
     seen = {}
     client = backend.monitor.client = Mock()
@@ -1188,7 +1191,7 @@ def test_running_job_wakes_scheduler(tmp_path, monkeypatch):
 
 def test_only_notify_on_running_transition(tmp_path):
     job = SlurmJob(Mock(), 7, tmp_path)
-    running_ids: set[int] = set()
+    running_ids: set[int | str] = set()
     job.running_ids = running_ids
     snapshots = []
     job.notify_capacity_changed = lambda: snapshots.append(running_ids.copy())

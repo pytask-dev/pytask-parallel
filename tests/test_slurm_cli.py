@@ -50,7 +50,9 @@ def test_cli_load_jobs_and_cancel():
     assert "--user=tester" in args
     assert kwargs["timeout"] == 5
 
-    assert client.Job.load(34).name == "job-b"
+    job = client.Job.load(34)
+    assert job is not None
+    assert job.name == "job-b"
     assert runner.calls[1][0][-1] == "--jobs=34"
     assert "--user=tester" not in runner.calls[1][0]
     client.Job(34).cancel()

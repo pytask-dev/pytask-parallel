@@ -37,6 +37,33 @@ _OPTION_FLAGS = {
 class SlurmCommandError(RuntimeError):
     """A Slurm command failed or timed out."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        timed_out: bool = False,
+        returncode: int | None = None,
+        missing_command: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.timed_out = timed_out
+        self.returncode = returncode
+        self.missing_command = missing_command
+
+
+class SlurmSubmissionError(SlurmCommandError):
+    """The submission command definitely did not queue a job."""
+
+
+_AMBIGUOUS_SUBMIT_ERRORS = (
+    "socket",
+    "connection",
+    "timed out",
+    "unable to contact",
+    "send/recv",
+    "slurm_load",
+)
+
 
 def _is_missing_job_error(error: Exception) -> bool:
     return "invalid job id" in str(error).casefold()
@@ -177,10 +204,10 @@ class SlurmCLI:
             msg = (
                 f"Slurm command timed out after {command_timeout}s: {' '.join(command)}"
             )
-            raise SlurmCommandError(msg) from error
+            raise SlurmCommandError(msg, timed_out=True) from error
         except OSError as error:
             msg = f"Cannot execute Slurm command {command[0]!r}: {error}"
-            raise SlurmCommandError(msg) from error
+            raise SlurmCommandError(msg, missing_command=True) from error
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or "").strip()
             msg = (
@@ -189,7 +216,7 @@ class SlurmCLI:
             )
             if detail:
                 msg += f": {detail}"
-            raise SlurmCommandError(msg)
+            raise SlurmCommandError(msg, returncode=completed.returncode)
         return completed.stdout or ""
 
     def _load_jobs(
@@ -347,7 +374,18 @@ class JobSubmitDescription:
             if value is not None:
                 args.append(f"{_OPTION_FLAGS[key]}={value}")
         args.append(str(self.script_path))
-        output = self.client._execute(args, env=self.environment)  # noqa: SLF001
+        try:
+            output = self.client._execute(args, env=self.environment)  # noqa: SLF001
+        except SlurmCommandError as error:
+            text = str(error).casefold()
+            definite = error.missing_command or (
+                error.returncode is not None
+                and error.returncode > 0
+                and not any(marker in text for marker in _AMBIGUOUS_SUBMIT_ERRORS)
+            )
+            if definite:
+                raise SlurmSubmissionError(str(error)) from error
+            raise
         for line in output.splitlines():
             token = line.strip()
             if not token:

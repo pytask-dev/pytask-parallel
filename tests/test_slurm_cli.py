@@ -7,6 +7,7 @@ import pytest
 
 from pytask_parallel.slurm_cli import SlurmCLI
 from pytask_parallel.slurm_cli import SlurmCommandError
+from pytask_parallel.slurm_cli import SlurmSubmissionError
 
 
 class Runner:
@@ -142,6 +143,41 @@ def test_cli_submit_description(tmp_path):
     assert args[-1] == str(tmp_path / "job.sh")
     assert kwargs["env"] == {"PATH": "/bin"}
     assert kwargs["timeout"] == 4
+
+
+def test_cli_submit_failure_classification(tmp_path):
+    rejected = SimpleNamespace(
+        returncode=1, stdout="", stderr="sbatch: error: Invalid partition"
+    )
+    client = SlurmCLI(runner=Runner(rejected))
+    with pytest.raises(SlurmSubmissionError, match="Invalid partition"):
+        client.JobSubmitDescription(
+            name="example",
+            script="#!/bin/sh\n",
+            working_directory=str(tmp_path),
+            standard_output=str(tmp_path / "job.log"),
+        ).submit()
+    network = SimpleNamespace(
+        returncode=1, stdout="", stderr="Socket timed out on send/recv operation"
+    )
+    client = SlurmCLI(runner=Runner(network))
+    with pytest.raises(SlurmCommandError) as caught:
+        client.JobSubmitDescription(
+            name="example",
+            script="#!/bin/sh\n",
+            working_directory=str(tmp_path),
+            standard_output=str(tmp_path / "job.log"),
+        ).submit()
+    assert not isinstance(caught.value, SlurmSubmissionError)
+    missing = FileNotFoundError("sbatch")
+    client = SlurmCLI(runner=Runner(missing))
+    with pytest.raises(SlurmSubmissionError, match="sbatch"):
+        client.JobSubmitDescription(
+            name="example",
+            script="#!/bin/sh\n",
+            working_directory=str(tmp_path),
+            standard_output=str(tmp_path / "job.log"),
+        ).submit()
 
 
 def test_cli_submit_invalid_response(tmp_path):

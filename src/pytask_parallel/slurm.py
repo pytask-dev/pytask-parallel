@@ -35,6 +35,7 @@ from pytask import get_task_resources
 
 from pytask_parallel.slurm_cli import SlurmCLI
 from pytask_parallel.slurm_cli import SlurmDatabase
+from pytask_parallel.slurm_cli import SlurmSubmissionError
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
@@ -891,8 +892,8 @@ class SlurmBackend:
                 raise
             try:
                 number = description.submit()
-            except (TypeError, ValueError):
-                # Local option validation failed before sbatch was called.
+            except (TypeError, ValueError, SlurmSubmissionError):
+                # Submission failed before a job could be queued.
                 shutil.rmtree(directory, ignore_errors=True)
                 raise
             except Exception as error:

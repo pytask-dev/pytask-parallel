@@ -30,6 +30,7 @@ from pytask_parallel import adapters
 from pytask_parallel import slurm
 from pytask_parallel.adapters import create_slurm_executor
 from pytask_parallel.slurm import SlurmJob
+from pytask_parallel.slurm_cli import SlurmSubmissionError
 
 
 class FakeRPCError(RuntimeError):
@@ -947,6 +948,20 @@ def test_local_submission_error_removes_payload(tmp_path, monkeypatch):
     fake.Jobs.load.return_value = {}
     monkeypatch.setattr(slurm, "_get_slurm_client", lambda: fake)
     slurm.check_previous_jobs(tmp_path, accounting=False)
+    backend.shutdown()
+
+
+def test_rejected_submission_error_removes_payload(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    client.JobSubmitDescription.return_value.submit.side_effect = SlurmSubmissionError(
+        "Invalid partition"
+    )
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    with pytest.raises(SlurmSubmissionError, match="Invalid partition"):
+        backend.submit(task, task)
+    assert not list(tmp_path.iterdir())
     backend.shutdown()
 
 

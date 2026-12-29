@@ -33,11 +33,11 @@ and cancel outstanding jobs before repeating.
 python -m experiments.slurm_benchmark --jobs 8
 ```
 
-In an earlier prototype on a single Slurm 24.11.5 node, individual submissions took
-13.9 ms and all outputs appeared within 3.52 s. The array took 1.7 ms to submit and
-11.51 s for all outputs. The array had a two-element concurrency limit and the
-individual jobs used the site default. This is a submission experiment, not a
-controlled throughput comparison. Output checks have 0.5 s resolution.
+In an earlier prototype on a single Slurm 24.11.5 node, individual submissions took 13.9
+ms and all outputs appeared within 3.52 s. The array took 1.7 ms to submit and 11.51 s
+for all outputs. The array had a two-element concurrency limit and the individual jobs
+used the site default. This is a submission experiment, not a controlled throughput
+comparison. Output checks have 0.5 s resolution.
 
 ## Implications for pytask
 
@@ -122,8 +122,8 @@ across three Slurm profiles. Give each profile its own work directory, two slots
 one-second polling interval. Request two CPUs in the profile and override that request
 to one CPU on each task. Check the allocated CPU count in accounting and check
 `SLURM_CPUS_PER_TASK` inside the worker. On the test node, the earlier controller
-bindings requested the correct CPU count but left that variable unset, while
-`sbatch -c` supplied it. The adapter now passes the resolved request explicitly.
+bindings requested the correct CPU count but left that variable unset, while `sbatch -c`
+supplied it. The adapter now passes the resolved request explicitly.
 
 Repeat the build in one coordinator process using fresh project directories. For each
 build, require twelve distinct job IDs, no remaining successful job directories and no

@@ -9,8 +9,8 @@ from threading import enumerate as threads
 from unittest.mock import Mock
 
 import pytest
+from pytask import Config
 from pytask import ExitCode
-from pytask import LegacyConfigDict
 from pytask import PythonNode
 from pytask import TaskWithoutPath
 from pytask import build
@@ -145,7 +145,7 @@ async def task_good(produces=Path("result")):
     session = build(paths=tmp_path, experimental=OPT, parallel_backend="asyncio")
     assert session.exit_code == ExitCode.FAILED
     config = session.config
-    assert isinstance(config, LegacyConfigDict)
+    assert isinstance(config, Config)
     state = config.get_plugin_state("parallel")
     assert state.n_workers == 100
     assert state.parallel_backend == "asyncio"

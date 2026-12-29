@@ -10,8 +10,8 @@ from dataclasses import FrozenInstanceError
 
 import cloudpickle
 import pytest
+from pytask import Config
 from pytask import ExitCode
-from pytask import LegacyConfigDict
 from pytask import PytaskWarning
 from pytask import build
 from pytask import cli
@@ -29,9 +29,9 @@ def _auto_worker_count() -> int:
     return max((os.cpu_count() or 1) - 1, 1)
 
 
-def _config(session) -> LegacyConfigDict:
+def _config(session) -> Config:
     config = session.config
-    assert isinstance(config, LegacyConfigDict)
+    assert isinstance(config, Config)
     return config
 
 
@@ -595,6 +595,35 @@ def test_config_validate_valid_parallel_settings_without_backend_init(
     result = runner.invoke(cli, ["config", "validate", "--no-config", *overrides])
     assert result.exit_code == ExitCode.OK, result.output
     assert "OK: no configuration file found" in result.output
+
+
+def test_config_validate_named_executors_without_runtime_registration(
+    tmp_path, runner, monkeypatch
+):
+    def forbidden(*_args, **_kwargs):
+        msg = "Backend registration must not run during validation."
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(type(registry), "get_parallel_backend", forbidden)
+    monkeypatch.setattr(type(registry), "reset", forbidden)
+    monkeypatch.setattr("pytask_parallel.adapters.register_executors", forbidden)
+    monkeypatch.setattr("pytask_parallel.transports.configure_transports", forbidden)
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        textwrap.dedent(
+            """
+            [tool.pytask.experimental]
+            execution-engine = true
+            [tool.pytask.executors.compute]
+            type = "dask"
+            address = "tcp://scheduler:8786"
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(cli, ["config", "validate", "-c", str(path)])
+    assert result.exit_code == ExitCode.OK, result.output
 
 
 def test_config_validate_rejects_unknown_nonexperimental_backend(runner):

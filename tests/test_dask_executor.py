@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 from distributed import Client
 from distributed import LocalCluster
+from pytask import Config
 from pytask import ExitCode
 from pytask import Session
 from pytask import TaskWithoutPath
@@ -34,7 +35,7 @@ def noop():
 
 @pytest.mark.parametrize("route", ["address", "current", "instance", "direct"])
 def test_external(tmp_path, cluster, route):
-    session = Session(config={"root": tmp_path})
+    session = Session(config=Config({"root": tmp_path}))
     with Client(cluster, set_as_default=False) as client:
         with client.as_current():
             options: dict[str, Any] = (
@@ -95,7 +96,7 @@ def task_compute(produces=Path("result")):
 
 
 def test_no_implicit_discovery(tmp_path, cluster):
-    session = Session(config={"root": tmp_path})
+    session = Session(config=Config({"root": tmp_path}))
     with Client(cluster) as existing:
         executor = create_dask_executor(session, worker=TaskWorker(), n_workers=1)
         assert executor.backend.transport is None
@@ -109,7 +110,9 @@ def test_missing_current(tmp_path, monkeypatch):
     monkeypatch.setattr(Client, "current", Mock(side_effect=ValueError))
     with pytest.raises(ValueError, match="No current"):
         create_dask_executor(
-            Session(config={"root": tmp_path}), worker=TaskWorker(), client="current"
+            Session(config=Config({"root": tmp_path})),
+            worker=TaskWorker(),
+            client="current",
         )
 
 
@@ -120,7 +123,7 @@ def test_missing_current(tmp_path, monkeypatch):
 def test_bad_options(tmp_path, options):
     with pytest.raises((ValueError, TypeError), match="Dask"):
         create_dask_executor(
-            Session(config={"root": tmp_path}), worker=TaskWorker(), **options
+            Session(config=Config({"root": tmp_path})), worker=TaskWorker(), **options
         )
 
 
@@ -158,7 +161,7 @@ def test_cancel_direct_without_workers(tmp_path):
         LocalCluster(n_workers=0, processes=False, dashboard_address=None) as empty,
         Client(empty, set_as_default=False) as client,
     ):
-        session = Session(config={"root": tmp_path})
+        session = Session(config=Config({"root": tmp_path}))
         with pytest.raises(ValueError, match="Remove n_workers"):
             create_dask_executor(
                 session, worker=TaskWorker(), client=client, n_workers=1
@@ -183,7 +186,7 @@ def test_cleanup_after_client_failure(tmp_path, monkeypatch):
     cluster = Mock()
     monkeypatch.setattr("distributed.LocalCluster", Mock(return_value=cluster))
     monkeypatch.setattr("distributed.Client", Mock(side_effect=ConnectionError))
-    session = Session(config={"root": tmp_path})
+    session = Session(config=Config({"root": tmp_path}))
     executor = create_dask_executor(session, worker=TaskWorker(), n_workers=1)
     try:
         with pytest.raises(ConnectionError):

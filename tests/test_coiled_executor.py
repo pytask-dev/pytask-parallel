@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 from pytask import CaptureMethod
+from pytask import Config
 from pytask import ExitCode
 from pytask import Session
 from pytask import TaskWithoutPath
@@ -36,7 +37,7 @@ def task_b():
 def test_capacity(tmp_path, workers, slots, monkeypatch):
     factory = Mock()
     monkeypatch.setattr(coiled, "function", factory)
-    session = Session(config={"root": tmp_path})
+    session = Session(config=Config({"root": tmp_path}))
     executor = create_coiled_executor(session, worker=TaskWorker(), n_workers=workers)
     other = create_coiled_executor(session, worker=TaskWorker())
     assert isinstance(executor.backend, OrchestratedBackend)
@@ -54,7 +55,9 @@ def test_capacity(tmp_path, workers, slots, monkeypatch):
 def test_invalid(tmp_path, workers):
     with pytest.raises(ValueError, match="n_workers"):
         create_coiled_executor(
-            Session(config={"root": tmp_path}), worker=TaskWorker(), n_workers=workers
+            Session(config=Config({"root": tmp_path})),
+            worker=TaskWorker(),
+            n_workers=workers,
         )
 
 
@@ -152,7 +155,7 @@ def task_one(): pass
 @pytest.mark.parametrize("transport", [None, "direct"])
 def test_real_function_with_local_client(tmp_path, monkeypatch, transport):
     cls = type(coiled.function()(task_a))
-    session = Session(config={"root": tmp_path})
+    session = Session(config=Config({"root": tmp_path}))
     with (
         distributed.LocalCluster(
             n_workers=1, threads_per_worker=1, processes=False, dashboard_address=None
@@ -176,7 +179,7 @@ def test_real_function_with_local_client(tmp_path, monkeypatch, transport):
 
 
 def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
-    session = Session(config={"root": tmp_path})
+    session = Session(config=Config({"root": tmp_path}))
     function = Mock(spec=["submit", "client"])
     function.submit.side_effect = ConnectionError
     factory = Mock(return_value=Mock(return_value=function))
@@ -215,7 +218,7 @@ def test_failed_submission_leaves_lifecycle_to_coiled(tmp_path, monkeypatch):
     ],
 )
 def test_worker_isolation(tmp_path, options, exclusive):
-    session = Session(config={"root": tmp_path})
+    session = Session(config=Config({"root": tmp_path}))
     executor = create_coiled_executor(session, worker=TaskWorker(), **options)
     assert isinstance(executor.backend.worker_backend, CoiledBackend)
     assert isinstance(executor.backend.worker_backend.func, partial)
@@ -240,7 +243,7 @@ def test_coiled_thread_capture(tmp_path, monkeypatch):
         compute("second", "first")
 
     cls = type(coiled.function()(task_a))
-    session = Session(config={"root": tmp_path})
+    session = Session(config=Config({"root": tmp_path}))
     with (
         distributed.LocalCluster(
             n_workers=1, threads_per_worker=2, processes=False, dashboard_address=None

@@ -9,8 +9,8 @@ from unittest.mock import Mock
 import pytest
 from _pytask.logging import LiveLogHandler
 from distributed import Client
+from pytask import Config
 from pytask import ExitCode
-from pytask import LegacyConfigDict
 from pytask import TaskOutcome
 from pytask import build
 from pytask import cli
@@ -45,7 +45,7 @@ def test_experimental_parallel_build(tmp_path, backend):
     assert [r.outcome for r in session.execution_reports] == [TaskOutcome.SUCCESS] * 2
     assert "_parallel_executor" not in session.config
     config = session.config
-    assert isinstance(config, LegacyConfigDict)
+    assert isinstance(config, Config)
     state = config.get_plugin_state("parallel")
     expected_backend = (
         backend.value if isinstance(backend, ParallelBackend) else backend

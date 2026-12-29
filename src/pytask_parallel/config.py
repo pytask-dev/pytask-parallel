@@ -9,11 +9,10 @@ from typing import cast
 
 import click
 from pytask import CliOption
+from pytask import Config
 from pytask import ConfigSchema
 from pytask import EnumChoice
-from pytask import LegacyConfigDict
 from pytask import OptionKey
-from pytask import PluginConfigView
 from pytask import hookimpl
 from pytask import is_experimental_execution
 
@@ -92,7 +91,7 @@ def pytask_config_schema(schema: ConfigSchema) -> None:
     """Register typed configuration options for pytask-parallel."""
     plugin_schema = schema.for_plugin(NAMESPACE)
     plugin_schema.add_option(
-        "n_workers",
+        N_WORKERS_KEY,
         default=None,
         type=(int, str),
         converter=_convert_worker_count,
@@ -109,7 +108,7 @@ def pytask_config_schema(schema: ConfigSchema) -> None:
         ),
     )
     plugin_schema.add_option(
-        "backend",
+        BACKEND_KEY,
         default=None,
         type=(ParallelBackend, str),
         converter=_convert_backend,
@@ -137,8 +136,8 @@ class ParallelState:
 
 def get_parallel_state(config: object) -> ParallelState:
     """Return the effective parallel state stored on a session configuration."""
-    if isinstance(config, LegacyConfigDict):
-        state = config.get_plugin_state("parallel")
+    if isinstance(config, Config):
+        state = config.get_plugin_state(NAMESPACE, None)
         if isinstance(state, ParallelState):
             return state
     msg = "Parallel runtime state is unavailable for this configuration."
@@ -146,7 +145,7 @@ def get_parallel_state(config: object) -> ParallelState:
 
 
 @hookimpl
-def pytask_validate_config(config: LegacyConfigDict) -> None:
+def pytask_validate_config(config: Config) -> None:
     """Validate parallel settings without initializing backends."""
     view = config.for_plugin(NAMESPACE)
     workers = view.get_value(N_WORKERS_KEY)
@@ -168,49 +167,40 @@ def pytask_validate_config(config: LegacyConfigDict) -> None:
 
 
 @hookimpl
-def pytask_parse_config(config: LegacyConfigDict) -> None:
+def pytask_parse_config(config: Config) -> None:
     """Parse the configuration."""
     __tracebackhide__ = True
 
     view = config.for_plugin(NAMESPACE)
-    workers = view.get_value(N_WORKERS_KEY)
-    backend = view.get_value(BACKEND_KEY)
-    named = _runtime_named_executors(config)
-    effective_backend = ParallelBackend.NONE if backend is None else backend
-    if is_experimental_execution(config):
-        state = _configure_experimental(
-            config, workers=workers, backend=effective_backend, named=named
-        )
-    else:
-        state = _resolve_nonexperimental_state(
-            workers=workers, backend=effective_backend
-        )
+    state = _resolve_parallel_state(
+        workers=view.get_value(N_WORKERS_KEY),
+        backend=view.get_value(BACKEND_KEY),
+        experimental=is_experimental_execution(config),
+    )
     view.set_state(state)
+    _register_runtime_config(config, state, named=_runtime_named_executors(config))
 
 
 @hookimpl(trylast=True)
-def pytask_post_parse(config: LegacyConfigDict) -> None:
+def pytask_post_parse(config: Config) -> None:
     """Register the parallel backend if debugging is not enabled."""
     view = config.for_plugin(NAMESPACE)
-    try:
-        stored_state = view.get_state()
-    except KeyError:
-        stored_state = None
-    if isinstance(stored_state, ParallelState):
-        state = stored_state
-    else:
-        state = _derive_state(config, view)
+    state = view.get_state(None)
+    if not isinstance(state, ParallelState):
+        msg = "Parallel runtime state is unavailable for this configuration."
+        raise RuntimeError(msg)  # noqa: TRY004
     if state.experimental:
         # A fresh worker may still be importing transport during plugin discovery.
         from pytask_parallel import adapters  # noqa: PLC0415
         from pytask_parallel.transports import configure_transports  # noqa: PLC0415
 
-        if isinstance(config.get("_named_executors"), Mapping):
+        named = config.get_value("_named_executors", None)
+        if isinstance(named, Mapping):
             configure_transports(config)
         adapters.register_executors(config)
         config["pm"].register(adapters)
         if config["pdb"] or config["trace"]:
-            if config.get("_named_executors"):
+            if named:
                 msg = "Use standalone sequential execution for interactive debugging."
                 raise ValueError(msg)
             config["executor"] = "sequential"
@@ -238,17 +228,17 @@ def pytask_post_parse(config: LegacyConfigDict) -> None:
     config["pm"].register(logging)
 
 
-def _configured_named_executors(config: LegacyConfigDict) -> Mapping[str, object]:
-    named = config.get("_named_executors")
+def _configured_named_executors(config: Config) -> Mapping[str, object]:
+    named = config.get_value("_named_executors", None)
     if named is None:
-        named = config.get("executors", {})
+        named = config.get_value("executors", {})
     if isinstance(named, Mapping):
         return cast("Mapping[str, object]", named)
     return {}
 
 
-def _runtime_named_executors(config: LegacyConfigDict) -> Mapping[str, object] | None:
-    named = config.get("_named_executors")
+def _runtime_named_executors(config: Config) -> Mapping[str, object] | None:
+    named = config.get_value("_named_executors", None)
     if isinstance(named, Mapping):
         return cast("Mapping[str, object]", named)
     return None
@@ -313,19 +303,43 @@ def _normalize_instances(named: Mapping[str, object]) -> dict[str, object]:
     return result
 
 
-def _resolve_nonexperimental_state(
+def _resolve_parallel_state(
     *,
     workers: int | str | None,
-    backend: ParallelBackend | str,
+    backend: ParallelBackend | str | None,
+    experimental: bool,
 ) -> ParallelState:
-    if isinstance(backend, ParallelBackend):
-        resolved_backend = backend
+    """Resolve the effective worker count and backend without side effects."""
+    effective = ParallelBackend.NONE if backend is None else backend
+    if experimental:
+        backend_name = (
+            effective.value if isinstance(effective, ParallelBackend) else effective
+        )
+        if backend_name == "asyncio":
+            count = 100 if workers in (None, "auto") else worker_count(workers)
+            return ParallelState(
+                n_workers=count,
+                parallel_backend="asyncio",
+                experimental=True,
+            )
+        if workers is None:
+            workers = 1 if backend_name == "none" else "auto"
+        if backend_name == "none" and workers not in (1, "1"):
+            backend_name = "loky"
+        return ParallelState(
+            n_workers=worker_count(workers),
+            parallel_backend=backend_name,
+            experimental=True,
+        )
+
+    if isinstance(effective, ParallelBackend):
+        resolved_backend = effective
     else:
         try:
-            resolved_backend = ParallelBackend(backend)
+            resolved_backend = ParallelBackend(effective)
         except ValueError:
-            _validate_nonexperimental_backend(backend)
-            msg = f"Invalid parallel backend {backend!r}."
+            _validate_nonexperimental_backend(effective)
+            msg = f"Invalid parallel backend {effective!r}."
             raise ValueError(msg) from None
     resolved_workers = worker_count(1 if workers is None else workers)
     # If more than one worker is used, and no backend is set, use loky.
@@ -338,67 +352,24 @@ def _resolve_nonexperimental_state(
     )
 
 
-def _configure_experimental(
-    config: LegacyConfigDict,
+def _register_runtime_config(
+    config: Config,
+    state: ParallelState,
     *,
-    workers: int | str | None,
-    backend: ParallelBackend | str,
     named: Mapping[str, object] | None,
-) -> ParallelState:
-    if isinstance(backend, ParallelBackend):
-        backend = backend.value
-    if backend == "asyncio":
-        count = 100 if workers in (None, "auto") else worker_count(workers)
+) -> None:
+    """Apply experimental executor settings without resolving state again."""
+    if not state.experimental:
+        return
+    if state.parallel_backend == "asyncio":
         config["default_executor"] = "default"
         config["default_async_executor"] = "asyncio"
         config["_named_executors"] = {
             "default": {"type": "threads", "n_workers": 1},
-            "asyncio": {"type": "asyncio", "n_workers": count},
+            "asyncio": {"type": "asyncio", "n_workers": state.n_workers},
         }
-        return ParallelState(
-            n_workers=count,
-            parallel_backend="asyncio",
-            experimental=True,
-        )
-    if workers is None:
-        workers = 1 if backend == "none" else "auto"
-    if backend == "none" and workers not in (1, "1"):
-        backend = "loky"
-    resolved_workers = worker_count(workers)
-    if backend != "none":
-        config["executor"] = backend
+        return
+    if state.parallel_backend != "none":
+        config["executor"] = state.parallel_backend
     if named is not None:
         config["_named_executors"] = _normalize_instances(named)
-    return ParallelState(
-        n_workers=resolved_workers,
-        parallel_backend=backend,
-        experimental=True,
-    )
-
-
-def _derive_state(config: LegacyConfigDict, view: PluginConfigView) -> ParallelState:
-    workers = view.get_value(N_WORKERS_KEY)
-    backend = view.get_value(BACKEND_KEY)
-    effective_backend = ParallelBackend.NONE if backend is None else backend
-    if not is_experimental_execution(config):
-        return _resolve_nonexperimental_state(
-            workers=workers, backend=effective_backend
-        )
-    if isinstance(effective_backend, ParallelBackend):
-        effective_backend = effective_backend.value
-    if effective_backend == "asyncio":
-        count = 100 if workers in (None, "auto") else worker_count(workers)
-        return ParallelState(
-            n_workers=count,
-            parallel_backend="asyncio",
-            experimental=True,
-        )
-    if workers is None:
-        workers = 1 if effective_backend == "none" else "auto"
-    if effective_backend == "none" and workers not in (1, "1"):
-        effective_backend = "loky"
-    return ParallelState(
-        n_workers=worker_count(workers),
-        parallel_backend=effective_backend,
-        experimental=True,
-    )

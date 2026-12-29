@@ -11,13 +11,14 @@ with the experimental execution engine. On a submission host where your site per
 long-running processes, check that `sinfo` shows your partition and that you can submit
 a job. Load your site's Slurm environment first.
 
-Install [PySlurm](https://github.com/PySlurm/pyslurm) on the submission host. Match its
-major and minor version to `sinfo --version`. Building the bindings requires the
-matching Slurm headers and shared libraries. For Slurm 24.11, for example, use a 24.11.x
-build of PySlurm. Verify access from the Python environment you use for pytask.
+The backend runs the Slurm command-line tools `sbatch`, `squeue`, `sacct`, and `scancel`
+as subprocesses on the submission host. Ensure they are on `PATH` and that the submitting
+user can use them. No Python bindings are required. `sacct` is optional and only needed
+with `accounting = true`.
 
 ```console
-python -c "import pyslurm; print(len(pyslurm.Jobs.load()))"
+sbatch --version
+squeue --user="$USER"
 ```
 
 Compute nodes must see the same absolute paths for the Python interpreter, project,
@@ -72,14 +73,14 @@ the unchanged task.
   `default_resources` for per-job CPU, GPU and memory defaults.
 - `poll_interval` defaults to ten seconds and must be at least 0.001 seconds. Executors
   with the same interval share one controller query per poll within a build. That query
-  is a cluster-wide `pyslurm.Jobs.load()` snapshot of visible jobs, so respect your
-  site's polling guidelines and use a larger interval on shared clusters. Once Slurm
-  confirms completion, the monitor checks only the result file for that job.
+  runs `squeue` filtered to the submitting user, so respect your site's polling
+  guidelines and use a larger interval on shared clusters. Once Slurm confirms
+  completion, the monitor checks only the result file for that job.
 - `result_timeout` allows 300 seconds by default for a completed or missing job's result
   to appear, or for controller access to recover. After that grace period a job without
   a result fails as unknown instead of being checked indefinitely. It does not limit
-  queue time, runtime, or a hung synchronous PySlurm call; RPC calls have no per-call
-  timeout. Use `time_limit` to bound runtime.
+  queue time, runtime, or time spent in a controller command; each Slurm command runs in
+  a subprocess with a 30 second timeout. Use `time_limit` to bound runtime.
 
 ## Customize a batch job
 
@@ -110,9 +111,9 @@ task request. Configure the following optional settings directly on the executor
   executor continues checking result files. Leave it off on sites without slurmdbd.
 - `export = ["PATH", "HOME", "LD_LIBRARY_PATH"]` forwards only the listed submission
   variables. Each must exist when a task is submitted. Inherited `SLURM_*` variables are
-  excluded unless listed, while PySlurm and Slurm can add scheduler variables for the
-  new job. The backend sets `PYTASK_SLURM_WORKER=1` and `SLURM_CPUS_PER_TASK`. Without
-  `export` it passes the full environment.
+  excluded unless listed, while Slurm can add scheduler variables for the new job. The
+  backend sets `PYTASK_SLURM_WORKER=1` and `SLURM_CPUS_PER_TASK`. Without `export` it
+  passes the full environment.
 - `launcher = ["/shared/bin/start-worker"]` prefixes the Python command with a site
   wrapper. For example, a wrapper can load modules and then run `exec "$@"`.
   Alternatively use `launcher = ["apptainer", "exec", "/shared/worker.sif"]` when the
@@ -200,9 +201,9 @@ be queued. If controller access or a missing job's status remains unresolved pas
 `result_timeout` and no result is available, a worker may still be writing files. In
 either uncertain case pytask stops submitting tasks across all executors, even below
 `--max-failures`. Check the recorded name or job ID before retrying. A confirmed terminal
-failure follows the ordinary failure limit. Because PySlurm calls are synchronous,
-`result_timeout` only advances after a native call returns and cannot interrupt a hung
-controller or accounting request.
+failure follows the ordinary failure limit. Each Slurm command runs as a subprocess
+with a 30 second timeout, so a slow controller or accounting query cannot block the
+coordinator indefinitely.
 
 The backend requests cancellation when pytask cancels a submitted future. If the
 coordinator dies or loses controller access, check for surviving jobs before restarting

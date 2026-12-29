@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,82 @@ def _cleanup_owned_jobs(root: Path) -> None:
             capture_output=True,
             timeout=10,
         )
+
+
+def _recorded_job_ids(root: Path) -> set[str]:
+    work_dir = root / ".pytask" / "slurm"
+    job_ids: set[str] = set()
+    if not work_dir.is_dir():
+        return job_ids
+    for path in work_dir.rglob("job.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        for key in ("job_id", "allocation_id"):
+            value = record.get(key)
+            if isinstance(value, int) and value > 0:
+                job_ids.add(str(value))
+    return job_ids
+
+
+def _project_slurm_jobs(root: Path, since: str) -> dict[str, tuple[str, str]]:
+    sacct = shutil.which("sacct") or "sacct"
+    completed = subprocess.run(  # noqa: S603
+        [
+            sacct,
+            "-S",
+            since,
+            "-n",
+            "-P",
+            "-o",
+            "JobID,JobName,State,WorkDir",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    jobs: dict[str, tuple[str, str]] = {}
+    for line in completed.stdout.splitlines():
+        fields = line.strip().split("|")
+        if len(fields) < 4:
+            continue
+        job_id, name, state, work_dir = fields[:4]
+        if not job_id or "." in job_id or work_dir != str(root):
+            continue
+        jobs[job_id] = (name, state.split("+", 1)[0])
+    return jobs
+
+
+def _wait_completed_project_jobs(
+    root: Path,
+    since: str,
+    *,
+    expected: int,
+    name_contains: str,
+    timeout: float = 45.0,
+) -> dict[str, tuple[str, str]]:
+    deadline = time.monotonic() + timeout
+    while True:
+        jobs = _project_slurm_jobs(root, since)
+        matched = {
+            job_id: details
+            for job_id, details in jobs.items()
+            if name_contains in details[0]
+        }
+        if len(matched) == expected and all(
+            state == "COMPLETED" for _, state in matched.values()
+        ):
+            return matched
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"Slurm accounting did not record {expected} completed jobs "
+                f"containing {name_contains!r}: {jobs}"
+            )
+        time.sleep(0.5)
 
 
 def _run_project(
@@ -171,8 +248,12 @@ def test_live_slurm_arrays_resources_and_products() -> None:
                 )
             """,
         )
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 2))
         try:
             _run_project(root)
+            _wait_completed_project_jobs(
+                root, since, expected=2, name_contains="task_live_slurm"
+            )
             for name in ("a.txt", "b.txt"):
                 host, job_id, array_id, cpus = (root / name).read_text().split("|")
                 assert host in {"compute1", "compute2"}
@@ -262,8 +343,12 @@ def test_live_slurm_persistent_worker_session_lifecycle() -> None:
                 produces.write_text(f"{os.environ['SLURM_JOB_ID']}:{os.getpid()}")
             """,
         )
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 2))
         try:
             _run_project(root)
+            _wait_completed_project_jobs(
+                root, since, expected=1, name_contains="-worker"
+            )
             first = (root / "a.txt").read_text()
             second = (root / "b.txt").read_text()
             assert first == second
@@ -279,4 +364,100 @@ def test_live_slurm_persistent_worker_session_lifecycle() -> None:
                 f"resource_close:{pid}:{pid}",
             ]
         finally:
+            _cleanup_owned_jobs(root)
+
+
+def test_live_slurm_external_cancellation_records_cancelled_job() -> None:
+    with tempfile.TemporaryDirectory(
+        prefix="pytask-live-cancel-", dir=SHARED_PATH
+    ) as raw:
+        root = Path(raw)
+        _write(root, "pyproject.toml", _executor_config())
+        _write(
+            root,
+            "task_live_cancel.py",
+            """
+            import os
+            import time
+            from pathlib import Path
+
+            from pytask import task
+
+
+            @task
+            def task_long(produces=Path("done.txt")):
+                Path("started.txt").write_text(
+                    f"{os.environ['SLURM_JOB_ID']}|{os.getpid()}", encoding="utf-8"
+                )
+                time.sleep(120)
+                produces.write_text("unexpected", encoding="utf-8")
+            """,
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-m", "pytask"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env={**os.environ, "PYTHONUTF8": "1"},
+        )
+        job_id = ""
+        try:
+            started = root / "started.txt"
+            deadline = time.monotonic() + 45
+            while not started.is_file() and time.monotonic() < deadline:
+                if process.poll() is not None:
+                    output = process.stdout.read() if process.stdout else ""
+                    pytest.fail(f"pytask exited before task started: {output}")
+                time.sleep(0.2)
+            assert started.is_file(), "Slurm task never started"
+            recorded = _recorded_job_ids(root)
+            assert recorded, "no Slurm job record was written"
+            job_id = min(recorded)
+            scancel = shutil.which("scancel") or "scancel"
+            subprocess.run(  # noqa: S603
+                [scancel, job_id],
+                check=False,
+                capture_output=True,
+                timeout=15,
+            )
+            try:
+                output, _ = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                output, _ = process.communicate(timeout=15)
+                pytest.fail(f"pytask did not settle after scancel: {output}")
+            assert process.returncode != 0, output
+            sacct = shutil.which("sacct") or "sacct"
+            deadline = time.monotonic() + 30
+            states: list[str] = []
+            while time.monotonic() < deadline:
+                completed = subprocess.run(  # noqa: S603
+                    [sacct, "-j", job_id, "-n", "-P", "-o", "JobID,State"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                states = [
+                    line.strip().split("|")[1].split("+", 1)[0]
+                    for line in completed.stdout.splitlines()
+                    if "|" in line
+                ]
+                if states and all(state.startswith("CANCELLED") for state in states):
+                    break
+                time.sleep(0.5)
+            assert states
+            assert all(state.startswith("CANCELLED") for state in states), states
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=15)
+            if job_id:
+                subprocess.run(  # noqa: S603
+                    [shutil.which("scancel") or "scancel", job_id],
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
             _cleanup_owned_jobs(root)

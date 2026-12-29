@@ -70,6 +70,7 @@ _FAILURES = {
 
 
 _TERMINAL = _FAILURES | {"COMPLETED"}
+_MAX_STATUS_INTERVAL = 180.0
 
 
 def configure_slurm_timeouts(command_timeout: float, cancel_timeout: float) -> None:
@@ -559,13 +560,25 @@ class SlurmJob(Future[TaskResult]):
 class SlurmMonitor:
     """Share one controller snapshot across a build's routes at a given interval."""
 
-    def __init__(self, interval: float) -> None:
+    def __init__(self, interval: float, status_interval: float = 0.0) -> None:
         self.interval = interval
+        self.status_interval = status_interval
         self.jobs: dict[int | str, tuple[SlurmJob, float]] = {}
         self.stop = Event()
         self.thread = Thread(target=self._monitor, name="pytask-slurm", daemon=True)
         self.owners = 0
         self._state_lock = Lock()
+        self._status_cache: (
+            tuple[
+                dict[int | str, str | None],
+                dict[int | str, str | None],
+                Exception | None,
+            ]
+            | None
+        ) = None
+        self._status_cache_keys: set[int | str] = set()
+        self._status_cache_since: float | None = None
+        self._next_status_interval = status_interval
 
     def initialize(self) -> None:
         """Provision once even when several routes start concurrently."""
@@ -631,6 +644,55 @@ class SlurmMonitor:
             return {}, {}, error
         return states, reasons, None
 
+    def _cached_controller_states(
+        self,
+        pending: dict[int | str, tuple[SlurmJob, float]],
+        active: list[int | str],
+    ) -> tuple[
+        dict[int | str, str | None],
+        dict[int | str, str | None],
+        Exception | None,
+    ]:
+        if not active:
+            return {}, {}, None
+        keys = set(active)
+        now = monotonic()
+        cache = self._status_cache
+        refresh = (
+            self.status_interval <= 0
+            or cache is None
+            or self._status_cache_since is None
+            or now - self._status_cache_since >= self._next_status_interval
+            or not keys.issubset(self._status_cache_keys)
+        )
+        if refresh:
+            states, reasons, failure = self._controller_states(pending, active)
+            if cache is not None and self.status_interval > 0:
+                previous_states = cache[0]
+                changed = (
+                    cache[2] is not None
+                    or failure is not None
+                    or self._status_cache_keys != keys
+                    or any(previous_states.get(key) != states.get(key) for key in keys)
+                )
+                if changed:
+                    self._next_status_interval = self.status_interval
+                else:
+                    self._next_status_interval = min(
+                        self._next_status_interval + 10,
+                        max(self.status_interval, _MAX_STATUS_INTERVAL),
+                    )
+            self._status_cache = (states, reasons, failure)
+            self._status_cache_keys = keys
+            self._status_cache_since = now
+            return states, reasons, failure
+        cached_states, cached_reasons, cached_failure = cache
+        return (
+            {key: cached_states.get(key) for key in keys},
+            {key: value for key, value in cached_reasons.items() if key in keys},
+            cached_failure,
+        )
+
     def _update_job(
         self,
         key: int | str,
@@ -677,10 +739,7 @@ class SlurmMonitor:
             active = [
                 key for key, (job, _) in pending.items() if not job.is_completed()
             ]
-            states, reasons, failure = (
-                self._controller_states(pending, active) if active else ({}, {}, None)
-            )
-        observation = (states, reasons, failure)
+            observation = self._cached_controller_states(pending, active)
         for key, (job, grace) in pending.items():
             self._update_job(key, job, grace, observation)
 

@@ -483,6 +483,7 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
     worker: TaskWorker,
     n_workers: int = 4,
     poll_interval: float = 10,
+    status_interval: float = 60,
     result_timeout: float = 300,
     command_timeout: float = 60,
     cancel_timeout: float = 10,
@@ -518,6 +519,13 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
             "Slurm command_timeout and cancel_timeout must be positive finite seconds."
         )
         raise ValueError(msg)
+    if (
+        type(status_interval) not in (float, int)
+        or not isfinite(status_interval)
+        or status_interval < 0
+    ):
+        msg = "Slurm status_interval must be a nonnegative finite number of seconds."
+        raise ValueError(msg)
     if not isinstance(work_dir, str) or not work_dir.strip():
         msg = "Slurm work_dir must be a nonempty string."
         raise ValueError(msg)
@@ -549,13 +557,14 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
         check_previous_jobs(directory, accounting=accounting)
         checked[directory] = accounting
     monitors = session.config.setdefault("_slurm_monitors", {})
-    if poll_interval not in monitors:
-        monitors[poll_interval] = SlurmMonitor(poll_interval)
+    monitor_key = (poll_interval, status_interval)
+    if monitor_key not in monitors:
+        monitors[monitor_key] = SlurmMonitor(poll_interval, status_interval)
     backend = SlurmBackend(
         worker,
         directory,
         job_defaults,
-        monitors[poll_interval],
+        monitors[monitor_key],
         result_timeout,
         accounting=accounting,
         report_progress=report_progress,

@@ -220,6 +220,7 @@ def test_controller_retry(tmp_path, monkeypatch):
         {"result_timeout": -1},
         {"command_timeout": 0},
         {"cancel_timeout": -1},
+        {"status_interval": -1},
         {"n_workers": True},
         {"work_dir": ""},
         {"work_dir": 1},
@@ -346,8 +347,12 @@ def test_profiles_share_snapshot_until_last_shutdown(tmp_path, monkeypatch):
     client = Mock()
     monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
     session = Mock(config={"root": tmp_path})
-    cpu = create_slurm_executor(session, worker=Mock(), partitions="cpu")
-    gpu = create_slurm_executor(session, worker=Mock(), partitions="gpu")
+    cpu = create_slurm_executor(
+        session, worker=Mock(), partitions="cpu", status_interval=0
+    )
+    gpu = create_slurm_executor(
+        session, worker=Mock(), partitions="gpu", status_interval=0
+    )
     assert isinstance(cpu.backend.worker_backend, slurm.SlurmBackend)
     assert isinstance(gpu.backend.worker_backend, slurm.SlurmBackend)
     monitor = cpu.backend.worker_backend.monitor
@@ -499,6 +504,66 @@ def test_monitor_restarts_after_close(monkeypatch):
     assert not second.is_alive()
 
 
+def test_monitor_caches_controller_status(tmp_path):
+    client = Mock()
+    monitor = slurm.SlurmMonitor(1, status_interval=60)
+    monitor.client = client
+    job = SlurmJob(client, 7, tmp_path / "first")
+    job.record = {"task": "a", "name": "first"}
+    job.running_ids = set()
+    monitor.jobs["first"] = (job, 30)
+    client.Jobs.load.return_value = {
+        7: SimpleNamespace(name="first", state="RUNNING", state_reason=None)
+    }
+    monitor.poll()
+    monitor.poll()
+    assert client.Jobs.load.call_count == 1
+    client.Jobs.load.return_value = {
+        7: SimpleNamespace(name="first", state="COMPLETED", state_reason=None)
+    }
+    monitor.poll()
+    assert client.Jobs.load.call_count == 1
+    assert not job.completed
+    monitor._status_cache_since = 0  # noqa: SLF001
+    monitor.poll()
+    assert client.Jobs.load.call_count == 2
+    assert job.completed
+    other = SlurmJob(client, 8, tmp_path / "second")
+    other.record = {"task": "b", "name": "second"}
+    other.running_ids = set()
+    monitor.jobs["second"] = (other, 30)
+    client.Jobs.load.return_value = {
+        8: SimpleNamespace(name="second", state="RUNNING", state_reason=None)
+    }
+    monitor.poll()
+    assert client.Jobs.load.call_count == 3
+    assert "second" in other.running_ids
+
+
+def test_monitor_status_backoff_resets_on_change(tmp_path):
+    client = Mock()
+    monitor = slurm.SlurmMonitor(1, status_interval=60)
+    monitor.client = client
+    job = SlurmJob(client, 1, tmp_path)
+    job.record = {"task": "a", "name": "job"}
+    job.running_ids = set()
+    monitor.jobs["job"] = (job, 30)
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="job", state="PENDING", state_reason=None)
+    }
+    monitor.poll()
+    assert monitor._next_status_interval == 60  # noqa: SLF001
+    monitor._status_cache_since = 0  # noqa: SLF001
+    monitor.poll()
+    assert monitor._next_status_interval == 70  # noqa: SLF001
+    monitor._status_cache_since = 0  # noqa: SLF001
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="job", state="RUNNING", state_reason=None)
+    }
+    monitor.poll()
+    assert monitor._next_status_interval == 60  # noqa: SLF001
+
+
 def test_completed_job_survives_controller_outage(tmp_path):
     monitor = slurm.SlurmMonitor(1)
     monitor.client = Mock()
@@ -585,7 +650,11 @@ def test_cancel_during_submission_holds_capacity(tmp_path, monkeypatch):
     }
     session = Mock(config={"root": tmp_path})
     executor = create_slurm_executor(
-        session, worker=TaskWorker(), n_workers=1, poll_interval=0.02
+        session,
+        worker=TaskWorker(),
+        n_workers=1,
+        poll_interval=0.02,
+        status_interval=0,
     )
     try:
         future = executor.submit(
@@ -930,6 +999,7 @@ def test_running_job_wakes_scheduler(tmp_path, monkeypatch):
                 "n_workers": 2,
                 "max_pending": 1,
                 "poll_interval": 0.02,
+                "status_interval": 0,
             }
         },
     )

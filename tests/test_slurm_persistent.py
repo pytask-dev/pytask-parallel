@@ -662,6 +662,61 @@ def test_persistent_reused_allocation_survives_task_record_write_failure(
         backend.shutdown()
 
 
+def test_persistent_prepare_failure_removes_staged_task_directory(
+    tmp_path, monkeypatch
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    _monitor, backend = _backend(tmp_path, client)
+
+    def fail_prepare(*_args, **_kwargs):
+        msg = "cannot prepare allocation"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(
+        backend._persistent,  # noqa: SLF001
+        "_prepare_allocation",
+        fail_prepare,
+    )
+    try:
+        task = _task(tmp_path, "job")
+        with pytest.raises(RuntimeError, match="cannot prepare allocation"):
+            backend.submit(task, task)
+        assert not list(tmp_path.iterdir())
+        assert backend._persistent._allocations == []  # noqa: SLF001
+    finally:
+        backend.shutdown()
+
+
+def test_persistent_limiter_sleep_failure_discards_new_allocation_and_task(
+    tmp_path, monkeypatch
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    _monitor, backend = _backend(tmp_path, client)
+    limiter = slurm_submission.SubmissionLimiter(max_submissions=1, window=60.0)
+    limiter.record()
+    backend._persistent._limiter = limiter  # noqa: SLF001
+    try:
+        task = _task(tmp_path, "job")
+
+        def fail_sleep(_delay):
+            msg = "sleep interrupted"
+            raise RuntimeError(msg)
+
+        with monkeypatch.context() as context:
+            context.setattr(slurm_persistent.time, "sleep", fail_sleep)
+            with pytest.raises(RuntimeError, match="sleep interrupted"):
+                backend.submit(task, task)
+        assert not list(tmp_path.iterdir())
+        assert backend._persistent._allocations == []  # noqa: SLF001
+        assert calls == []
+    finally:
+        backend.shutdown()
+
+
 def test_persistent_assignment_is_atomic_with_monitor_update(  # noqa: PLR0915
     tmp_path, monkeypatch
 ):
@@ -855,6 +910,89 @@ def test_persistent_shutdown_preserves_allocation_during_slow_teardown(
     assert stopped["reason"] == "stopped"
     assert stopped["teardown_errors"] == []
     assert allocation.directory.exists()
+
+
+def test_persistent_worker_stopping_for_max_tasks_is_not_reused(  # noqa: PLR0915
+    tmp_path, monkeypatch
+):
+    teardown_started = Event()
+    release_teardown = Event()
+    plugin = RecordingPlugin(
+        teardown_started=teardown_started, release_teardown=release_teardown
+    )
+    _install_plugin(monkeypatch, plugin)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = _write_task_module(tmp_path)
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(
+        tmp_path,
+        client,
+        max_tasks_per_allocation=1,
+        allocation_teardown_timeout=1,
+    )
+    threads: list[Thread] = []
+    try:
+        first_task = Task(
+            base_name="one",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_one,
+        )
+        first = backend.submit(first_task, first_task)
+        first_allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        thread, errors = _start_worker(first_allocation.directory, tmp_path)
+        threads.append(thread)
+        _wait_for_file(first.directory / "result")
+        assert teardown_started.wait(5)
+        assert thread.is_alive()
+
+        client.Jobs.load.return_value = _rows(
+            first_allocation.name, first_allocation.number or 0, "RUNNING"
+        )
+        monitor.poll()
+        assert first.result(timeout=5).exc_info is None
+        assert first_allocation.current is None
+
+        second_task = Task(
+            base_name="two",
+            path=tmp_path / "lifecycle_tasks.py",
+            function=module.task_two,
+        )
+        second = backend.submit(second_task, second_task)
+        assert len(calls) == 2
+        assert first_allocation.closed is False
+        second_allocation = next(
+            item
+            for item in backend._persistent._allocations  # noqa: SLF001
+            if item is not first_allocation
+        )
+        assert second_allocation.current is second
+        assert second.number == 701
+        assert thread.is_alive()
+
+        thread2, errors2 = _start_worker(second_allocation.directory, tmp_path)
+        threads.append(thread2)
+        _wait_for_file(second.directory / "result")
+        assert teardown_started.wait(5)
+        client.Jobs.load.return_value = _rows(
+            second_allocation.name, second_allocation.number or 0, "RUNNING"
+        )
+        monitor.poll()
+        assert second.result(timeout=5).exc_info is None
+        release_teardown.set()
+        for worker_thread in threads:
+            worker_thread.join(timeout=5)
+            assert not worker_thread.is_alive()
+        assert errors == []
+        assert errors2 == []
+        backend.shutdown()
+    finally:
+        release_teardown.set()
+        for worker_thread in threads:
+            if worker_thread.is_alive():
+                worker_thread.join(timeout=5)
+        backend.shutdown()
 
 
 def test_persistent_worker_stop_signal_handler_is_idempotent():

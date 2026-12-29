@@ -64,6 +64,7 @@ from pytask_parallel.slurm_recovery import _check_records
 from pytask_parallel.slurm_recovery import _history_ids
 from pytask_parallel.slurm_recovery import _history_names
 from pytask_parallel.slurm_recovery import _history_rows
+from pytask_parallel.slurm_recovery import _record_created_at
 from pytask_parallel.slurm_recovery import _unfinished_records
 from pytask_parallel.slurm_recovery import _work_dir_components
 from pytask_parallel.slurm_recovery import check_previous_jobs
@@ -108,7 +109,6 @@ _read_job_record = read_job_record
 _write_record = write_record
 _history = history
 _history_array = history_array
-_remove_directory = remove_directory
 _SubmissionManager = SubmissionManager
 _StagedSubmission = StagedSubmission
 _canonical = canonical
@@ -161,6 +161,7 @@ __all__ = [
     "_normalize_job_name",
     "_read_job_record",
     "_read_regular_bytes",
+    "_record_created_at",
     "_record_meta",
     "_remove_directory",
     "_same_job_name",

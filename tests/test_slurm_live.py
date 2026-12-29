@@ -92,11 +92,15 @@ def _recorded_job_ids(root: Path) -> set[str]:
     return job_ids
 
 
-def _project_slurm_jobs(root: Path, since: str) -> dict[str, tuple[str, str]]:
+def _project_slurm_jobs(
+    root: Path, since: str, *, array: bool = False
+) -> dict[str, tuple[str, str]]:
     sacct = shutil.which("sacct") or "sacct"
     completed = subprocess.run(  # noqa: S603
         [
             sacct,
+            "--array",
+            "--allocations",
             "-S",
             since,
             "-n",
@@ -117,21 +121,29 @@ def _project_slurm_jobs(root: Path, since: str) -> dict[str, tuple[str, str]]:
         job_id, name, state, work_dir = fields[:4]
         if not job_id or "." in job_id or work_dir != str(root):
             continue
+        base, separator, element = job_id.partition("_")
+        is_element = bool(separator) and base.isdecimal() and element.isdecimal()
+        if array:
+            if not is_element:
+                continue
+        elif not job_id.isdecimal() or separator:
+            continue
         jobs[job_id] = (name, state.split("+", 1)[0])
     return jobs
 
 
-def _wait_completed_project_jobs(
+def _wait_completed_project_jobs(  # noqa: PLR0913
     root: Path,
     since: str,
     *,
     expected: int,
     name_contains: str,
+    array: bool = False,
     timeout: float = 45.0,
 ) -> dict[str, tuple[str, str]]:
     deadline = time.monotonic() + timeout
     while True:
-        jobs = _project_slurm_jobs(root, since)
+        jobs = _project_slurm_jobs(root, since, array=array)
         matched = {
             job_id: details
             for job_id, details in jobs.items()
@@ -252,7 +264,11 @@ def test_live_slurm_arrays_resources_and_products() -> None:
         try:
             _run_project(root)
             _wait_completed_project_jobs(
-                root, since, expected=2, name_contains="task_live_slurm"
+                root,
+                since,
+                expected=2,
+                name_contains="task_live_slurm",
+                array=True,
             )
             for name in ("a.txt", "b.txt"):
                 host, job_id, array_id, cpus = (root / name).read_text().split("|")

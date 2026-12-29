@@ -41,6 +41,13 @@ class FakeRPCError(RuntimeError):
     """Mimic a controller error for a missing job."""
 
 
+def test_slurm_facade_reexports_record_created_at():
+    from pytask_parallel import slurm_recovery  # noqa: PLC0415
+
+    assert slurm._record_created_at is slurm_recovery._record_created_at  # noqa: SLF001
+    assert "_record_created_at" in slurm.__all__
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires a POSIX batch shell")
 def test_mixed_slurm(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(tmp_path.parent))

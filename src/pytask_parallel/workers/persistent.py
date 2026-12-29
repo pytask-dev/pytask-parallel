@@ -326,19 +326,32 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
                         result = _failure_result(error)
                     if stop_requested.is_set():
                         raise _StopRequested  # noqa: TRY301
+                    next_completed = completed + 1
+                    will_stop = max_tasks is not None and next_completed >= max_tasks
+                    if will_stop:
+                        state.update(
+                            state="stopping",
+                            current_task=None,
+                            tasks_completed=next_completed,
+                        )
                     publish_result(task_dir, result)
-                    completed += 1
+                    completed = next_completed
+                    target.unlink(missing_ok=True)
+                    last_activity = time.monotonic()
+                    if will_stop:
+                        reason = "max_tasks"
+                        break
                     state.update(
                         state="idle", current_task=None, tasks_completed=completed
                     )
-                    target.unlink(missing_ok=True)
-                    last_activity = time.monotonic()
-                    if max_tasks is not None and completed >= max_tasks:
-                        reason = "max_tasks"
-                        break
                     continue
                 if time.monotonic() - last_activity >= idle_timeout:
                     reason = "idle_timeout"
+                    state.update(
+                        state="stopping",
+                        current_task=None,
+                        tasks_completed=completed,
+                    )
                     break
                 time.sleep(poll_interval)
         except (_StopRequested, KeyboardInterrupt):

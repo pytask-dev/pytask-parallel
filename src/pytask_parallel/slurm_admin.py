@@ -353,6 +353,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
         rows, controller_error = _controller_rows(client, valid_jobs)
     accounting_error: Exception | None = None
     terminal_evidence: dict[int, bool] = {}
+    preserved_diagnostic_entries: set[int] = set()
     for entry in valid_jobs:
         meta = entry.meta
         assert meta is not None  # noqa: S101
@@ -368,6 +369,8 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
         if (entry.data or {}).get("kind") == "allocation":
             stopped, stopped_error = _stopped_marker(entry.directory)
             preserved_diagnostics = stopped_error is not None
+            if preserved_diagnostics:
+                preserved_diagnostic_entries.add(id(entry))
             if stopped_error is not None:
                 report["diagnostics"].append(stopped_error)
         if not preserved_diagnostics and (meta.state in TERMINAL_STATES or stopped):
@@ -388,6 +391,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
         assert meta is not None  # noqa: S101
         if (
             id(entry) in terminal_evidence
+            or id(entry) in preserved_diagnostic_entries
             or reports[id(entry)]["controller_state"] is not None
             or meta.state in TERMINAL_STATES
             or _stopped_marker(entry.directory)[0]

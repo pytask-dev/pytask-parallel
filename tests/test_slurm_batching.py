@@ -612,6 +612,60 @@ def test_submission_failure_classification(tmp_path):
         backend.shutdown()
 
 
+def test_cancel_finished_batched_job_preserves_uncertain_directory(tmp_path):
+    client = Mock()
+
+    def submit():
+        msg = "lost"
+        raise TimeoutError(msg)
+
+    client.JobSubmitDescription.return_value = SimpleNamespace(submit=submit)
+    _monitor, backend = _backend(tmp_path, client, array_size=2, batch_window=10.0)
+    try:
+        tasks = [_task(tmp_path, f"a{index}") for index in range(2)]
+        jobs = [backend.submit(task, task) for task in tasks]
+        backend.flush()
+        assert all(job.done() for job in jobs)
+        directories = [job.directory for job in jobs]
+        for job in jobs:
+            with pytest.raises(
+                ExecutionStateUnknownError, match="could not be confirmed"
+            ):
+                job.result(timeout=0)
+        manager = backend._manager  # noqa: SLF001
+        for job, directory in zip(jobs, directories, strict=True):
+            assert job.cancel() is False
+            assert manager.cancel_job(job) is False
+            assert directory.exists()
+            assert (directory / "job.json").exists()
+    finally:
+        backend.shutdown()
+
+
+def test_cancel_finished_batched_job_after_definite_failure(tmp_path):
+    client = Mock()
+    client.JobSubmitDescription.return_value.submit.side_effect = SlurmSubmissionError(
+        "Invalid partition"
+    )
+    _monitor, backend = _backend(tmp_path, client, array_size=2, batch_window=10.0)
+    try:
+        tasks = [_task(tmp_path, f"a{index}") for index in range(2)]
+        jobs = [backend.submit(task, task) for task in tasks]
+        backend.flush()
+        assert all(job.done() for job in jobs)
+        directories = [job.directory for job in jobs]
+        for job in jobs:
+            with pytest.raises(SlurmSubmissionError, match="Invalid partition"):
+                job.result(timeout=0)
+        manager = backend._manager  # noqa: SLF001
+        for job, directory in zip(jobs, directories, strict=True):
+            assert job.cancel() is False
+            assert manager.cancel_job(job) is False
+            assert not directory.exists()
+    finally:
+        backend.shutdown()
+
+
 def test_ambiguous_array_submission_preserves_all_records_and_stops_more(tmp_path):
     client = Mock()
     calls = []

@@ -220,14 +220,20 @@ class SubmissionManager:
                 self._ready.append(group)
 
     def _cancel_before_submit(self, job: SlurmJob) -> None:
-        Future.cancel(job)
-        job.set_running_or_notify_cancel()
+        if job.done():
+            return
+        if Future.cancel(job):
+            job.set_running_or_notify_cancel()
 
     def cancel_job(self, job: SlurmJob) -> bool:
         """Cancel before the sbatch call, or defer while submission is in flight."""
         with self.condition:
+            if job.done():
+                return False
             group = getattr(job, "_batch_group", None)
             if group is not None and group.sending:
+                if job.done():
+                    return False
                 job.requested = True
                 if job.cancel_since is None:
                     job.cancel_since = time.monotonic()
@@ -616,9 +622,13 @@ def submit_task(backend: SlurmBackend, task: PTask, argument: PTask) -> SlurmJob
         backend, task, argument
     )
     if backend._persistent is not None:  # noqa: SLF001
-        return backend._persistent.submit(  # noqa: SLF001
-            task, argument, directory, options, environment, launch, publish
-        )
+        try:
+            return backend._persistent.submit(  # noqa: SLF001
+                task, argument, directory, options, environment, launch, publish
+            )
+        except BaseException:
+            remove_directory(directory)
+            raise
     if backend._manager is not None:  # noqa: SLF001
         resources = tuple(
             sorted((str(key), value) for key, value in get_task_resources(task).items())

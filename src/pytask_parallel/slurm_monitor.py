@@ -131,6 +131,8 @@ class SlurmJob(Future[TaskResult]):
 
     def cancel(self) -> bool:
         """Request cancellation and let the monitor retry until confirmed."""
+        if self.done() or self.completed:
+            return self.cancelled()
         batcher = self.batcher
         if batcher is not None and not self.submitted:
             return batcher.cancel_job(self)

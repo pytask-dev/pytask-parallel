@@ -328,6 +328,107 @@ def test_inspect_completed_record_with_teardown_errors_is_not_cleanable(tmp_path
     assert allocation.exists()
 
 
+def test_inspect_accounting_preserves_allocation_with_teardown_errors(
+    tmp_path, monkeypatch
+):
+    work_dir = tmp_path / "jobs"
+    allocation = _job_dir(
+        work_dir, "allocation", name="alloc", number=700, kind="allocation"
+    )
+    (allocation / "stopped").write_text(
+        json.dumps(
+            {
+                "reason": "stopped",
+                "tasks_completed": 1,
+                "time": 0,
+                "teardown_errors": ["boom"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    client, db = Mock(), Mock()
+    client.Jobs.load.return_value = {}
+    db.Jobs.load.return_value = {700: SimpleNamespace(name="alloc", state="COMPLETED")}
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
+    report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
+    item = _by_folder(report)["allocation"]
+    assert item["classification"] == "uncertain"
+    assert item["controller_state"] is None
+    assert any("teardown failed" in text for text in item["diagnostics"])
+    db.Jobs.load.assert_not_called()
+    cleaned = slurm_admin.reconcile_jobs(
+        work_dir, action="clean", client=client, accounting=True
+    )
+    assert cleaned["jobs"][0]["applied"] == "none"
+    assert allocation.exists()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "{",
+        json.dumps({"reason": "stopped", "tasks_completed": -1, "time": 0}),
+    ],
+)
+def test_inspect_accounting_preserves_allocation_with_invalid_stopped_marker(
+    tmp_path, monkeypatch, marker
+):
+    work_dir = tmp_path / "jobs"
+    allocation = _job_dir(
+        work_dir, "allocation", name="alloc", number=700, kind="allocation"
+    )
+    (allocation / "stopped").write_text(marker, encoding="utf-8")
+    client, db = Mock(), Mock()
+    client.Jobs.load.return_value = {}
+    db.Jobs.load.return_value = {700: SimpleNamespace(name="alloc", state="COMPLETED")}
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
+    report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
+    item = _by_folder(report)["allocation"]
+    assert item["classification"] == "uncertain"
+    assert item["controller_state"] is None
+    assert any("Invalid stopped marker" in text for text in item["diagnostics"])
+    db.Jobs.load.assert_not_called()
+    cleaned = slurm_admin.reconcile_jobs(
+        work_dir, action="clean", client=client, accounting=True
+    )
+    assert cleaned["jobs"][0]["applied"] == "none"
+    assert allocation.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlink support")
+def test_inspect_accounting_preserves_allocation_with_symlinked_stopped_marker(
+    tmp_path, monkeypatch
+):
+    work_dir = tmp_path / "jobs"
+    allocation = _job_dir(
+        work_dir, "allocation", name="alloc", number=700, kind="allocation"
+    )
+    target = tmp_path / "target-stopped"
+    target.write_text(
+        json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+        encoding="utf-8",
+    )
+    marker = allocation / "stopped"
+    marker.symlink_to(target)
+    client, db = Mock(), Mock()
+    client.Jobs.load.return_value = {}
+    db.Jobs.load.return_value = {700: SimpleNamespace(name="alloc", state="COMPLETED")}
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
+    report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
+    item = _by_folder(report)["allocation"]
+    assert item["classification"] == "uncertain"
+    assert item["controller_state"] is None
+    assert any("stopped marker" in text for text in item["diagnostics"])
+    db.Jobs.load.assert_not_called()
+    cleaned = slurm_admin.reconcile_jobs(
+        work_dir, action="clean", client=client, accounting=True
+    )
+    assert cleaned["jobs"][0]["applied"] == "none"
+    assert allocation.exists()
+    assert marker.is_symlink()
+    assert target.exists()
+
+
 def test_inspect_idless_array_accounting_by_name_and_creation_time(
     tmp_path, monkeypatch
 ):

@@ -12,7 +12,7 @@ from pytask import CliOption
 from pytask import Config
 from pytask import ConfigSchema
 from pytask import EnumChoice
-from pytask import OptionKey
+from pytask import Option
 from pytask import hookimpl
 from pytask import is_experimental_execution
 
@@ -21,13 +21,6 @@ from pytask_parallel.backends import ParallelBackend
 EXTERNAL_DASK_ERROR = "Remove n_workers when using a Dask client or address."
 
 NAMESPACE = "parallel"
-N_WORKERS_KEY: OptionKey[int | str | None] = OptionKey[int | str | None](
-    "n_workers", namespace=NAMESPACE
-)
-BACKEND_KEY: OptionKey[ParallelBackend | str | None] = OptionKey[
-    ParallelBackend | str | None
-]("backend", namespace=NAMESPACE)
-
 _KNOWN_BACKEND_VALUES = frozenset(backend.value for backend in ParallelBackend)
 
 
@@ -86,37 +79,39 @@ def _convert_backend(value: object, _layer: str) -> ParallelBackend | str | None
     raise ValueError(msg)
 
 
+N_WORKERS_KEY = Option[int | str | None](
+    "plugins.parallel.n_workers",
+    default=None,
+    type=(int, str),
+    converter=_convert_worker_count,
+    help=(
+        "Worker count or auto. Experimental asyncio sets coroutine concurrency "
+        "in addition to one synchronous worker."
+    ),
+    commands=("build",),
+    aliases=("n_workers",),
+    cli=CliOption(
+        ("-n", "--n-workers"),
+        metavar="[INTEGER|auto]",
+        type=click.STRING,
+    ),
+)
+BACKEND_KEY = Option[ParallelBackend | str | None](
+    "plugins.parallel.backend",
+    default=None,
+    type=(ParallelBackend, str),
+    converter=_convert_backend,
+    help="Parallel backend. Enable experimental execution for asyncio.",
+    commands=("build",),
+    aliases=("parallel_backend",),
+    cli=CliOption(("--parallel-backend",), type=_BackendChoice(ParallelBackend)),
+)
+
+
 @hookimpl
 def pytask_config_schema(schema: ConfigSchema) -> None:
     """Register typed configuration options for pytask-parallel."""
-    plugin_schema = schema.for_plugin(NAMESPACE)
-    plugin_schema.add_option(
-        N_WORKERS_KEY,
-        default=None,
-        type=(int, str),
-        converter=_convert_worker_count,
-        help=(
-            "Worker count or auto. Experimental asyncio sets coroutine concurrency "
-            "in addition to one synchronous worker."
-        ),
-        commands=("build",),
-        aliases=("n_workers",),
-        cli=CliOption(
-            ("-n", "--n-workers"),
-            metavar="[INTEGER|auto]",
-            type=click.STRING,
-        ),
-    )
-    plugin_schema.add_option(
-        BACKEND_KEY,
-        default=None,
-        type=(ParallelBackend, str),
-        converter=_convert_backend,
-        help="Parallel backend. Enable experimental execution for asyncio.",
-        commands=("build",),
-        aliases=("parallel_backend",),
-        cli=CliOption(("--parallel-backend",), type=_BackendChoice(ParallelBackend)),
-    )
+    schema.register(N_WORKERS_KEY, BACKEND_KEY)
 
 
 @dataclass(frozen=True)
@@ -147,8 +142,8 @@ def get_parallel_state(config: object) -> ParallelState:
 @hookimpl
 def pytask_validate_config(config: Config) -> None:
     """Validate parallel settings without initializing backends."""
-    workers = config.get_value(N_WORKERS_KEY)
-    backend = config.get_value(BACKEND_KEY)
+    workers = config[N_WORKERS_KEY]
+    backend = config[BACKEND_KEY]
     named = _configured_named_executors(config)
     if named and (workers is not None or backend is not None):
         msg = "Named executors cannot be combined with -n or --parallel-backend."
@@ -170,8 +165,8 @@ def pytask_parse_config(config: Config) -> None:
     __tracebackhide__ = True
 
     state = _resolve_parallel_state(
-        workers=config.get_value(N_WORKERS_KEY),
-        backend=config.get_value(BACKEND_KEY),
+        workers=config[N_WORKERS_KEY],
+        backend=config[BACKEND_KEY],
         experimental=is_experimental_execution(config),
     )
     config.set_plugin_state(NAMESPACE, state)

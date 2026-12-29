@@ -420,16 +420,16 @@ def test_parallel_state_and_config_accessors(tmp_path):
     assert state.delay == 0.1
     assert state.experimental is False
 
-    view = _config(session).for_plugin("parallel")
-    assert view.get_state() is state
-    assert view.get_value(N_WORKERS_KEY) == 2
-    assert view.get_value(BACKEND_KEY) == ParallelBackend.THREADS
-    assert view.get_value("n_workers") == 2
-    assert view.get_value("backend") == ParallelBackend.THREADS
-    workers_origin = view.get_origin("n_workers")
+    view = session.settings
+    assert session.runtime.get_plugin_state("parallel") is state
+    assert view[N_WORKERS_KEY] == 2
+    assert view[BACKEND_KEY] == ParallelBackend.THREADS
+    assert view.get_value("plugins.parallel.n_workers") == 2
+    assert view.get_value("plugins.parallel.backend") == ParallelBackend.THREADS
+    workers_origin = view.get_origin("plugins.parallel.n_workers")
     assert workers_origin is not None
     assert workers_origin.layer == "file"
-    backend_origin = view.get_origin("backend")
+    backend_origin = view.get_origin("plugins.parallel.backend")
     assert backend_origin is not None
     assert backend_origin.layer == "file"
     assert session.config["plugins.parallel.n_workers"] == 2
@@ -463,9 +463,9 @@ def test_configured_auto_preserved_while_state_has_effective_count(
         session = build(paths=tmp_path)
 
     assert session.exit_code == ExitCode.OK
-    view = _config(session).for_plugin("parallel")
-    assert view.get_value("n_workers") == "auto"
-    origin = view.get_origin("n_workers")
+    view = session.settings
+    assert view.get_value("plugins.parallel.n_workers") == "auto"
+    origin = view.get_origin("plugins.parallel.n_workers")
     assert origin is not None
     assert origin.layer == "file"
     assert session.config["plugins.parallel.n_workers"] == "auto"

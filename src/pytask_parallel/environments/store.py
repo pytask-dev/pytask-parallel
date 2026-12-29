@@ -167,46 +167,48 @@ def _thread_lock_for(path: Path) -> threading.Lock:
         return lock
 
 
-def _windows_pid_is_alive(pid: int) -> bool:
-    """Return whether a Windows process id is still running."""
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
+if sys.platform == "win32":
 
-    process_query_limited_information = 0x1000
-    error_access_denied = 5
-    still_active = 259
+    def _windows_pid_is_alive(pid: int) -> bool:
+        """Return whether a Windows process id is still running."""
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.GetExitCodeProcess.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
+        process_query_limited_information = 0x1000
+        error_access_denied = 5
+        still_active = 259
 
-    inherit_handle = False
-    handle = kernel32.OpenProcess(
-        process_query_limited_information, inherit_handle, pid
-    )
-    if not handle:
-        return ctypes.get_last_error() == error_access_denied
-    try:
-        exit_code = wintypes.DWORD()
-        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-            return True
-        return exit_code.value == still_active
-    finally:
-        kernel32.CloseHandle(handle)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        inherit_handle = False
+        handle = kernel32.OpenProcess(
+            process_query_limited_information, inherit_handle, pid
+        )
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True
+            return exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
 
 
 def _pid_is_alive(pid: int) -> bool:
     """Return whether a process id is alive on the current host."""
     if pid <= 0:
         return False
-    if os.name == "nt":
+    if sys.platform == "win32":
         return _windows_pid_is_alive(pid)
     try:
         os.kill(pid, 0)

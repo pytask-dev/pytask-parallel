@@ -25,7 +25,8 @@ def _reduce_code(code: CodeType) -> tuple[Any, ...]:
 class TaskPickler(cloudpickle.CloudPickler):
     """Preserve filenames without changing global cloudpickle behavior."""
 
-    dispatch_table = cloudpickle.CloudPickler.dispatch_table.copy()
+    # Pickler reads the subclass table during construction.
+    dispatch_table = dict(cloudpickle.CloudPickler.dispatch_table)  # noqa: RUF012
     dispatch_table[CodeType] = _reduce_code
 
 

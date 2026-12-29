@@ -38,14 +38,22 @@ class PersistentSessions:
         self._lock = RLock()
 
     def get_session(self, worker: TaskWorker, runtime_id: str) -> WorkerSession:
-        """Return a live session for the runtime and policy, replacing closing ones."""
+        """Return a live session, replacing closing or failed-setup sessions."""
         key = worker_session_key(worker, runtime_id)
-        with self._lock:
-            session = self._sessions.get(key)
-            if session is None or session.closing:
-                session = worker.session()
-                self._sessions[key] = session
-            return session
+        while True:
+            with self._lock:
+                session = self._sessions.get(key)
+                if session is None:
+                    session = worker.session()
+                    self._sessions[key] = session
+                    return session
+                if not session.closing and session.setup_error is None:
+                    return session
+                self._sessions.pop(key, None)
+            try:
+                session.close()
+            except BaseException:
+                logger.exception("Failed to close a pytask worker session.")
 
     def discard(self, key: tuple[str, str], session: WorkerSession) -> None:
         """Forget the session only when it is still the cached value for the key."""

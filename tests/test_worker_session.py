@@ -149,7 +149,7 @@ def test_sessions_are_isolated_by_runtime_policy_and_selective_close(monkeypatch
     assert len([event for event in plugin.events if event[0] == "teardown"]) == 3
 
 
-def test_persistent_setup_failure_is_cached_and_closed(monkeypatch):
+def test_persistent_setup_failure_discards_failed_session_before_retry(monkeypatch):
     plugin = RecordingPlugin(fail_setup=True)
     install_plugin(monkeypatch, plugin)
     worker = TaskWorker()
@@ -158,15 +158,35 @@ def test_persistent_setup_failure_is_cached_and_closed(monkeypatch):
         name="failing", function=lambda: ran.append("called")
     )
     first = run_persistent_task(worker, "runtime", failing_task)
-    second = run_persistent_task(worker, "runtime", failing_task)
     assert first.exc_info is not None
     assert first.exc_info[0] is ValueError
+    assert persistent_session_needs_restart(worker, "runtime") is True
+    second = run_persistent_task(worker, "runtime", failing_task)
     assert second.exc_info is not None
     assert second.exc_info[0] is ValueError
     assert ran == []
-    assert len([event for event in plugin.events if event[0] == "setup"]) == 1
-    assert close_worker_sessions() == []
+    assert len([event for event in plugin.events if event[0] == "setup"]) == 2
     assert len([event for event in plugin.events if event[0] == "teardown"]) == 1
+    assert len([event for event in plugin.events if event[0] == "cleanup"]) == 1
+    assert close_worker_sessions() == []
+    assert len([event for event in plugin.events if event[0] == "teardown"]) == 2
+    assert len([event for event in plugin.events if event[0] == "cleanup"]) == 2
+
+
+def test_persistent_setup_failure_recovers_with_fresh_session(monkeypatch):
+    plugin = RecordingPlugin(fail_setup=True)
+    install_plugin(monkeypatch, plugin)
+    worker = TaskWorker()
+    first = run_persistent_task(worker, "runtime", make_task("first"))
+    assert first.exc_info is not None
+    assert first.exc_info[0] is ValueError
+    plugin.fail_setup = False
+    second = run_persistent_task(worker, "runtime", make_task("second"))
+    assert second.exc_info is None
+    assert len([event for event in plugin.events if event[0] == "setup"]) == 2
+    assert len([event for event in plugin.events if event[0] == "teardown"]) == 1
+    assert close_worker_sessions() == []
+    assert len([event for event in plugin.events if event[0] == "teardown"]) == 2
 
 
 def test_persistent_teardown_failure_is_returned_logged_and_removed(

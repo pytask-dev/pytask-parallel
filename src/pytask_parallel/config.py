@@ -6,6 +6,9 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
+import click
+from pytask import CliOption
+from pytask import EnumChoice
 from pytask import hookimpl
 from pytask import is_experimental_execution
 
@@ -14,6 +17,23 @@ from pytask_parallel import logging
 from pytask_parallel.backends import ParallelBackend
 
 EXTERNAL_DASK_ERROR = "Remove n_workers when using a Dask client or address."
+
+
+class _BackendChoice(EnumChoice):
+    """Keep legacy choices but allow plugin names on the experimental path."""
+
+    def convert(
+        self, value: object, param: click.Parameter | None, ctx: click.Context | None
+    ) -> Any:  # noqa: ANN401
+        if ctx is not None and is_experimental_execution(ctx.params):
+            return value.value if isinstance(value, ParallelBackend) else value
+        try:
+            return super().convert(value, param, ctx)
+        except click.BadParameter:
+            # Experimental execution may be enabled in configuration or by a hook
+            # wrapper after Click converts this value. Defer validation to the
+            # configuration parser, which also accepts plugin executor names.
+            return value.value if isinstance(value, ParallelBackend) else value
 
 
 def worker_count(value: int | str) -> int:
@@ -62,9 +82,13 @@ def pytask_config_schema(schema: Any) -> None:  # noqa: ANN401
             "in addition to one synchronous worker."
         ),
         commands=("build",),
-        cli_option="n_workers",
         aliases=("n_workers",),
         plugin="parallel",
+        cli=CliOption(
+            ("-n", "--n-workers"),
+            metavar="[INTEGER|auto]",
+            type=click.STRING,
+        ),
     )
     schema.add_option(
         "plugins.parallel.parallel_backend",
@@ -73,9 +97,9 @@ def pytask_config_schema(schema: Any) -> None:  # noqa: ANN401
         converter=_convert_parallel_backend,
         help="Parallel backend. Enable experimental execution for asyncio.",
         commands=("build",),
-        cli_option="parallel_backend",
         aliases=("parallel_backend",),
         plugin="parallel",
+        cli=CliOption(("--parallel-backend",), type=_BackendChoice(ParallelBackend)),
     )
 
 

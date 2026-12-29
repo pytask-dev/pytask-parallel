@@ -1045,23 +1045,17 @@ python = "3.12.*"
 
 def test_pixi_key_inputs_and_validate(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    write_pixi_project(project, manifest=MINIMAL_PIXI_MANIFEST)
-    provider = PixiProvider()
-    local = local_target_platform()
-    # the shared fixture declares only the two platforms used by CI on Windows and
-    # Linux, so exercise validation with a configured target on macOS as well.
-    target = (
-        local
-        if local.conda_subdir in {"win-64", "linux-64"}
-        else TargetPlatform(
-            os="linux",
-            arch="x86_64",
-            libc="glibc-2.39",
-            python_implementation=local.python_implementation,
-            python_version=local.python_version,
-            conda_subdir="linux-64",
+    target = local_target_platform()
+    manifest = MINIMAL_PIXI_MANIFEST
+    if target.conda_subdir and target.conda_subdir not in {"win-64", "linux-64"}:
+        # The shared fixture only covers Windows and Linux. Add the host platform
+        # for this test so validation still runs against the local target on macOS.
+        manifest = manifest.replace(
+            'platforms = ["win-64", "linux-64"]',
+            f'platforms = ["win-64", "linux-64", "{target.conda_subdir}"]',
         )
-    )
+    write_pixi_project(project, manifest=manifest)
+    provider = PixiProvider()
     spec = provider.resolve(make_context(project, tmp_path / "store")).with_target(
         target
     )

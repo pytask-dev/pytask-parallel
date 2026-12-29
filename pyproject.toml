@@ -64,7 +64,7 @@ text = "MIT"
 
 [project.urls]
 Homepage = "https://pytask-parallel.readthedocs.io/"
-Changelog = "https://pytask-parallel.readthedocs.io/en/latest/changes.html"
+Changelog = "https://pytask-parallel.readthedocs.io/en/latest/changelog.html"
 Documentation = "https://pytask-parallel.readthedocs.io/"
 Github = "https://github.com/pytask-dev/pytask-parallel"
 Tracker = "https://github.com/pytask-dev/pytask-parallel/issues"

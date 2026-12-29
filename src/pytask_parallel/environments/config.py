@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import replace
 from pathlib import Path
@@ -49,6 +50,20 @@ def register_environment_support(
     config.setdefault("_environment_policies", {})[kind] = _EnvironmentPolicy(
         default, work_dir_option
     )
+
+
+def resolve_environment_policy(
+    options: Mapping[str, Any], policies: Mapping[str, _EnvironmentPolicy]
+) -> _EnvironmentPolicy | None:
+    """Select a policy from the executor and optional nested deployment config."""
+    deployment = options.get("deployment")
+    if isinstance(deployment, Mapping):
+        deployment_type = deployment.get("type")
+        if isinstance(deployment_type, str):
+            policy = policies.get(f"{options.get('type')}:{deployment_type}")
+            if policy is not None:
+                return policy
+    return policies.get(options.get("type"))
 
 
 def _string_tuple(value: object, field: str) -> tuple[str, ...]:
@@ -173,7 +188,7 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
         for spec in named.values():
             if not isinstance(spec, dict):
                 continue
-            policy = policies.get(spec.get("type"))
+            policy = resolve_environment_policy(spec, policies)
             if policy is None or policy.work_dir_option is None:
                 continue
             value = spec.get(policy.work_dir_option)
@@ -261,7 +276,7 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
     if isinstance(named, dict):
         for executor_name, raw in named.items():
             if isinstance(raw, dict):
-                policy = policies.get(raw.get("type"))
+                policy = resolve_environment_policy(raw, policies)
                 _configure_executor(
                     executor_name, raw, policy, resolved, default_context
                 )

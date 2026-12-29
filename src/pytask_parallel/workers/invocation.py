@@ -14,6 +14,7 @@ from pytask_parallel.environments.activation import mapped_source_path
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_staged_task
 from pytask_parallel.workers.bootstrap import require_runtime
+from pytask_parallel.workers.session import run_persistent_task
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,6 +40,7 @@ class WorkerInvocation:
 
     worker: TaskWorker
     runtime_id: str
+    persistent: bool = False
 
     @overload
     def __call__(self, argument: bytes) -> TaskResult: ...
@@ -51,7 +53,10 @@ class WorkerInvocation:
         bootstrap = require_runtime(self.runtime_id)
 
         def execute(task: PTask) -> TaskResult:
-            result = self.worker.run(task)
+            if self.persistent:
+                result = run_persistent_task(self.worker, self.runtime_id, task)
+            else:
+                result = self.worker.run(task)
             if result.exc_info is not None and bootstrap.source_map:
                 remap_trace(result.exc_info[2], bootstrap.source_map)
             return result

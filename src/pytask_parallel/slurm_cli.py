@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_TIMEOUT = 60.0
 _DEFAULT_CANCEL_TIMEOUT = 10.0
-_SQUEUE_FORMAT = "%i|%F|%K|%j|%T|%r"
+_SQUEUE_FORMAT = "%i|%F|%K|%T|%r|%j"
 _SQUEUE_FIELD_COUNT = 6
 _QUERY_CHUNK_SIZE = 100
 _SACCT_FIELD_COUNT = 3
@@ -102,8 +102,9 @@ def _parse_squeue(output: str) -> dict[int | str, SlurmJobInfo]:
         parts = line.split("|", _SQUEUE_FIELD_COUNT - 1)
         if len(parts) != _SQUEUE_FIELD_COUNT:
             continue
-        raw_id, raw_array_id, raw_index, name, state, reason = (
-            part.strip() for part in parts
+        raw_id, raw_array_id, raw_index, state, reason, name = (
+            *(part.strip() for part in parts[:5]),
+            parts[5],
         )
         is_array = "_" in raw_id or (
             raw_array_id not in _EMPTY_VALUES and raw_array_id != raw_id
@@ -146,10 +147,12 @@ def _parse_squeue(output: str) -> dict[int | str, SlurmJobInfo]:
 def _parse_sacct(output: str) -> dict[int, SlurmJobInfo]:
     jobs = {}
     for line in output.splitlines():
-        parts = line.split("|")
+        parts = line.split("|", _SACCT_FIELD_COUNT - 1)
         if len(parts) < _SACCT_FIELD_COUNT:
             continue
-        raw_id, name, raw_state = (part.strip() for part in parts[:_SACCT_FIELD_COUNT])
+        raw_id = parts[0].strip()
+        raw_state = parts[1].strip()
+        name = parts[2]
         try:
             number = int(raw_id)
         except ValueError:
@@ -367,9 +370,9 @@ class JobSubmitDescription:
             "--export=ALL",
         ]
         if self.standard_output:
-            args.append(f"--output={self.standard_output}")
-        if not self.is_requeueable:
-            args.append("--no-requeue")
+            escaped_output = self.standard_output.replace("%", "%%")
+            args.append(f"--output={escaped_output}")
+        args.append("--requeue" if self.is_requeueable else "--no-requeue")
         for key, value in self.options.items():
             if value is not None:
                 args.append(f"{_OPTION_FLAGS[key]}={value}")
@@ -420,7 +423,7 @@ class _AccountingJobsAPI:
             "--noheader",
             "--parsable2",
             "--allocations",
-            "--format=JobID,JobName,State",
+            "--format=JobID,State,JobName",
         ]
         if job_filter is not None:
             if job_filter.ids:

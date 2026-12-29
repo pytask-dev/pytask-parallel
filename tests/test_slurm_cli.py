@@ -27,10 +27,10 @@ class Runner:
 
 def test_cli_load_jobs_and_cancel():
     runner = Runner(
-        "12|12|N/A|job-a|PENDING|Resources\n"
-        "34|34|N/A|job-b|RUNNING|None\n"
+        "12|12|N/A|PENDING|Resources|job-a\n"
+        "34|34|N/A|RUNNING|None|job-b\n"
         "ignored|bad\n",
-        "34|34|N/A|job-b|RUNNING|None\n",
+        "34|34|N/A|RUNNING|None|job-b\n",
         "",
     )
     client = SlurmCLI(runner=runner, user="tester", timeout=5, cancel_timeout=1)
@@ -44,7 +44,7 @@ def test_cli_load_jobs_and_cancel():
     assert args[:4] == [
         "squeue",
         "--noheader",
-        "--format=%i|%F|%K|%j|%T|%r",
+        "--format=%i|%F|%K|%T|%r|%j",
         "--states=all",
     ]
     assert "--user=tester" in args
@@ -60,9 +60,9 @@ def test_cli_load_jobs_and_cancel():
 
 def test_cli_load_array_jobs():
     runner = Runner(
-        "100_1|100|1|wave|RUNNING|None\n"
-        "100_2|100|2|wave|PENDING|Resources\n"
-        "100_[3-5%2]|100|3-5%2|wave|PENDING|Resources\n"
+        "100_1|100|1|RUNNING|None|wave\n"
+        "100_2|100|2|PENDING|Resources|wave\n"
+        "100_[3-5%2]|100|3-5%2|PENDING|Resources|wave\n"
     )
     client = SlurmCLI(runner=runner)
     jobs = client.Jobs.load()
@@ -93,7 +93,7 @@ def test_cli_missing_job_id_is_treated_as_absent():
     )
     client = SlurmCLI(runner=Runner(failure))
     assert client.Jobs.load(ids=[123]) == {}
-    fallback = "12|12|N/A|job|RUNNING|None\n"
+    fallback = "12|12|N/A|RUNNING|None|job\n"
     runner = Runner(failure, fallback)
     client = SlurmCLI(runner=runner, user="tester")
     rows = client.Jobs.load(ids=[12, 123])
@@ -201,7 +201,7 @@ def test_cli_submit_invalid_response(tmp_path):
 
 def test_cli_accounting_query():
     runner = Runner(
-        "123|job-a|COMPLETED|\n123.batch|step|RUNNING|\n456|job-b|CANCELLED by 1000|\n"
+        "123|COMPLETED|job-a\n123.batch|RUNNING|step\n456|CANCELLED by 1000|job-b\n"
     )
     client = SlurmCLI(runner=runner)
     rows = client.db.Jobs.load(
@@ -216,8 +216,19 @@ def test_cli_accounting_query():
         "--noheader",
         "--parsable2",
         "--allocations",
-        "--format=JobID,JobName,State",
+        "--format=JobID,State,JobName",
     ]
     assert "--jobs=123,456" in args
     assert "--name=job-a,job-b" in args
     assert any(arg.startswith("--starttime=") for arg in args)
+
+
+def test_cli_parsers_preserve_delimiters_in_names():
+    runner = Runner(
+        "12|12|N/A|RUNNING|None|job|name\n",
+        "12|COMPLETED|job|name\n",
+    )
+    client = SlurmCLI(runner=runner)
+    assert client.Jobs.load()[12].name == "job|name"
+    rows = client.db.Jobs.load(client.db.JobFilter(ids=[12]))
+    assert rows[12].name == "job|name"

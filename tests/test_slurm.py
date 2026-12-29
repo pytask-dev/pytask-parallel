@@ -589,6 +589,18 @@ def test_monitor_reads_result_during_controller_failure(tmp_path):
     assert not monitor.jobs
 
 
+def test_restart_accounting_matches_normalized_job_name(tmp_path, monkeypatch):
+    client, db = Mock(), Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    client.Jobs.load.return_value = {}
+    db.Jobs.load.return_value = {
+        42: SimpleNamespace(name="pytask_my_job", state="FAILED")
+    }
+    _prior_job(tmp_path, "Pytask My Job", None, "SUBMITTING")
+    slurm.check_previous_jobs(tmp_path, accounting=True)
+
+
 def test_restart_controller_error_can_fall_back_to_accounting(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
     monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -92,6 +93,23 @@ def _get_slurm_client() -> SlurmCLI:
             cancel_timeout=_SLURM_CANCEL_TIMEOUT,
         )
     return _SLURM_CLIENT
+
+
+def _normalize_job_name(name: str) -> str:
+    return name.casefold().replace(" ", "_")
+
+
+def _same_job_name(expected: str | None, actual: str | None) -> bool:
+    if not expected:
+        return True
+    return actual is not None and _normalize_job_name(expected) == _normalize_job_name(
+        actual
+    )
+
+
+def _make_job_name(directory_name: str, task_name: str) -> str:
+    safe_task = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_name).strip("_") or "task"
+    return f"pytask-{directory_name}-{safe_task}"[:120]
 
 
 def _get_slurm_db() -> SlurmDatabase:
@@ -195,9 +213,10 @@ def _check_records(
         rows = {}
 
     terminal = set()
+    records_by_name = {_normalize_job_name(name): name for name in records}
     for number, row in rows.items():
-        name = row.name
-        if name not in records:
+        name = records_by_name.get(_normalize_job_name(row.name))
+        if name is None:
             continue
         expected, path, _ = records[name]
         if expected is not None and number != expected:
@@ -249,7 +268,7 @@ def _history_ids(
             (n, name): row.state
             for n, name in pairs
             if (row := rows.get(n)) is not None
-            and row.name == name
+            and _same_job_name(name, getattr(row, "name", None))
             and row.state in _TERMINAL
         }
     except Exception as error:  # noqa: BLE001
@@ -267,10 +286,16 @@ def _history_names(
             kwargs["start_time"] = max(0, int(min(timestamps)) - 60)
         rows = db.Jobs.load(db.JobFilter(**kwargs))
         results = {}
+        records_by_name = {_normalize_job_name(name): name for name in records}
         for row in _history_rows(rows):
-            name = getattr(row, "name", None)
+            actual = getattr(row, "name", None)
             state = getattr(row, "state", None)
-            if name in records and state in _TERMINAL:
+            name = (
+                records_by_name.get(_normalize_job_name(actual))
+                if actual is not None
+                else None
+            )
+            if name is not None and state in _TERMINAL:
                 results[(None, name)] = state
     except Exception as error:  # noqa: BLE001
         logging.getLogger(__name__).debug("Slurm accounting unavailable: %s", error)
@@ -439,7 +464,7 @@ class SlurmJob(Future[TaskResult]):
                     if current is None:
                         self.cancel_error = "job record not found"
                         return
-                    if current.name != expected:
+                    if not _same_job_name(expected, getattr(current, "name", None)):
                         self.cancel_blocked = True
                         self.cancel_error = f"job no longer matches {expected!r}"
                         return
@@ -639,7 +664,9 @@ class SlurmMonitor:
             for key in active:
                 number, expected, _ = meta[key]
                 row = snapshot.get(number)
-                if row is not None and (not expected or row.name == expected):
+                if row is not None and _same_job_name(
+                    expected, getattr(row, "name", None)
+                ):
                     states[key] = row.state
                     if row.state == "PENDING":
                         reasons[key] = getattr(row, "state_reason", None)
@@ -850,7 +877,7 @@ class SlurmBackend:
         environment["SLURM_CPUS_PER_TASK"] = str(options.get("cpus_per_task", 1))
         prepare_task_for_serialization(argument, distributed=True)
         directory = Path(mkdtemp(dir=self.directory))
-        name = f"pytask-{directory.name}-{task.name}"[:120]
+        name = _make_job_name(directory.name, task.name)
         record = {
             "name": name,
             "task": task.name,

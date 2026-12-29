@@ -362,6 +362,35 @@ def test_persistent_task_cancel_writes_marker_and_reuses_allocation(tmp_path):
         backend.shutdown()
 
 
+def test_persistent_external_cancel_acknowledgement_cancels_live_task(tmp_path):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    try:
+        task = _task(tmp_path, "external-cancel")
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        assert not job.requested
+        (job.directory / "cancel").write_text(
+            json.dumps({"time": time.time(), "requested": True}),
+            encoding="utf-8",
+        )
+        (job.directory / "cancelled").write_text("{}", encoding="utf-8")
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        monitor.poll()
+        assert job.cancelled()
+        assert allocation.current is None
+        assert not job.directory.exists()
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            (allocation.directory / "stopped").write_text(
+                json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+                encoding="utf-8",
+            )
+        backend.shutdown()
+
+
 def test_persistent_running_task_result_wins_over_late_cancel(tmp_path):
     client = Mock()
     calls: list[dict] = []

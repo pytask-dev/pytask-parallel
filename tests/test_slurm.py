@@ -752,6 +752,62 @@ def test_restart_accounting_matches_normalized_job_name(tmp_path, monkeypatch):
     slurm.check_previous_jobs(tmp_path, accounting=True)
 
 
+def test_restart_accounting_resolves_idless_array_and_reports_ambiguity(
+    tmp_path, monkeypatch
+):
+    client, db = Mock(), Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    client.Jobs.load.return_value = {}
+    directory = tmp_path / "jobs"
+    element = directory / "element-1"
+    element.mkdir(parents=True)
+    (element / "job.json").write_text(
+        json.dumps(
+            {
+                "name": "wave",
+                "state": "SUBMITTING",
+                "created_at": 5000.0,
+                "array_task_id": 1,
+                "array_size": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    db.Jobs.load.return_value = {
+        "900_1": SimpleNamespace(
+            name="wave",
+            state="FAILED",
+            array_id=900,
+            array_task_id=1,
+            submit_time=5001.0,
+        )
+    }
+    slurm.check_previous_jobs(directory, accounting=True)
+    kwargs = db.JobFilter.call_args.kwargs
+    assert kwargs["names"] == ["wave"]
+    assert kwargs["start_time"] == 4940
+    assert "ids" not in kwargs
+    db.Jobs.load.return_value = {
+        "900_1": SimpleNamespace(
+            name="wave",
+            state="FAILED",
+            array_id=900,
+            array_task_id=1,
+            submit_time=5001.0,
+        ),
+        "901_1": SimpleNamespace(
+            name="wave",
+            state="FAILED",
+            array_id=901,
+            array_task_id=1,
+            submit_time=5001.0,
+        ),
+    }
+    with pytest.raises(ExecutionStateUnknownError, match="Cannot confirm"):
+        slurm.check_previous_jobs(directory, accounting=True)
+
+
 def test_restart_accounting_rejects_stale_timestamp(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
     monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)

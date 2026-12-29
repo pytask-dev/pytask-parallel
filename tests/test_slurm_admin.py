@@ -293,6 +293,76 @@ def test_inspect_stopped_marker_with_teardown_errors_is_not_cleanable(tmp_path):
     assert allocation.exists()
 
 
+def test_inspect_completed_record_with_teardown_errors_is_not_cleanable(tmp_path):
+    work_dir = tmp_path / "jobs"
+    allocation = _job_dir(
+        work_dir,
+        "allocation",
+        name="alloc",
+        number=700,
+        state="COMPLETED",
+        kind="allocation",
+    )
+    (allocation / "stopped").write_text(
+        json.dumps(
+            {
+                "reason": "stopped",
+                "tasks_completed": 1,
+                "time": 0,
+                "teardown_errors": ["boom"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = Mock()
+    client.Jobs.load.return_value = {
+        700: SimpleNamespace(name="alloc", state="COMPLETED")
+    }
+    report = slurm_admin.inspect_jobs(work_dir, client=client)
+    item = _by_folder(report)["allocation"]
+    assert item["classification"] == "uncertain"
+    assert any("teardown failed" in text for text in item["diagnostics"])
+    cleaned = slurm_admin.reconcile_jobs(work_dir, action="clean", client=client)
+    assert cleaned["jobs"][0]["applied"] == "none"
+    assert allocation.exists()
+
+
+def test_inspect_idless_array_accounting_by_name_and_creation_time(
+    tmp_path, monkeypatch
+):
+    work_dir = tmp_path / "jobs"
+    _job_dir(
+        work_dir,
+        "element-1",
+        name="wave",
+        created_at=5000.0,
+        state="SUBMITTING",
+        array_task_id=1,
+        array_size=2,
+    )
+    db = Mock()
+    db.Jobs.load.return_value = {
+        "900_1": SimpleNamespace(
+            name="wave",
+            state="FAILED",
+            array_id=900,
+            array_task_id=1,
+            submit_time=5001.0,
+        )
+    }
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    client = Mock()
+    client.Jobs.load.return_value = {}
+    report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
+    item = _by_folder(report)["element-1"]
+    assert item["classification"] == "terminal_without_result"
+    assert item["controller_state"] == "FAILED"
+    kwargs = db.JobFilter.call_args.kwargs
+    assert kwargs["names"] == ["wave"]
+    assert kwargs["start_time"] == 4940
+    assert "ids" not in kwargs
+
+
 def test_cancel_idless_array_by_name_directory_and_element_identifier(tmp_path):
     work_dir = tmp_path / "jobs"
     for index in (1, 2):

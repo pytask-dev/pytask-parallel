@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from typing import cast
 from unittest.mock import Mock
+from unittest.mock import call
 
 import cloudpickle
 import pytest
@@ -298,6 +299,72 @@ def test_array_grouped_pending_row_and_progress(tmp_path):
         assert all(item.detail == "Resources" for item in progress)
     finally:
         backend.shutdown()
+
+
+def test_array_element_cancel_retry_targets_only_element(tmp_path):
+    client = Mock()
+    rows = {
+        "100_1": SimpleNamespace(
+            name="wave",
+            state="RUNNING",
+            state_reason=None,
+            array_id=100,
+            array_task_id=1,
+            array_tasks_waiting=None,
+        ),
+        "100_2": SimpleNamespace(
+            name="wave",
+            state="RUNNING",
+            state_reason=None,
+            array_id=100,
+            array_task_id=2,
+            array_tasks_waiting=None,
+        ),
+    }
+    client.Jobs.load.return_value = rows
+    monitor = SlurmMonitor(1)
+    monitor.client = client
+    directory = tmp_path / "job"
+    directory.mkdir()
+    job = slurm.SlurmJob(client, 100, directory, index=2)
+    job.record = {"name": "wave"}
+    job.running_ids = set()
+    monitor.jobs["wave"] = (job, 30)
+    client.Job.return_value.cancel.side_effect = [RuntimeError("offline"), None]
+    assert not job.cancel()
+    assert not job.cancel_sent
+    monitor._retry_cancellations(monitor.jobs)  # noqa: SLF001
+    assert job.cancel_sent
+    assert client.Job.call_args_list == [call("100_2"), call("100_2")]
+    client.Job.assert_any_call("100_2")
+    assert all(call_args.args != (100,) for call_args in client.Job.call_args_list)
+
+
+def test_array_element_cancel_retry_cancels_grouped_pending_element(tmp_path):
+    client = Mock()
+    client.Jobs.load.return_value = {
+        100: SimpleNamespace(
+            name="wave",
+            state="PENDING",
+            state_reason="Resources",
+            array_id=100,
+            array_task_id=None,
+            array_tasks_waiting="2",
+        )
+    }
+    monitor = SlurmMonitor(1)
+    monitor.client = client
+    directory = tmp_path / "job"
+    directory.mkdir()
+    job = slurm.SlurmJob(client, 100, directory, index=2)
+    job.record = {"name": "wave"}
+    job.running_ids = set()
+    job.requested = True
+    job.cancel_since = 0.0
+    monitor.jobs["wave"] = (job, 30)
+    monitor._retry_cancellations(monitor.jobs)  # noqa: SLF001
+    assert job.cancel_sent
+    client.Job.assert_called_once_with("100_2")
 
 
 def test_array_element_cancel_and_name_verification(tmp_path):

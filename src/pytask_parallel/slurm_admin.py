@@ -360,11 +360,15 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
         if entry.kind == "job" and (entry.data or {}).get("kind") == "allocation":
             report["result"] = "none"
         stopped, stopped_error = (False, None)
+        preserved_diagnostics = False
         if (entry.data or {}).get("kind") == "allocation":
             stopped, stopped_error = _stopped_marker(entry.directory)
+            preserved_diagnostics = stopped_error is not None
             if stopped_error is not None:
                 report["diagnostics"].append(stopped_error)
-        if meta.state in slurm_api._TERMINAL or stopped:  # noqa: SLF001
+        if (
+            not preserved_diagnostics and (meta.state in slurm_api._TERMINAL or stopped)  # noqa: SLF001
+        ):
             terminal_evidence[id(entry)] = True
         state, _state_number, reason = _match_entry_state(entry, rows)
         if state is not None:
@@ -374,7 +378,9 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
                 report["diagnostics"].append(
                     "Controller record name does not match this job record."
                 )
-            elif state in slurm_api._TERMINAL:  # noqa: SLF001
+            elif (
+                not preserved_diagnostics and state in slurm_api._TERMINAL  # noqa: SLF001
+            ):
                 terminal_evidence[id(entry)] = True
     unique_missing: list[_Entry] = []
     for entry in valid_jobs:

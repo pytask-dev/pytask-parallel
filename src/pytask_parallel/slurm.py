@@ -843,7 +843,7 @@ def _history_ids(
         return {}, error
 
 
-def _history_array(
+def _history_array(  # noqa: C901, PLR0912, PLR0915
     records: Sequence[_PriorJob],
     *,
     db: SlurmDatabase | None = None,
@@ -853,28 +853,100 @@ def _history_array(
         return {}, None
     try:
         database = db if db is not None else _get_slurm_db()
-        ids = sorted({record.number for record in records if record.number is not None})
-        if not ids:
-            return {}, None
-        rows = database.Jobs.load(database.JobFilter(ids=ids))
-        results = {}
-        for record in records:
-            for key, row in rows.items():
-                array_id, task_id = _array_row_identity(key, row)
-                if array_id is None:
-                    array_id = key if isinstance(key, int) else None
-                if (
-                    array_id == record.number
-                    and task_id == record.array_task_id
-                    and _same_job_name(record.name, getattr(row, "name", None))
-                    and getattr(row, "state", None) in _TERMINAL
-                ):
-                    results[record.identity] = row.state
-                    break
-        return results, None  # noqa: TRY300
     except Exception as error:  # noqa: BLE001
         logging.getLogger(__name__).warning("Slurm accounting unavailable: %s", error)
         return {}, error
+    results: dict[str, str] = {}
+    errors: list[Exception] = []
+    id_records = [record for record in records if record.number is not None]
+    if id_records:
+        try:
+            rows = database.Jobs.load(
+                database.JobFilter(
+                    ids=sorted(
+                        {record.number for record in id_records if record.number}
+                    )
+                )
+            )
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "Slurm accounting unavailable: %s", error
+            )
+            errors.append(error)
+        else:
+            for record in id_records:
+                for key, row in rows.items():
+                    array_id, task_id = _array_row_identity(key, row)
+                    if array_id is None:
+                        array_id = key if isinstance(key, int) else None
+                    if (
+                        array_id == record.number
+                        and task_id == record.array_task_id
+                        and _same_job_name(record.name, getattr(row, "name", None))
+                        and getattr(row, "state", None) in _TERMINAL
+                    ):
+                        results[record.identity] = row.state
+                        break
+    name_records = [record for record in records if record.number is None]
+    if name_records:
+        kwargs: dict[str, Any] = {
+            "names": sorted({record.name for record in name_records})
+        }
+        timestamps = [
+            record.created_at
+            for record in name_records
+            if record.created_at is not None
+        ]
+        if timestamps:
+            kwargs["start_time"] = max(0, int(min(timestamps)) - 60)
+        try:
+            rows = database.Jobs.load(database.JobFilter(**kwargs))
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "Slurm accounting unavailable: %s", error
+            )
+            errors.append(error)
+        else:
+            for record in name_records:
+                candidates: dict[tuple[object, object], str] = {}
+                same_name_rows = 0
+                for key, row in rows.items():
+                    if not _same_job_name(record.name, getattr(row, "name", None)):
+                        continue
+                    same_name_rows += 1
+                    state = getattr(row, "state", None)
+                    if state not in _TERMINAL:
+                        continue
+                    array_id, task_id = _array_row_identity(key, row)
+                    if task_id != record.array_task_id:
+                        continue
+                    submit_time = getattr(row, "submit_time", None)
+                    if (
+                        submit_time is not None
+                        and record.created_at is not None
+                        and submit_time < record.created_at - 60
+                    ):
+                        continue
+                    candidates[(array_id, key)] = state
+                if len(candidates) == 1:
+                    results[record.identity] = next(iter(candidates.values()))
+                elif len(candidates) > 1:
+                    errors.append(
+                        ValueError(
+                            "ambiguous accounting rows for ID-less Slurm array "
+                            f"record {record.name}[{record.array_task_id}]"
+                        )
+                    )
+                elif same_name_rows:
+                    errors.append(
+                        ValueError(
+                            "accounting lacks element identity for ID-less Slurm "
+                            f"array record {record.name}[{record.array_task_id}]"
+                        )
+                    )
+    if errors:
+        return results, errors[0]
+    return results, None
 
 
 def _history_names(
@@ -1164,7 +1236,7 @@ class SlurmJob(Future[TaskResult]):
         with _RPC, self._lock:
             self._attempt_cancel()
 
-    def cancel_snapshot_request(self) -> tuple[int, str | None] | None:
+    def cancel_snapshot_request(self) -> tuple[int, str | None, int | None] | None:
         """Return lookup fields while cancellation still needs confirmation."""
         with self._lock:
             if (
@@ -1175,7 +1247,7 @@ class SlurmJob(Future[TaskResult]):
                 or self.completed
             ):
                 return None
-            return self.number, self.record.get("name")
+            return self.number, self.record.get("name"), self.index
 
     def cancel_snapshot_ready(
         self,
@@ -1593,11 +1665,11 @@ class SlurmMonitor:
     ) -> None:
         if self.stop.is_set():
             return
-        requests: list[tuple[SlurmJob, int, str | None]] = []
+        requests: list[tuple[SlurmJob, int, str | None, int | None]] = []
         for job, _ in pending.values():
             request = job.cancel_snapshot_request()
             if request is not None:
-                requests.append((job, request[0], request[1]))
+                requests.append((job, request[0], request[1], request[2]))
         if not requests:
             return
         with _RPC:
@@ -1605,21 +1677,25 @@ class SlurmMonitor:
                 return
             try:
                 snapshot = self.client.Jobs.load(
-                    ids=sorted({number for _, number, _ in requests})
+                    ids=sorted({number for _, number, _, _ in requests})
                 )
             except Exception as error:  # noqa: BLE001
-                for job, _, _ in requests:
+                for job, _, _, _ in requests:
                     job.cancel_snapshot_mark(error=error)
                 return
-            for job, number, expected in requests:
+            for job, number, expected, index in requests:
                 if self.stop.is_set():
                     return
-                if not job.cancel_snapshot_ready(
-                    number, expected, snapshot.get(number), None
-                ):
+                row = (
+                    _find_array_row(snapshot, number, index)
+                    if index is not None
+                    else snapshot.get(number)
+                )
+                if not job.cancel_snapshot_ready(number, expected, row, None):
                     continue
+                target: int | str = f"{number}_{index}" if index is not None else number
                 try:
-                    self.client.Job(number).cancel()
+                    self.client.Job(target).cancel()
                 except Exception as error:  # noqa: BLE001
                     job.cancel_snapshot_mark(error=error)
                 else:
@@ -2455,6 +2531,9 @@ class SlurmBackend:
             self._manager.close()
         if self._persistent is not None:
             self._persistent.close()
+        close = getattr(self.runtime, "close", None)
+        if callable(close):
+            close()
         self.monitor.release()
 
     def capacity(self, n_workers: int, max_pending: int | None) -> Capacity:

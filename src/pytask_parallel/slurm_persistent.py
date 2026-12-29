@@ -648,7 +648,12 @@ class PersistentManager:
                 unknown=not job.completed,
             )
             return
-        if (job.directory / "cancelled").exists() and job.requested:
+        cancelled_marker = job.directory / "cancelled"
+        cancel_marker = job.directory / "cancel"
+        if cancelled_marker.exists() and (job.requested or cancel_marker.exists()):
+            job.requested = True
+            if job.cancel_since is None:
+                job.cancel_since = slurm_api.monotonic()
             job.record_state(state="CANCELLED")
             job.update("CANCELLED", self.backend.grace)
             job.observe(None)

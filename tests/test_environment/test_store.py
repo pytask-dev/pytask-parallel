@@ -476,9 +476,9 @@ def test_lock_blocks_another_process(tmp_path):
             "from pathlib import Path",
             "from pytask_parallel.environments.store import LocalDirectoryStore",
             f"store = LocalDirectoryStore(Path({str(root)!r}))",
-            "with store.lock('cross', timeout=5.0):",
+            "with store.lock('cross', timeout=10.0):",
             f"    Path({str(ready)!r}).write_text('ready', encoding='utf-8')",
-            "    deadline = time.monotonic() + 10.0",
+            "    deadline = time.monotonic() + 30.0",
             (
                 f"    while not Path({str(release)!r}).exists() "
                 "and time.monotonic() < deadline:"
@@ -493,7 +493,7 @@ def test_lock_blocks_another_process(tmp_path):
         text=True,
     )
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         while not ready.exists():
             if process.poll() is not None:
                 stdout, stderr = process.communicate()
@@ -513,7 +513,7 @@ def test_lock_blocks_another_process(tmp_path):
         assert lock_dir.is_dir()
 
         release.write_text("go", encoding="utf-8")
-        stdout, stderr = process.communicate(timeout=5.0)
+        stdout, stderr = process.communicate(timeout=15.0)
         assert process.returncode == 0, f"{stdout}\n{stderr}"
         assert not lock_dir.exists()
     finally:

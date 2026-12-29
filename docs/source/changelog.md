@@ -9,6 +9,9 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
+- Add lazy [environment provisioning](environment_provisioning.md) for opt-in executors
+  with `uv.lock`, `pixi.lock`, or prebuilt Apptainer images and content-addressed source
+  snapshots. ({issue}`246`)
 
 ## 0.6.0 - 2026-12-26
 

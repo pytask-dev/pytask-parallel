@@ -112,6 +112,9 @@ include = [ "src/**/__init__.py" ]
 [tool.ty.overrides.rules]
 unused-ignore-comment = "ignore"
 
+[tool.typos.default.extend-words]
+certifi = "certifi"
+
 [tool.pytest]
 # Do not add src since it messes with the loading of pytask-parallel as a plugin.
 ini_options.testpaths = [ "tests" ]

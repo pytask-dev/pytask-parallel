@@ -65,8 +65,8 @@ WSL. Windows reaches it through WSL localhost forwarding.
 All of `login`, `slurmctld`, `compute1`, and `compute2` mount the same named volume at
 the identical absolute path `/shared` (mode `1777`). The cluster name is `pytask-test`,
 the partition is `debug`, and accounting users/accounts `pytask` and `root` are created
-idempotently. The fixture Linux user `pytask` (UID 1001) can SSH with the generated key;
-`root` is also key-enabled. Password authentication is disabled.
+idempotently. The fixture Linux user `pytask` (UID 1001) can SSH with the generated key
+only. Password authentication and root SSH login are disabled.
 
 The fixture disables cgroup enforcement (`cgroup.conf` points `cgroup/v1` at a fake
 `/tmp/cgroup` mountpoint and `JobAcctGatherType=jobacct_gather/none`) so it runs without

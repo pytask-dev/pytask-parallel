@@ -301,9 +301,18 @@ Feature-specific live tests in owning PRs should:
   `PYTASK_LIVE_SLURM_*` via `$GITHUB_ENV`, and runs `pytest -m live`.
 - On weekly schedule and `workflow_dispatch`, the same job sets
   `PYTASK_LIVE_SLURM_EXTENDED=1`, enabling the controller-restart/accounting test.
+- If the checked-out branch contains feature Slurm live tests
+  (`tests/test_slurm_live.py` or `tests/test_slurm_basic_live.py`), a follow-up step
+  copies the checkout into the fixture's `login` container, installs the branch and
+  pinned pytask there, and runs `pytest -m live` inside the submission host with
+  `PYTASK_LIVE_SLURM=1` and `/shared` configured. On the infrastructure branch itself
+  that step skips because no feature tests are present; once this workflow is on `main`,
+  relevant feature PRs automatically exercise their live Slurm tests.
 - Cleanup runs in an `if: always()` step with a bounded timeout. On failure, bounded
   fixture logs are collected and uploaded as an artifact. The job has a 30-minute
-  overall timeout; no global Docker prune is performed.
+  overall timeout; no global Docker prune is performed. Slurm `cleanup` refuses to
+  delete local credentials while Docker is unavailable and verifies project containers,
+  volumes, and networks are gone; WSL `cleanup` keeps its own state removal idempotent.
 
 The workflow runs the default unit suite separately; existing feature test suites remain
 unchanged when live environment variables are absent.

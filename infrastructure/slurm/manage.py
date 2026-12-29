@@ -28,6 +28,7 @@ from infrastructure.fixture_common import parse_positive_float
 from infrastructure.fixture_common import parse_sinfo_node_states
 from infrastructure.fixture_common import poll_until
 from infrastructure.fixture_common import read_endpoint
+from infrastructure.fixture_common import restrict_private_path
 from infrastructure.fixture_common import run_command
 from infrastructure.fixture_common import run_ssh
 from infrastructure.fixture_common import state_root
@@ -135,7 +136,6 @@ def _tail(text: str, limit: int = 4000) -> str:
 def _check_port_available(port: int) -> None:
     for family, host in ((socket.AF_INET, "127.0.0.1"),):
         with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind((host, port))
             except OSError as exc:
@@ -190,6 +190,9 @@ def _ensure_ssh_credentials(port: int) -> dict[str, str]:
             public_key.chmod(0o644)
         except OSError:
             pass
+    restrict_private_path(ssh_dir, directory=True)
+    restrict_private_path(host_key)
+    restrict_private_path(client_key)
 
     host_pub_text = host_pub.read_text(encoding="utf-8").strip()
     client_pub_text = client_pub.read_text(encoding="utf-8").strip()
@@ -607,54 +610,67 @@ def cmd_down(args: argparse.Namespace) -> int:
 def cmd_cleanup(args: argparse.Namespace) -> int:
     timeout = parse_positive_float(args.timeout)
     port = _port()
-    docker_available = False
     try:
         _check_docker()
-        docker_available = True
     except FixtureError as exc:
-        print(f"Warning: {exc}", file=sys.stderr)
-    if docker_available:
-        result = _compose(
-            ["down", "-v", "--remove-orphans", "--timeout", "20"],
-            port=port,
-            timeout=timeout,
+        msg = (
+            f"Cannot clean up Slurm fixture Docker resources: {exc}. "
+            "Local credentials were kept so a later cleanup can remove the "
+            "fixture consistently."
         )
-        if result.returncode != 0:
-            msg = _format_failure("docker compose cleanup failed", result)
-            raise FixtureError(msg)
-        containers = run_command(
-            [
-                _docker(),
-                "ps",
-                "-aq",
-                "--filter",
-                f"label=com.docker.compose.project={_project()}",
-            ],
-            timeout=20,
+        raise FixtureError(msg) from exc
+    result = _compose(
+        ["down", "-v", "--remove-orphans", "--timeout", "20"],
+        port=port,
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        msg = _format_failure("docker compose cleanup failed", result)
+        raise FixtureError(msg)
+    containers = run_command(
+        [
+            _docker(),
+            "ps",
+            "-aq",
+            "--filter",
+            f"label=com.docker.compose.project={_project()}",
+        ],
+        timeout=20,
+    )
+    volumes = run_command(
+        [
+            _docker(),
+            "volume",
+            "ls",
+            "-q",
+            "--filter",
+            f"label=com.docker.compose.project={_project()}",
+        ],
+        timeout=20,
+    )
+    networks = run_command(
+        [
+            _docker(),
+            "network",
+            "ls",
+            "-q",
+            "--filter",
+            f"label=com.docker.compose.project={_project()}",
+        ],
+        timeout=20,
+    )
+    leftover = [
+        line.strip()
+        for text in (containers.stdout, volumes.stdout, networks.stdout)
+        for line in text.splitlines()
+        if line.strip()
+    ]
+    if leftover:
+        msg = (
+            f"Fixture cleanup left Docker resources behind for project "
+            f"{_project()}: {leftover}"
         )
-        volumes = run_command(
-            [
-                _docker(),
-                "volume",
-                "ls",
-                "-q",
-                "--filter",
-                f"label=com.docker.compose.project={_project()}",
-            ],
-            timeout=20,
-        )
-        leftover = [
-            line.strip()
-            for text in (containers.stdout, volumes.stdout)
-            for line in text.splitlines()
-            if line.strip()
-        ]
-        if leftover:
-            msg = (
-                f"Fixture cleanup left Docker resources behind for project "
-                f"{_project()}: {leftover}"
-            )
-            raise FixtureError(msg)
+        raise FixtureError(msg)
     shutil.rmtree(_slurm_state_dir(), ignore_errors=True)
     _endpoint_file().unlink(missing_ok=True)
     print(

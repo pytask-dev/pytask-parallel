@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import shlex
+import subprocess
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,6 +18,7 @@ import pytest
 
 from infrastructure.fixture_common import known_hosts_entry
 from infrastructure.fixture_common import run_ssh
+from infrastructure.fixture_common import ssh_command
 from tests.test_infrastructure._support import env_kwargs
 from tests.test_infrastructure._support import load_live_env
 from tests.test_infrastructure._support import require_env
@@ -135,6 +137,44 @@ def test_identity_linux_workspace_and_host_key(
         bad_known_hosts.unlink(missing_ok=True)
 
 
+def test_wrong_username_is_rejected_without_authentication(
+    wsl: dict[str, str], connection: dict[str, object]
+) -> None:
+    returncode, _, stderr = _run(
+        connection,
+        "true",
+        check=False,
+        user=f"not-{wsl['PYTASK_LIVE_SSH_USER']}",
+        timeout=15.0,
+    )
+    assert returncode != 0
+    assert "permission denied" in stderr.casefold()
+
+
+def test_binary_stdin_and_stdout_are_preserved(
+    wsl: dict[str, str], connection: dict[str, object]
+) -> None:
+    del wsl
+    payload = b"\x00\xff\x8bhello\r\n\x00"
+    command = ssh_command(
+        host=str(connection["host"]),
+        port=int(connection["port"]),
+        user=str(connection["user"]),
+        identity_file=Path(connection["identity_file"]),
+        known_hosts_file=Path(connection["known_hosts_file"]),
+        remote_command="cat",
+    )
+    result = subprocess.run(
+        command,
+        input=payload,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == payload
+
+
 def test_remote_python_uv_pixi_probe(
     wsl: dict[str, str], connection: dict[str, object]
 ) -> None:
@@ -147,9 +187,15 @@ def test_remote_python_uv_pixi_probe(
     assert lines[0].startswith("Python 3.")
     version = tuple(int(part) for part in lines[0].split()[1].split(".")[:2])
     assert version >= (3, 11)
-    assert lines[1].startswith("/home/tobia/") or lines[1].startswith(
-        "/tmp/pytask-infrastructure/"
-    )
+    remote_home = wsl.get("PYTASK_LIVE_SSH_REMOTE_HOME", "").rstrip("/")
+    if remote_home:
+        assert lines[1].startswith(remote_home + "/") or lines[1].startswith(
+            "/tmp/pytask-infrastructure/"
+        )
+    else:
+        assert lines[1].startswith("/home/") or lines[1].startswith(
+            "/tmp/pytask-infrastructure/"
+        )
     assert lines[2].startswith("uv ")
     assert lines[3].endswith("/uv")
     parsed_version = ast.literal_eval(lines[4])

@@ -6,10 +6,12 @@ imported by the fixture management scripts and by the test suite.
 
 from __future__ import annotations
 
+import getpass
 import json
 import math
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -68,7 +70,7 @@ def state_root() -> Path:
     else:
         root = Path(tempfile.gettempdir()) / "pytask-infrastructure"
     root.mkdir(parents=True, exist_ok=True)
-    _restrict_mode(root, 0o700)
+    restrict_private_path(root, directory=True)
     return root
 
 
@@ -80,10 +82,33 @@ def _restrict_mode(path: Path, mode: int) -> None:
         pass
 
 
+def restrict_private_path(path: Path, *, directory: bool = False) -> None:
+    """Restrict a secret file or private directory to the current user."""
+    if os.name != "nt":
+        _restrict_mode(path, 0o700 if directory else 0o600)
+        return
+    icacls = shutil.which("icacls")
+    if icacls is None:
+        return
+    whoami = run_command(["whoami"], timeout=10)
+    user = whoami.stdout.strip() or os.environ.get("USERNAME", getpass.getuser())
+    grant = f"{user}:(OI)(CI)F" if directory else f"{user}:F"
+    run_command(
+        [
+            icacls,
+            str(path),
+            "/inheritance:r",
+            "/grant:r",
+            grant,
+        ],
+        timeout=15,
+    )
+
+
 def ensure_private_dir(path: Path) -> Path:
     """Create a directory with owner-only permissions."""
     path.mkdir(parents=True, exist_ok=True)
-    _restrict_mode(path, 0o700)
+    restrict_private_path(path, directory=True)
     return path
 
 
@@ -95,6 +120,8 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
     _restrict_mode(tmp, mode)
     tmp.replace(path)
     _restrict_mode(path, mode)
+    if mode == 0o600:
+        restrict_private_path(path)
 
 
 def read_endpoint(path: Path) -> dict[str, object]:

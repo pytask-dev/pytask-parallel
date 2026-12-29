@@ -36,10 +36,18 @@ class FixtureSSHServer(asyncssh.SSHServer):
         self._authorized_keys = authorized_keys
 
     def begin_auth(self, username: str) -> bool:
-        return username == self._user
+        """Require public-key authentication for every username."""
+        del username
+        return True
 
     def public_key_auth_supported(self) -> bool:
         return True
+
+    def password_auth_supported(self) -> bool:
+        return False
+
+    def kbdint_auth_supported(self) -> bool:
+        return False
 
     def validate_public_key(self, username: str, key: Any) -> bool:
         if username != self._user:

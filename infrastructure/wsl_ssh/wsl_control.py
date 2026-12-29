@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import glob
 import json
 import os
 import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -112,10 +112,19 @@ def _find_or_install_uv(state_dir: Path, timeout: float) -> Path:
     found = shutil.which("uv")
     if found:
         candidates.append(found)
-    candidates.extend(sorted(glob.glob("/tmp/pytask-pdb-*/bin/uv")))
     for candidate in candidates:
         source = Path(candidate)
-        if source.is_file() and os.access(source, os.X_OK):
+        try:
+            info = source.lstat()
+        except OSError:
+            continue
+        trusted = (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o022
+            and os.access(source, os.X_OK)
+        )
+        if trusted:
             local_uv.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(local_uv.parent, 0o755)
             tmp = local_uv.with_name(f".uv.{os.getpid()}.tmp")
@@ -423,7 +432,6 @@ def _stop_server(state_dir: Path) -> dict[str, Any]:
 
 def _port_available(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(("127.0.0.1", port))
         except OSError:

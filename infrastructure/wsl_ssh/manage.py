@@ -27,7 +27,6 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import contextlib
 
 from infrastructure.fixture_common import FixtureError
 from infrastructure.fixture_common import atomic_write_text
@@ -37,6 +36,7 @@ from infrastructure.fixture_common import known_hosts_entry
 from infrastructure.fixture_common import parse_positive_float
 from infrastructure.fixture_common import poll_until
 from infrastructure.fixture_common import read_endpoint
+from infrastructure.fixture_common import restrict_private_path
 from infrastructure.fixture_common import run_command
 from infrastructure.fixture_common import run_ssh
 from infrastructure.fixture_common import state_root
@@ -157,25 +157,7 @@ def _wsl_json(
 
 
 def _restrict_windows_acl(path: Path) -> None:
-    if os.name != "nt":
-        with contextlib.suppress(OSError):
-            path.chmod(0o600)
-        return
-    icacls = shutil.which("icacls")
-    if icacls is None:
-        return
-    whoami = run_command(["whoami"], timeout=10)
-    user = whoami.stdout.strip() or os.environ.get("USERNAME", getpass.getuser())
-    run_command(
-        [
-            icacls,
-            str(path),
-            "/inheritance:r",
-            "/grant:r",
-            f"{user}:F",
-        ],
-        timeout=15,
-    )
+    restrict_private_path(path)
 
 
 def _ensure_client_key() -> Path:
@@ -216,7 +198,6 @@ def _ensure_client_key() -> Path:
 
 def _port_bindable_on_windows(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(("127.0.0.1", port))
         except OSError:

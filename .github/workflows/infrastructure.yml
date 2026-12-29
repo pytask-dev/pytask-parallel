@@ -75,6 +75,50 @@ jobs:
         run: >-
           uv run --group test pytest -q tests -m live -p no:cacheprovider
 
+      - name: Run feature Slurm live tests inside login container
+        timeout-minutes: 15
+        env:
+          PYTASK_SLURM_PROJECT: ${{ env.PYTASK_LIVE_SLURM_PROJECT }}
+        run: |
+          set -euo pipefail
+          feature_tests=()
+          for candidate in tests/test_slurm_live.py tests/test_slurm_basic_live.py; do
+            if [ -f "$candidate" ]; then
+              feature_tests+=("$candidate")
+            fi
+          done
+          if [ "${#feature_tests[@]}" -eq 0 ]; then
+            echo "No feature Slurm live tests on this branch; skipping."
+            exit 0
+          fi
+          login="$(docker ps \
+            --filter "label=com.docker.compose.project=$PYTASK_SLURM_PROJECT" \
+            --filter "label=com.docker.compose.service=login" \
+            --format '{{.Names}}' | head -n 1)"
+          test -n "$login"
+          docker exec "$login" rm -rf /shared/pytask-feature-live
+          docker exec "$login" mkdir -p /shared/pytask-feature-live
+          tar --exclude=.git --exclude=.venv --exclude=.pytest_cache --exclude=.pytask \
+            -cf - . | docker exec -i "$login" tar -xf - -C /shared/pytask-feature-live
+          docker exec "$login" bash -lc '
+            set -euo pipefail
+            cd /shared/pytask-feature-live
+            uv venv /tmp/pytask-feature-live-venv --python 3.12
+            uv pip install --python /tmp/pytask-feature-live-venv/bin/python \
+              hatchling hatch-vcs setuptools-scm \
+              "pytask @ git+https://github.com/pytask-dev/pytask.git@9e57dc9c673d9598fb8fa9cea5b2bc68f178e69c"
+            SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 uv pip install \
+              --python /tmp/pytask-feature-live-venv/bin/python --no-deps --no-build-isolation -e .
+            uv pip install --python /tmp/pytask-feature-live-venv/bin/python \
+              --no-deps click click-default-group cloudpickle loky msgspec optree \
+              packaging pluggy rich typing-extensions universal-pathlib pytest tomli_w
+            export PYTASK_LIVE_SLURM=1
+            export PYTASK_LIVE_SLURM_SHARED_PATH=/shared
+            export PYTASK_LIVE_SLURM_PARTITION=debug
+            /tmp/pytask-feature-live-venv/bin/python -m pytest -o addopts= -q \
+              tests -m live -p no:cacheprovider
+          '
+
       - name: Collect fixture logs on failure
         if: failure()
         timeout-minutes: 2

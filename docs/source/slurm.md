@@ -71,16 +71,21 @@ unchanged task.
   your code can use them.
 - Set `partitions`, `account`, `qos` and `time_limit` directly on the executor. Use
   `default_resources` for per-job CPU, GPU and memory defaults.
-- `poll_interval` defaults to ten seconds and must be at least 0.001 seconds. Executors
-  with the same interval share one controller query per poll within a build. That query
-  runs `squeue` filtered to the submitting user, so respect your site's polling
-  guidelines and use a larger interval on shared clusters. Once Slurm confirms
-  completion, the monitor checks only the result file for that job.
+- `poll_interval` defaults to ten seconds and must be at least 0.001 seconds. The
+  monitor checks result files and capacity at this interval. Executors with the same
+  polling and status intervals share one monitor within a build.
+- `status_interval` defaults to 60 seconds and controls how often controller state is
+  queried. Queries use `squeue` for only the tracked job IDs and are reused between
+  refreshes. When a refresh shows no state changes, the next query interval grows by
+  10 seconds up to 180 seconds, then resets when a state changes or a job completes.
+  Set `status_interval = 0` to query on every poll.
 - `result_timeout` allows 300 seconds by default for a completed or missing job's result
   to appear, or for controller access to recover. After that grace period a job without
   a result fails as unknown instead of being checked indefinitely. It does not limit
-  queue time, runtime, or time spent in a controller command; each Slurm command runs in
-  a subprocess with a 30 second timeout. Use `time_limit` to bound runtime.
+  queue time, runtime, or command timeout. Use `time_limit` to bound runtime.
+- `command_timeout` defaults to 60 seconds for `sbatch`, `squeue`, and `sacct`;
+  `cancel_timeout` defaults to 10 seconds for `scancel`. Each Slurm command runs in a
+  subprocess and is terminated when its timeout expires.
 
 ## Customize a batch job
 
@@ -202,7 +207,7 @@ be queued. If controller access or a missing job's status remains unresolved pas
 either uncertain case pytask stops submitting tasks across all executors, even below
 `--max-failures`. Check the recorded name or job ID before retrying. A confirmed
 terminal failure follows the ordinary failure limit. Each Slurm command runs as a
-subprocess with a 30 second timeout, so a slow controller or accounting query cannot
+subprocess with a configurable timeout, so a slow controller or accounting query cannot
 block the coordinator indefinitely.
 
 The backend requests cancellation when pytask cancels a submitted future. If the

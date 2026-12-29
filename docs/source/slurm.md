@@ -97,7 +97,8 @@ unchanged task.
   timeout. Use `time_limit` to bound runtime.
 - `command_timeout` defaults to 60 seconds for `sbatch`, `squeue`, and `sacct`;
   `cancel_timeout` defaults to 10 seconds for `scancel`. Each Slurm command runs in a
-  subprocess and is terminated when its timeout expires.
+  subprocess and is terminated when its timeout expires. Monitor shutdown waits for an
+  in-flight poll to finish, which is bounded by these command timeouts.
 
 ## Customize a batch job
 
@@ -125,12 +126,13 @@ request. Configure the following optional settings directly on the executor.
 - `accounting = true` looks up missing controller records in Slurm's accounting database
   in batches, split into queries of at most 100 IDs or names. A failed chunk aborts the
   query as unavailable instead of returning partial history, so unresolved jobs are
-  retried rather than treated as absent. Known IDs are matched by ID and unique job name.
-  Records without an ID are looked up by unique job name and creation time. Slurm
-  returns `Submit` timestamps in the cluster's local time without an offset; run the
-  coordinator with the same timezone when relying on idless lookup. If accounting is
-  unavailable the executor continues checking result files. Leave it off on sites
-  without slurmdbd.
+  retried rather than treated as absent. Internal lookups query either IDs or names;
+  when a caller supplies both large lists, results are merged by job ID. Known IDs are
+  matched by ID and unique job name. Records without an ID are looked up by unique job
+  name and creation time. Slurm returns `Submit` timestamps in the cluster's local time
+  without an offset; run the coordinator with the same timezone when relying on idless
+  lookup. If accounting is unavailable the executor continues checking result files.
+  Leave it off on sites without slurmdbd.
 - `export = ["PATH", "HOME", "LD_LIBRARY_PATH"]` forwards only the listed submission
   variables. Each must exist when a task is submitted. Inherited `SLURM_*` variables are
   excluded unless listed, while Slurm can add scheduler variables for the new job. The
@@ -196,13 +198,18 @@ Before dispatching any tasks, including local tasks, pytask checks prior job rec
 each configured Slurm `work_dir`. This check runs for every configured Slurm executor,
 even when no task routes to that profile. `work_dir` expands `~` and environment
 variables and is anchored at the project root; workspace snapshot exclusion uses the
-same expansion. Existing paths are validated before their records are read: symlinked
-paths, non-directories, work directories with group or world permissions, and POSIX
-ancestor directories that are owned by another user or writable by group or others
-without the sticky bit are rejected. Temporary sticky directories such as `/tmp` remain
-usable. Give each project a private directory on the same cluster and keep that path
-stable between builds. A job that is still active or whose termination cannot be
-verified blocks the build. The message identifies the first conflicting record.
+same expansion. Existing paths are validated before their records are read:
+symlinked paths, non-directories, work directories with group or world permissions,
+and POSIX ancestor directories that are owned by another user or writable by group or
+others without the sticky bit are rejected. Root-level platform symlinks that resolve
+to a safe root-owned directory (for example `/tmp` on macOS) are accepted, but a
+symlinked `work_dir` itself is not. Group-writable or differently owned shared project
+roots do not meet the ancestor requirement; place `work_dir` in a directory owned by
+you, such as a private directory under your home or scratch area on the same cluster.
+Temporary directories under a normal root-owned sticky `/tmp` remain usable. Keep the
+chosen path stable between builds. A job that is still active or whose termination
+cannot be verified blocks the build. The message identifies the first conflicting
+record.
 
 1. Check the job name and ID using the commands above. Wait for active jobs to finish or
    cancel them after verifying ownership. Allow time for cancellation to complete.
@@ -249,9 +256,12 @@ against the project root. Job files contain executable pickles and may include
 sensitive task data. Limit environment export when the submitting process has credentials.
 The backend writes `job.sh` with Unix line endings and mode `0600` via a private
 temporary file and atomic replacement, so pre-existing symlinks are not followed, and
-rejects a symlinked `standard_output`. The backend removes job files after reading a
-valid result. Inspect and remove leftover directories only after confirming that their
-jobs have stopped.
+rejects a pre-existing symlinked `standard_output`. That `job.log` check is best-effort:
+it cannot close a race between validation and the scheduler opening the file, and it
+does not protect output paths whose parent directory is shared or untrusted. The
+backend relies on the private job directory below `work_dir` for this protection. The
+backend removes job files after reading a valid result. Inspect and remove leftover
+directories only after confirming that their jobs have stopped.
 ```
 
 ## Resource accounting and migration

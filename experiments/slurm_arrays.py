@@ -49,6 +49,7 @@ class Element(SlurmJob):
         self.index: int | None = None
         self.name = ""
         self.stop = Event()
+        self.stop_sent = False
 
     @property
     def identity(self) -> str:
@@ -58,6 +59,7 @@ class Element(SlurmJob):
     def cancel(self) -> bool:
         """Only the submission thread decides whether the job reached Slurm."""
         self.stop.set()
+        self.requested = True
         if self.cancel_since is None:
             self.cancel_since = monotonic()
         return self.cancelled()
@@ -76,16 +78,21 @@ class Element(SlurmJob):
 
     def request_stop(self) -> None:
         """Only call after confirming the unique name in a controller snapshot."""
-        if self.stop.is_set() and not self.requested:
+        if self.stop.is_set() and not self.stop_sent:
             timeout = getattr(self.client, "cancel_timeout", 10)
             if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
                 timeout = 10
-            subprocess.run(  # noqa: S603
-                ["scancel", self.identity],  # noqa: S607
-                check=True,
-                timeout=timeout,
-            )
-            self.requested = True
+            try:
+                subprocess.run(  # noqa: S603
+                    ["scancel", self.identity],  # noqa: S607
+                    check=True,
+                    timeout=timeout,
+                )
+            except Exception as error:  # noqa: BLE001
+                self.cancel_error = str(error)
+                return
+            self.stop_sent = True
+            self.cancel_error = None
 
 
 def _waiting(indices: str, index: int) -> bool:

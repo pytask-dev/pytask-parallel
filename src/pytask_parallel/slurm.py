@@ -81,6 +81,11 @@ _FAILURES = {
 
 _TERMINAL = _FAILURES | {"COMPLETED"}
 _MAX_STATUS_INTERVAL = 180.0
+_StatusObservation = tuple[
+    dict[int | str, str | None],
+    dict[int | str, str | None],
+    dict[int | str, Exception],
+]
 
 
 def configure_slurm_timeouts(command_timeout: float, cancel_timeout: float) -> None:
@@ -186,6 +191,25 @@ def _work_dir_components(directory: Path) -> tuple[list[Path], Path]:
     return components, current
 
 
+def _is_filesystem_root(path: Path) -> bool:
+    return bool(path.anchor) and path == Path(path.anchor)
+
+
+def _is_safe_root_symlink(component: Path) -> bool:
+    """Allow root-owned system aliases such as macOS ``/tmp``."""
+    if os.name != "posix" or component.parent != Path("/"):
+        return False
+    try:
+        target = component.resolve(strict=True)
+        info = target.lstat()
+    except (OSError, RuntimeError):
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
+        return False
+    mode = stat.S_IMODE(info.st_mode)
+    return not (mode & 0o022) or bool(mode & stat.S_ISVTX)
+
+
 def _validate_posix_work_dir_component(
     directory: Path,
     component: Path,
@@ -223,6 +247,9 @@ def _validate_posix_work_dir_component(
 def validate_work_dir(directory: Path) -> None:
     """Reject symlinked, non-directory or insecure Slurm work directories."""
     components, final = _work_dir_components(directory)
+    if not components or _is_filesystem_root(final):
+        msg = f"Slurm work_dir {directory} must not be a filesystem root."
+        raise RuntimeError(msg)
     for component in components:
         try:
             info = os.lstat(component)
@@ -232,6 +259,8 @@ def validate_work_dir(directory: Path) -> None:
             msg = f"Cannot inspect Slurm work_dir {directory}: {error}"
             raise RuntimeError(msg) from error
         if stat.S_ISLNK(info.st_mode):
+            if component != final and _is_safe_root_symlink(component):
+                continue
             msg = (
                 f"Invalid symlinked Slurm work_dir {directory}: "
                 f"{component} is a symlink."
@@ -822,14 +851,7 @@ class SlurmMonitor:
         self.thread = Thread(target=self._monitor, name="pytask-slurm", daemon=True)
         self.owners = 0
         self._state_lock = RLock()
-        self._status_cache: (
-            tuple[
-                dict[int | str, str | None],
-                dict[int | str, str | None],
-                Exception | None,
-            ]
-            | None
-        ) = None
+        self._status_cache: _StatusObservation | None = None
         self._status_cache_keys: set[int | str] = set()
         self._status_cache_since: float | None = None
         self._next_status_interval = status_interval
@@ -856,22 +878,26 @@ class SlurmMonitor:
         while not self.stop.wait(self.interval):
             try:
                 self.poll()
-            except BaseException:
+            except Exception:
+                logging.getLogger(__name__).exception("Slurm monitor poll failed")
+            except BaseException as error:
                 if self.stop.is_set():
                     break
-                logging.getLogger(__name__).exception("Slurm monitor poll failed")
+                logging.getLogger(__name__).exception("Slurm monitor stopped")
+                try:
+                    self.fail_pending(f"Slurm monitor failed: {error!r}")
+                finally:
+                    self.stop.set()
+                break
 
-    def _controller_states(
+    def _controller_states(  # noqa: C901
         self,
         pending: dict[int | str, tuple[SlurmJob, float]],
         active: list[int | str],
-    ) -> tuple[
-        dict[int | str, str | None],
-        dict[int | str, str | None],
-        Exception | None,
-    ]:
+    ) -> _StatusObservation:
         states: dict[int | str, str | None] = {}
         reasons: dict[int | str, str | None] = {}
+        errors: dict[int | str, Exception] = {}
         meta = {key: pending[key][0].metadata() for key in active}
         try:
             snapshot = self.client.Jobs.load(
@@ -908,26 +934,22 @@ class SlurmMonitor:
                     and (number, expected) in history
                 ):
                     states[key] = history[(number, expected)]
-            if accounting_error is not None and any(
-                states[key] is None and meta[key][2] and meta[key][1] is not None
-                for key in active
-            ):
-                return states, reasons, accounting_error
+            if accounting_error is not None:
+                for key in active:
+                    number, name, accounting = meta[key]
+                    if states[key] is None and accounting and name is not None:
+                        errors[key] = accounting_error
         except Exception as error:  # noqa: BLE001
-            return {}, {}, error
-        return states, reasons, None
+            return {}, {}, dict.fromkeys(active, error)
+        return states, reasons, errors
 
     def _cached_controller_states(
         self,
         pending: dict[int | str, tuple[SlurmJob, float]],
         active: list[int | str],
-    ) -> tuple[
-        dict[int | str, str | None],
-        dict[int | str, str | None],
-        Exception | None,
-    ]:
+    ) -> _StatusObservation:
         if not active:
-            return {}, {}, None
+            return {}, {}, {}
         keys = set(active)
         now = monotonic()
         cache = self._status_cache
@@ -940,13 +962,13 @@ class SlurmMonitor:
             or any(pending[key][0].needs_status_refresh() for key in active)
         )
         if refresh:
-            states, reasons, failure = self._controller_states(pending, active)
-            if failure is not None:
+            states, reasons, errors = self._controller_states(pending, active)
+            if errors:
                 self._status_cache = None
                 self._status_cache_keys = set()
                 self._status_cache_since = None
                 self._next_status_interval = self.status_interval
-                return states, reasons, failure
+                return states, reasons, errors
             completed_at = monotonic()
             if cache is not None and self.status_interval > 0:
                 previous_states = cache[0]
@@ -960,15 +982,15 @@ class SlurmMonitor:
                         self._next_status_interval + 10,
                         max(self.status_interval, _MAX_STATUS_INTERVAL),
                     )
-            self._status_cache = (states, reasons, None)
+            self._status_cache = (states, reasons, {})
             self._status_cache_keys = keys
             self._status_cache_since = completed_at
-            return states, reasons, None
-        cached_states, cached_reasons, cached_failure = cache
+            return states, reasons, {}
+        cached_states, cached_reasons, cached_errors = cache
         return (
             {key: cached_states.get(key) for key in keys},
             {key: value for key, value in cached_reasons.items() if key in keys},
-            cached_failure,
+            cached_errors or {},
         )
 
     def _update_job(
@@ -976,24 +998,21 @@ class SlurmMonitor:
         key: int | str,
         job: SlurmJob,
         grace: float,
-        observation: tuple[
-            dict[int | str, str | None],
-            dict[int | str, str | None],
-            Exception | None,
-        ],
+        observation: _StatusObservation,
     ) -> None:
-        states, reasons, failure = observation
+        states, reasons, errors = observation
+        error = (errors or {}).get(key)
         try:
             if job.is_completed():
                 job.update("COMPLETED", grace)
-            elif failure is not None:
+            elif error is not None:
                 if not job.try_result():
-                    job.unavailable(failure, grace)
+                    job.unavailable(error, grace)
             else:
                 job.record_state(
-                    state=states[key] or "UNKNOWN", reason=reasons.get(key)
+                    state=states.get(key) or "UNKNOWN", reason=reasons.get(key)
                 )
-                job.update(states[key], grace)
+                job.update(states.get(key), grace)
         except Exception as error:  # noqa: BLE001
             try:
                 job.fail(
@@ -1022,7 +1041,11 @@ class SlurmMonitor:
             self._update_job(key, job, grace, observation)
 
     def close(self) -> None:
-        """Stop polling even when backend shutdown did not release the monitor."""
+        """Stop polling and wait for an in-flight poll.
+
+        Slurm commands have bounded timeouts, so the join is not given a
+        separate arbitrary timeout.
+        """
         with self._state_lock:
             self.stop.set()
             thread = self.thread
@@ -1190,7 +1213,11 @@ class SlurmBackend:
         self.monitor.release()
 
     def capacity(self, n_workers: int, max_pending: int | None) -> Capacity:
-        """Free pending slots for running jobs while retaining their worker slots."""
+        """Free pending slots for running jobs while retaining their worker slots.
+
+        ``len`` of the shared set is atomic under the interpreter GIL; no
+        iteration occurs here.
+        """
         if max_pending is None:
             return Capacity.fixed(n_workers)
         limit = min(n_workers, max_pending + len(self.running_ids))

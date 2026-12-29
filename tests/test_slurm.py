@@ -455,8 +455,7 @@ def test_unconfigure_settles_pending_jobs_before_runner_shutdown(tmp_path, monke
     assert not monitor.jobs
 
 
-@pytest.mark.parametrize("error", [RuntimeError("boom"), KeyboardInterrupt()])
-def test_monitor_loop_survives_poll_error(monkeypatch, error):
+def test_monitor_loop_survives_poll_error(monkeypatch):
     monitor = slurm.SlurmMonitor(0.01)
     calls = []
     recovered = Event()
@@ -464,7 +463,8 @@ def test_monitor_loop_survives_poll_error(monkeypatch, error):
     def poll():
         calls.append(1)
         if len(calls) == 1:
-            raise error
+            msg = "boom"
+            raise RuntimeError(msg)
         recovered.set()
         monitor.stop.set()
 
@@ -477,6 +477,34 @@ def test_monitor_loop_survives_poll_error(monkeypatch, error):
         monitor.thread.join(timeout=2)
     assert not monitor.thread.is_alive()
     assert len(calls) == 2
+
+
+def test_monitor_base_exception_fails_pending_and_stops(tmp_path, monkeypatch):
+    monitor = slurm.SlurmMonitor(0.01)
+    directory = tmp_path / "job"
+    directory.mkdir()
+    job = SlurmJob(Mock(), 1, directory)
+    job.record = {"task": "a", "name": "job"}
+    job.running_ids = set()
+    monitor.jobs["job"] = (job, 30)
+    calls = []
+
+    def poll():
+        calls.append(1)
+        msg = "stop"
+        raise KeyboardInterrupt(msg)
+
+    monkeypatch.setattr(monitor, "poll", poll)
+    monitor.thread.start()
+    try:
+        with pytest.raises(ExecutionStateUnknownError, match="monitor failed"):
+            job.result(timeout=2)
+    finally:
+        monitor.stop.set()
+        monitor.thread.join(timeout=2)
+    assert not monitor.thread.is_alive()
+    assert not monitor.jobs
+    assert len(calls) == 1
 
 
 def test_monitor_record_failure_keeps_job_tracking(tmp_path, monkeypatch):
@@ -1034,7 +1062,7 @@ def test_submit_uses_project_root_as_working_directory(tmp_path):
     executor = create_slurm_executor(session, worker=TaskWorker(), work_dir="jobs")
     backend = executor.backend.worker_backend
     assert isinstance(backend, slurm.SlurmBackend)
-    backend.directory.mkdir(parents=True)
+    backend.directory.mkdir(parents=True, mode=0o700)
     seen = {}
     client = backend.monitor.client = Mock()
 
@@ -1288,8 +1316,9 @@ def test_progress_from_existing_snapshots(tmp_path):
 
 
 def _prior_job(directory, name, number, state="RUNNING"):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = directory / name
-    folder.mkdir(parents=True)
+    folder.mkdir(mode=0o700)
     record = {"name": name, "state": state}
     if number is not None:
         record["job_id"] = number
@@ -1338,7 +1367,7 @@ def test_monitor_restart_resets_status_cache(monkeypatch):
     monkeypatch.setattr(slurm, "_get_slurm_client", Mock)
     monitor = slurm.SlurmMonitor(1, status_interval=60)
     monitor.initialize()
-    monitor._status_cache = ({}, {}, None)  # noqa: SLF001
+    monitor._status_cache = ({}, {}, {})  # noqa: SLF001
     monitor._status_cache_keys = {"old"}  # noqa: SLF001
     monitor._status_cache_since = 1.0  # noqa: SLF001
     monitor._next_status_interval = 170  # noqa: SLF001
@@ -1709,6 +1738,63 @@ def test_unconfigure_clears_checked_work_dirs(tmp_path, monkeypatch):
         assert check.call_count == 2
     finally:
         adapters.pytask_unconfigure(session)
+
+
+def test_accounting_failure_does_not_poison_known_job_states(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    client, db = Mock(), Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="healthy", state="RUNNING", state_reason=None)
+    }
+    healthy_dir, missing_dir = tmp_path / "healthy", tmp_path / "missing"
+    healthy_dir.mkdir()
+    missing_dir.mkdir()
+    monitor = slurm.SlurmMonitor(1, status_interval=60)
+    monitor.client = client
+    healthy = SlurmJob(client, 1, healthy_dir)
+    healthy.record = {"task": "a", "name": "healthy"}
+    healthy.accounting = True
+    healthy.running_ids = set()
+    missing = SlurmJob(client, 2, missing_dir)
+    missing.record = {"task": "b", "name": "missing"}
+    missing.accounting = True
+    missing.running_ids = set()
+    monitor.jobs.update({"healthy": (healthy, 10), "missing": (missing, 10)})
+    db.Jobs.load.side_effect = RuntimeError("accounting down")
+    monitor.poll()
+    assert not healthy.done()
+    assert healthy.outage_since is None
+    assert healthy.record["state"] == "RUNNING"
+    assert "healthy" in healthy.running_ids
+    assert missing.outage_since == 100.0
+    assert not missing.done()
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="ok",
+        stderr="",
+    )
+    (missing_dir / "result").write_bytes(cloudpickle.dumps(result))
+    db.Jobs.load.side_effect = None
+    db.Jobs.load.return_value = {2: SimpleNamespace(name="missing", state="COMPLETED")}
+    clock[0] = 105.0
+    monitor.poll()
+    assert healthy.outage_since is None
+    assert healthy.record["state"] == "RUNNING"
+    assert "healthy" in healthy.running_ids
+    assert not healthy.done()
+    assert missing.result(timeout=0).stdout == "ok"
+    assert not missing_dir.exists()
+
+
+def test_validate_work_dir_rejects_filesystem_root():
+    root = Path(Path.cwd().anchor)
+    with pytest.raises(RuntimeError, match="filesystem root"):
+        slurm.validate_work_dir(root)
 
 
 def test_result_read_releases_running_capacity(tmp_path):

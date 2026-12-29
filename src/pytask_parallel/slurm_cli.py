@@ -522,6 +522,12 @@ class _AccountingJobsAPI:
         self._client = client
 
     def load(self, job_filter: SlurmJobFilter | None = None) -> dict[int, SlurmJobInfo]:
+        """Load accounting rows, chunking large ID or name filters.
+
+        Small combined filters are passed to one ``sacct`` query. If either
+        list exceeds the chunk size, IDs and names are queried separately in
+        chunks and the parsed rows are merged by numeric job ID.
+        """
         ids = tuple(dict.fromkeys(job_filter.ids)) if job_filter is not None else ()
         names = tuple(dict.fromkeys(job_filter.names)) if job_filter is not None else ()
         start_time = job_filter.start_time if job_filter is not None else None

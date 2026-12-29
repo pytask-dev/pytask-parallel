@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
+_PERSIST_ATTEMPTS = 5
 
 
 def _atomic_write(path: Path, data: bytes, *, mode: int = 0o600) -> None:
@@ -112,21 +113,28 @@ class _State:
         self.update()
         self._thread.start()
 
+    def _persist(self, data: dict[str, object]) -> None:
+        for attempt in range(_PERSIST_ATTEMPTS):
+            try:
+                _write_json(self.directory / "state.json", data)
+            except OSError:
+                if attempt == _PERSIST_ATTEMPTS - 1:
+                    return
+                time.sleep(0.01)
+            else:
+                return
+
     def update(self, **fields: object) -> None:
         with self._lock:
             self._data.update(fields)
             self._data["heartbeat"] = time.time()
-            data = dict(self._data)
-            with contextlib.suppress(OSError):
-                _write_json(self.directory / "state.json", data)
+            self._persist(dict(self._data))
 
     def _heartbeat(self) -> None:
         while not self._stop.wait(1.0):
             with self._lock:
                 self._data["heartbeat"] = time.time()
-                data = dict(self._data)
-                with contextlib.suppress(OSError):
-                    _write_json(self.directory / "state.json", data)
+                self._persist(dict(self._data))
 
     def close(self) -> None:
         self._stop.set()
@@ -153,6 +161,10 @@ def _read_config(directory: Path) -> dict[str, object]:
     return data if isinstance(data, dict) else {}
 
 
+class _StopRequested(BaseException):
+    """Internal signal used to unwind a persistent worker without a result."""
+
+
 def _stop_signal_handler(
     stop_requested: Event, closing: list[bool]
 ) -> Callable[[int, object], None]:
@@ -161,7 +173,7 @@ def _stop_signal_handler(
         if closing[0] or stop_requested.is_set():
             return
         stop_requested.set()
-        raise KeyboardInterrupt
+        raise _StopRequested
 
     return handler
 
@@ -303,11 +315,15 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
                     ):
                         invocation = replace(invocation, persistent=True)
                     result = invocation(argument)
+                    if stop_requested.is_set():
+                        raise _StopRequested  # noqa: TRY301
                     if not isinstance(result, TaskResult):
                         msg = "Invalid worker result"
                         raise TypeError(msg)  # noqa: TRY301
                 except Exception as error:  # noqa: BLE001
                     result = _failure_result(error)
+                if stop_requested.is_set():
+                    raise _StopRequested  # noqa: TRY301
                 publish_result(task_dir, result)
                 completed += 1
                 state.update(state="idle", current_task=None, tasks_completed=completed)
@@ -321,7 +337,7 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
                 reason = "idle_timeout"
                 break
             time.sleep(poll_interval)
-    except KeyboardInterrupt:
+    except (_StopRequested, KeyboardInterrupt):
         reason = "signal"
     finally:
         closing[0] = True

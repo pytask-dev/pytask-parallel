@@ -266,6 +266,79 @@ def test_inspect_stopped_marker_is_terminal_for_allocation(tmp_path):
     assert item["classification"] == "terminal_without_result"
 
 
+def test_inspect_stopped_marker_with_teardown_errors_is_not_cleanable(tmp_path):
+    work_dir = tmp_path / "jobs"
+    allocation = _job_dir(
+        work_dir, "allocation", name="alloc", number=700, kind="allocation"
+    )
+    (allocation / "stopped").write_text(
+        json.dumps(
+            {
+                "reason": "stopped",
+                "tasks_completed": 1,
+                "time": 0,
+                "teardown_errors": ["boom"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = Mock()
+    client.Jobs.load.side_effect = ConnectionError("offline")
+    report = slurm_admin.inspect_jobs(work_dir, client=client)
+    item = _by_folder(report)["allocation"]
+    assert item["classification"] == "uncertain"
+    assert any("teardown failed" in text for text in item["diagnostics"])
+    cleaned = slurm_admin.reconcile_jobs(work_dir, action="clean", client=client)
+    assert cleaned["jobs"][0]["applied"] == "none"
+    assert allocation.exists()
+
+
+def test_cancel_idless_array_by_name_directory_and_element_identifier(tmp_path):
+    work_dir = tmp_path / "jobs"
+    for index in (1, 2):
+        _job_dir(
+            work_dir,
+            f"element-{index}",
+            name="wave",
+            state="SUBMITTING",
+            array_task_id=index,
+            array_size=2,
+        )
+    client = Mock()
+    rows = {
+        "100_1": SimpleNamespace(
+            name="wave",
+            state="RUNNING",
+            array_id=100,
+            array_task_id=1,
+            array_tasks_waiting=None,
+        ),
+        "100_2": SimpleNamespace(
+            name="wave",
+            state="PENDING",
+            array_id=100,
+            array_task_id=2,
+            array_tasks_waiting=None,
+        ),
+    }
+    client.Jobs.load.return_value = rows
+    report = slurm_admin.cancel_jobs(work_dir, ["100_1"], client=client, yes=True)
+    item = report["results"][0]
+    assert item["action"] == "cancel_job"
+    assert item["token"] == "100_1"  # noqa: S105
+    client.Job.assert_called_once_with("100_1")
+    client.Job.reset_mock()
+    report = slurm_admin.cancel_jobs(
+        work_dir, ["element-2"], client=client, dry_run=True
+    )
+    assert report["results"][0]["status"] == "would_cancel"
+    assert report["results"][0]["token"] == "100_2"  # noqa: S105
+    report = slurm_admin.cancel_jobs(work_dir, ["wave"], client=client, dry_run=True)
+    assert len(report["results"]) == 1
+    assert report["results"][0]["action"] == "cancel_array"
+    assert report["results"][0]["token"] == 100
+
+
 def test_reconcile_report_clean_archive(tmp_path, monkeypatch):
     work_dir = tmp_path / "jobs"
     safe_result = _job_dir(

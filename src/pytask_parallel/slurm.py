@@ -249,6 +249,35 @@ def _read_job_record(path: Path, *, kind: str = "job record") -> dict[str, Any] 
     return record
 
 
+def stopped_state(directory: Path) -> tuple[str, list[str], str | None]:
+    """Classify a persistent worker stopped marker as missing, valid or invalid."""
+    path = directory / "stopped"
+    try:
+        raw = _read_regular_bytes(path, "stopped marker")
+    except ExecutionStateUnknownError as error:
+        return "invalid", [], str(error)
+    if raw is None:
+        return "missing", [], None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "invalid", [], "Invalid stopped marker"
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("reason"), str)
+        or not data["reason"].strip()
+        or type(data.get("tasks_completed")) is not int
+        or data["tasks_completed"] < 0
+    ):
+        return "invalid", [], "Invalid stopped marker"
+    errors = data.get("teardown_errors", [])
+    if not isinstance(errors, list) or not all(
+        isinstance(error, str) for error in errors
+    ):
+        return "invalid", [], "Invalid worker session teardown errors"
+    return "valid", errors, None
+
+
 @dataclass(frozen=True)
 class _RecordMeta:
     """Validated scheduling fields from a job record."""
@@ -611,6 +640,8 @@ def _unfinished_records(directory: Path) -> dict[str, _PriorJob]:  # noqa: C901
         if meta.number is not None:
             numbers[meta.name] = meta.number
         if meta.state in _TERMINAL:
+            continue
+        if record.get("kind") == "allocation" and stopped_state(child)[0] == "valid":
             continue
         item = _PriorJob(
             meta.name,

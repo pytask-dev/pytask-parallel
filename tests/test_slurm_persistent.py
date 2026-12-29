@@ -348,6 +348,7 @@ def test_persistent_task_cancel_writes_marker_and_reuses_allocation(tmp_path):
         monitor.poll()
         assert job.cancelled()
         assert allocation.current is None
+        assert not job.directory.exists()
         next_task = _task(tmp_path, "next")
         next_job = backend.submit(next_task, next_task)
         assert next_job.number == 700
@@ -830,7 +831,7 @@ def test_persistent_worker_stop_signal_handler_is_idempotent():
     requested = Event()
     closing = [False]
     handler = persistent_worker._stop_signal_handler(requested, closing)  # noqa: SLF001
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(persistent_worker._StopRequested):  # noqa: SLF001
         handler(signal.SIGTERM, None)
     assert requested.is_set()
     handler(signal.SIGTERM, None)
@@ -855,7 +856,7 @@ def test_persistent_worker_installs_and_restores_signal_handlers(signum):
     try:
         assert installed
         assert signal.getsignal(signum) is not previous
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(persistent_worker._StopRequested):  # noqa: SLF001
             os.kill(os.getpid(), signum)
         assert requested.is_set()
     finally:
@@ -891,6 +892,48 @@ def test_persistent_worker_process_handles_sigterm_and_tears_down(tmp_path):
         assert process.returncode == 0
         stopped = json.loads((allocation.directory / "stopped").read_text())
         assert stopped["reason"] == "signal"
+        teardown = json.loads((allocation.directory / "teardown.json").read_text())
+        assert teardown["ok"] is True
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        backend.shutdown()
+
+
+def _slow_task_value() -> str:
+    time.sleep(60)
+    return "done"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX SIGTERM")
+def test_persistent_worker_sigterm_during_task_publishes_no_result(tmp_path):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    _monitor, backend = _backend(tmp_path, client, working_directory=tmp_path)
+    process = None
+    try:
+        task = TaskWithoutPath(name="slow", function=_slow_task_value)
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        argv = [
+            sys.executable,
+            "-m",
+            "pytask_parallel.workers.persistent",
+            str(allocation.directory),
+            str(tmp_path),
+        ]
+        process = subprocess.Popen(  # noqa: S603
+            argv, cwd=tmp_path, env=calls[0]["environment"]
+        )
+        _wait_for_file(job.directory / "running")
+        process.terminate()
+        process.wait(timeout=10)
+        assert process.returncode == 0
+        stopped = json.loads((allocation.directory / "stopped").read_text())
+        assert stopped["reason"] == "signal"
+        assert not (job.directory / "result").exists()
         teardown = json.loads((allocation.directory / "teardown.json").read_text())
         assert teardown["ok"] is True
     finally:

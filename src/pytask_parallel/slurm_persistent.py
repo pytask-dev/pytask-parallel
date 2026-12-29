@@ -60,31 +60,7 @@ def _write_json(path: Path, value: object) -> None:
 
 def _stopped_state(directory: Path) -> tuple[str, list[str], str | None]:
     """Classify the stopped marker as missing, valid or invalid."""
-    path = directory / "stopped"
-    try:
-        raw = slurm_api._read_regular_bytes(path, "stopped marker")  # noqa: SLF001
-    except ExecutionStateUnknownError as error:
-        return "invalid", [], str(error)
-    if raw is None:
-        return "missing", [], None
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return "invalid", [], "Invalid stopped marker"
-    if (
-        not isinstance(data, dict)
-        or not isinstance(data.get("reason"), str)
-        or not data["reason"].strip()
-        or type(data.get("tasks_completed")) is not int
-        or data["tasks_completed"] < 0
-    ):
-        return "invalid", [], "Invalid stopped marker"
-    errors = data.get("teardown_errors", [])
-    if not isinstance(errors, list) or not all(
-        isinstance(error, str) for error in errors
-    ):
-        return "invalid", [], "Invalid worker session teardown errors"
-    return "valid", errors, None
+    return slurm_api.stopped_state(directory)
 
 
 def _worker_state(directory: Path) -> tuple[str | None, float | None]:
@@ -677,6 +653,7 @@ class PersistentManager:
             job.update("CANCELLED", self.backend.grace)
             job.observe(None)
             allocation.current = None
+            slurm_api._remove_directory(job.directory)  # noqa: SLF001
             return
         if (job.directory / "running").exists() and not job.persistent_running:
             job.persistent_running = True

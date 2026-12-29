@@ -8,6 +8,7 @@ did not submit.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -43,6 +44,32 @@ def _write(root: Path, relative: str, content: str) -> None:
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(textwrap.dedent(content), encoding="utf-8")
+
+
+def _cleanup_owned_jobs(root: Path) -> None:
+    """Cancel jobs recorded in this test's private work directory."""
+    work_dir = root / ".pytask" / "slurm"
+    if not work_dir.is_dir():
+        return
+    job_ids: set[str] = set()
+    for path in work_dir.rglob("job.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        for key in ("job_id", "allocation_id"):
+            value = record.get(key)
+            if isinstance(value, int) and value > 0:
+                job_ids.add(str(value))
+    for job_id in sorted(job_ids):
+        subprocess.run(  # noqa: S603
+            [shutil.which("scancel") or "scancel", job_id],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
 
 
 def _run_project(
@@ -144,13 +171,16 @@ def test_live_slurm_arrays_resources_and_products() -> None:
                 )
             """,
         )
-        _run_project(root)
-        for name in ("a.txt", "b.txt"):
-            host, job_id, array_id, cpus = (root / name).read_text().split("|")
-            assert host in {"compute1", "compute2"}
-            assert job_id
-            assert array_id
-            assert cpus == "1"
+        try:
+            _run_project(root)
+            for name in ("a.txt", "b.txt"):
+                host, job_id, array_id, cpus = (root / name).read_text().split("|")
+                assert host in {"compute1", "compute2"}
+                assert job_id
+                assert array_id
+                assert cpus == "1"
+        finally:
+            _cleanup_owned_jobs(root)
 
 
 def test_live_slurm_persistent_worker_session_lifecycle() -> None:
@@ -231,18 +261,21 @@ def test_live_slurm_persistent_worker_session_lifecycle() -> None:
                 produces.write_text(f"{os.environ['SLURM_JOB_ID']}:{os.getpid()}")
             """,
         )
-        _run_project(root)
-        first = (root / "a.txt").read_text()
-        second = (root / "b.txt").read_text()
-        assert first == second
-        pid = first.split(":")[1]
-        lines = (root / "lifecycle.log").read_text().splitlines()
-        assert lines == [
-            f"worker_setup:{pid}",
-            f"task_setup:task_a:1:{pid}",
-            f"task_teardown:task_a:1:{pid}",
-            f"task_setup:task_b:2:{pid}",
-            f"task_teardown:task_b:2:{pid}",
-            f"worker_teardown:2:{pid}",
-            f"resource_close:{pid}:{pid}",
-        ]
+        try:
+            _run_project(root)
+            first = (root / "a.txt").read_text()
+            second = (root / "b.txt").read_text()
+            assert first == second
+            pid = first.split(":")[1]
+            lines = (root / "lifecycle.log").read_text().splitlines()
+            assert lines == [
+                f"worker_setup:{pid}",
+                f"task_setup:task_a:1:{pid}",
+                f"task_teardown:task_a:1:{pid}",
+                f"task_setup:task_b:2:{pid}",
+                f"task_teardown:task_b:2:{pid}",
+                f"worker_teardown:2:{pid}",
+                f"resource_close:{pid}:{pid}",
+            ]
+        finally:
+            _cleanup_owned_jobs(root)

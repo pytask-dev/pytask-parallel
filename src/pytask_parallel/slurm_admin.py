@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import time
 from dataclasses import dataclass
@@ -128,24 +127,13 @@ def _result_status(directory: Path) -> tuple[str, str | None]:
 
 
 def _stopped_marker(directory: Path) -> tuple[bool, str | None]:
-    path = directory / "stopped"
-    try:
-        data = slurm_api._read_regular_bytes(path, "stopped marker")  # noqa: SLF001
-    except ExecutionStateUnknownError as error:
-        return False, str(error)
-    if data is None:
+    status, errors, diagnostic = slurm_api.stopped_state(directory)
+    if status == "missing":
         return False, None
-    try:
-        value = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return False, "Invalid stopped marker"
-    if (
-        not isinstance(value, dict)
-        or not isinstance(value.get("reason"), str)
-        or type(value.get("tasks_completed")) is not int
-        or value["tasks_completed"] < 0
-    ):
-        return False, "Invalid stopped marker"
+    if status == "invalid":
+        return False, diagnostic
+    if errors:
+        return False, "Worker session teardown failed: " + "; ".join(errors)
     return True, None
 
 
@@ -197,29 +185,55 @@ def _normal_rows(rows: dict[int | str, Any]) -> list[tuple[int, Any]]:
     return result
 
 
+def _resolved_array_number(
+    meta: slurm_api._RecordMeta, rows: dict[int | str, Any]
+) -> int | None:
+    if meta.number is not None:
+        return meta.number
+    if meta.array_task_id is None:
+        return None
+    for key, row, array_id, task_id in slurm_api._array_rows(rows):  # noqa: SLF001
+        if not slurm_api._same_job_name(  # noqa: SLF001
+            meta.name, getattr(row, "name", None)
+        ):
+            continue
+        waiting = getattr(row, "array_tasks_waiting", None)
+        matching = task_id == meta.array_task_id or (
+            isinstance(waiting, str)
+            and slurm_api._waiting_matches(waiting, meta.array_task_id)  # noqa: SLF001
+        )
+        if matching:
+            if array_id is not None:
+                return array_id
+            if isinstance(key, int):
+                return key
+    return None
+
+
 def _match_entry_state(  # noqa: PLR0911
     entry: _Entry, rows: dict[int | str, Any]
 ) -> tuple[str | None, int | None, str | None]:
     meta = entry.meta
     assert meta is not None  # noqa: S101
     if meta.array_task_id is not None:
+        number = _resolved_array_number(meta, rows)
         state, reason = slurm_api._find_array_state(  # noqa: SLF001
-            rows, meta.number, meta.array_task_id, meta.name
+            rows, number, meta.array_task_id, meta.name
         )
         if state is not None:
-            return state, meta.number, reason
+            return state, number, reason
         row = (
             slurm_api._find_array_row(  # noqa: SLF001
-                rows, meta.number, meta.array_task_id
+                rows, number, meta.array_task_id
             )
-            if meta.number is not None
+            if number is not None
             else None
         )
         if row is not None and not slurm_api._same_job_name(  # noqa: SLF001
             meta.name, getattr(row, "name", None)
         ):
-            return "name_mismatch", meta.number, None
-        return None, meta.number, None
+            return "name_mismatch", number, None
+        return None, number, None
     if meta.number is not None:
         row = rows.get(meta.number)
         if row is None:
@@ -613,13 +627,18 @@ def reconcile_jobs(  # noqa: C901, PLR0912
 
 
 def _selected_entries(
-    entries: list[_Entry], selectors: list[str], *, all_jobs: bool
+    entries: list[_Entry],
+    selectors: list[str],
+    *,
+    all_jobs: bool,
+    resolved_numbers: dict[int, int | None] | None = None,
 ) -> tuple[list[_Entry], list[dict[str, Any]]]:
     valid = [
         entry for entry in entries if entry.meta is not None and entry.error is None
     ]
     if all_jobs:
         return valid, []
+    resolved_numbers = resolved_numbers or {}
     selected: list[_Entry] = []
     results: list[dict[str, Any]] = []
     for selector in selectors:
@@ -628,6 +647,7 @@ def _selected_entries(
         for entry in valid:
             meta = entry.meta
             assert meta is not None  # noqa: S101
+            resolved = resolved_numbers.get(id(entry), meta.number)
             names = {
                 meta.name.casefold().replace(" ", "_"),
                 entry.directory.name,
@@ -635,9 +655,9 @@ def _selected_entries(
             }
             if entry.path is not None:
                 names.add(str(entry.path.parent))
-            identifiers = {str(meta.number)} if meta.number is not None else set()
-            if meta.array_task_id is not None and meta.number is not None:
-                identifiers.add(f"{meta.number}_{meta.array_task_id}")
+            identifiers = {str(resolved)} if resolved is not None else set()
+            if meta.array_task_id is not None and resolved is not None:
+                identifiers.add(f"{resolved}_{meta.array_task_id}")
             if (
                 selector in names
                 or str(Path(selector)) in names
@@ -670,34 +690,47 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
 ) -> tuple[
     list[dict[str, Any]], dict[int | str, Any], list[dict[str, Any]], Exception | None
 ]:
-    selected, results = _selected_entries(entries, selectors, all_jobs=all_jobs)
-    selected_jobs = [
-        entry for entry in selected if entry.meta is not None and entry.kind == "job"
-    ]
-    all_jobs_for_query = [
+    selected_jobs_preliminary = [
         entry for entry in entries if entry.meta is not None and entry.kind == "job"
     ]
     rows: dict[int | str, Any] = {}
     controller_error = None
-    if all_jobs_for_query:
-        rows, controller_error = _controller_rows(client, all_jobs_for_query)
+    if selected_jobs_preliminary:
+        rows, controller_error = _controller_rows(client, selected_jobs_preliminary)
+    resolved_all = {
+        id(entry): _resolved_array_number(entry.meta, rows)
+        for entry in selected_jobs_preliminary
+        if entry.meta is not None
+    }
+    selected, results = _selected_entries(
+        entries,
+        selectors,
+        all_jobs=all_jobs,
+        resolved_numbers=resolved_all,
+    )
+    selected_jobs = [
+        entry for entry in selected if entry.meta is not None and entry.kind == "job"
+    ]
     plans: list[dict[str, Any]] = []
     selector_set = set(selectors)
     normalized_selectors = {
         selector.casefold().replace(" ", "_") for selector in selectors
     }
     array_parents: dict[tuple[int, str], list[_Entry]] = {}
+    resolved_numbers: dict[int, int | None] = {}
     for entry in selected_jobs:
         meta = entry.meta
         assert meta is not None  # noqa: S101
-        if meta.array_task_id is not None and meta.number is not None:
+        resolved = resolved_all.get(id(entry), _resolved_array_number(meta, rows))
+        resolved_numbers[id(entry)] = resolved
+        if meta.array_task_id is not None and resolved is not None:
             parent_selected = (
                 all_jobs
-                or str(meta.number) in selector_set
+                or str(resolved) in selector_set
                 or meta.name.casefold().replace(" ", "_") in normalized_selectors
             )
             if parent_selected:
-                array_parents.setdefault((meta.number, meta.name), []).append(entry)
+                array_parents.setdefault((resolved, meta.name), []).append(entry)
             else:
                 plans.append({"entry": entry, "kind": "job"})
         else:
@@ -848,19 +881,25 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
             output.append(result)
             continue
         state, number, reason = _match_entry_state(entry, rows)
+        resolved_number = (
+            number
+            if number is not None
+            else resolved_numbers.get(id(entry), meta.number)
+        )
         result["controller_state"] = state
+        result["job_id"] = resolved_number
         if reason is not None:
             result["state_reason"] = reason
         if state is None:
             if accounting:
                 try:
                     db = slurm_api._get_slurm_db()  # noqa: SLF001
-                    if meta.array_task_id is not None and meta.number is not None:
+                    if meta.array_task_id is not None and resolved_number is not None:
                         history, error = slurm_api._history_array(  # noqa: SLF001
                             [
                                 slurm_api._PriorJob(  # noqa: SLF001
                                     name=meta.name,
-                                    number=meta.number,
+                                    number=resolved_number,
                                     path=entry.directory,
                                     created_at=meta.created_at,
                                     array_task_id=meta.array_task_id,
@@ -873,7 +912,7 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
                             result["message"] = f"Accounting query failed: {error}"
                     else:
                         history, error = slurm_api._history(  # noqa: SLF001
-                            [(meta.number, meta.name, meta.created_at)]
+                            [(resolved_number, meta.name, meta.created_at)]
                         )
                         found = bool(history)
                         if error is not None:
@@ -902,9 +941,9 @@ def _controller_cancel_plan(  # noqa: C901, PLR0912, PLR0915
             output.append(result)
             continue
         result["token"] = (
-            f"{meta.number}_{meta.array_task_id}"
-            if meta.array_task_id is not None
-            else (number if number is not None else meta.number)
+            f"{resolved_number}_{meta.array_task_id}"
+            if meta.array_task_id is not None and resolved_number is not None
+            else resolved_number
         )
         if result["token"] is None:
             result["message"] = "Cannot determine a numeric job ID for cancellation."

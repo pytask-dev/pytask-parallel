@@ -1464,6 +1464,37 @@ def task_fit(data=Path("source")): pass
     client.Job.assert_not_called()
 
 
+def test_restart_ignores_valid_stopped_persistent_allocation(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    client.Jobs.load.return_value = {}
+    folder = tmp_path / "alloc"
+    folder.mkdir(mode=0o700)
+    (folder / "job.json").write_text(
+        json.dumps(
+            {
+                "name": "alloc",
+                "task": "allocation",
+                "state": "RUNNING",
+                "job_id": 700,
+                "kind": "allocation",
+            }
+        )
+    )
+    (folder / "stopped").write_text(
+        json.dumps(
+            {
+                "reason": "stopped",
+                "tasks_completed": 0,
+                "time": 0,
+                "teardown_errors": [],
+            }
+        )
+    )
+    slurm.check_previous_jobs(tmp_path, accounting=False)
+    client.JobSubmitDescription.assert_not_called()
+
+
 def test_restart_checks_history_in_bulk(tmp_path, monkeypatch):
     client, db = Mock(), Mock()
     monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)

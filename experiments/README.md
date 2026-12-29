@@ -214,12 +214,12 @@ strict array records and restart/reconciliation checks for individual elements.
 
 ## Simulated advanced overhead
 
-`experiments/slurm_advanced.py` is a reproducible local comparison for arrays,
-batching, submission throttling and persistent allocation protocol overhead. It uses a
-fake controller, real private payload/result files and no Slurm commands. The throttle
-entry uses a fake clock; the persistent entry simulates an idle worker processing one
-task per wave with four workers. It does not include Slurm queueing, real RPC latency,
-network storage or Python interpreter startup.
+`experiments/slurm_advanced.py` is a reproducible local comparison for arrays, batching,
+submission throttling and persistent allocation protocol overhead. It uses a fake
+controller, real private payload/result files and no Slurm commands. The throttle entry
+uses a fake clock; the persistent entry simulates an idle worker processing one task per
+wave with four workers. It does not include Slurm queueing, real RPC latency, network
+storage or Python interpreter startup.
 
 ```sh
 python -m experiments.slurm_advanced --tasks 64 --array-size 8 --workers 4
@@ -230,11 +230,11 @@ local temporary filesystem. Values are medians of three runs (64 tasks, 64 KiB
 payloads); all runs made the same number of submissions. Times are noisy on local
 filesystems and are not live cluster measurements.
 
-| Mode                   | Submissions / allocations | Submit s | Collect s | Total s (range)  |
-| ---------------------- | ------------------------: | -------: | --------: | ---------------: |
-| Per task               |                   64 jobs |     1.82 |      1.38 | 3.16 (2.98–4.15) |
-| Array (size 8)         |                   8 jobs |     1.21 |      1.38 | 2.59 (2.43–3.10) |
-| Persistent (4 workers) |             4 allocations |        — |         — | 3.22 (3.15–3.24) |
+| Mode                   | Submissions / allocations | Submit s | Collect s |   Total s (range) |
+| ---------------------- | ------------------------: | -------: | --------: | ----------------: |
+| Per task               |                   64 jobs |     1.82 |      1.38 |  3.16 (2.98–4.15) |
+| Array (size 8)         |                    8 jobs |     1.21 |      1.38 |  2.59 (2.43–3.10) |
+| Persistent (4 workers) |             4 allocations |        — |         — |  3.22 (3.15–3.24) |
 | Throttle (4 per 10 s)  |                   64 jobs |        — |         — | simulated 150.0 s |
 
 For the throttle entry, the simulated window to admit 64 submissions is 150 seconds

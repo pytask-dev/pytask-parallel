@@ -154,8 +154,8 @@ request. Configure the following optional settings directly on the executor.
 All advanced options are validated before contacting Slurm. Omitting them preserves the
 one-job-per-task behavior of earlier versions. The option table is:
 
-| Option                     | Default      | Purpose                                                       |
-| -------------------------- | ------------ | ------------------------------------------------------------- |
+| Option                     | Default      | Purpose                                                        |
+| -------------------------- | ------------ | -------------------------------------------------------------- |
 | `array_size`               | `1`          | Maximum compatible tasks per Slurm array (`1` disables arrays) |
 | `batch_window`             | `0.05`       | Seconds to wait for more compatible tasks before flushing      |
 | `array_concurrency`        | `null`       | Optional `%N` limit passed in `sbatch --array`                 |
@@ -211,13 +211,13 @@ Monitoring queries the controller by array parent ID and resolves either exact e
 rows or compressed pending ranges such as `1,3-5:2%2`. A failed, timed out or cancelled
 element fails only its own future; sibling elements can still succeed. Cancelling one
 element verifies its name before calling `scancel JOBID_INDEX`. Cancelling an array by
-parent ID or job name is available through the inspection commands described below.
-If an element disappears from the controller, accounting can supply terminal states
-when `accounting = true`; without terminal evidence the element fails as unknown after
+parent ID or job name is available through the inspection commands described below. If
+an element disappears from the controller, accounting can supply terminal states when
+`accounting = true`; without terminal evidence the element fails as unknown after
 `result_timeout`, preserving its files instead of guessing success. Parent array rows
 never authorize a missing element. Restart checks validate array element records under
-the same strict rules as ordinary job records, including duplicate identities and
-mixed array/non-array shapes.
+the same strict rules as ordinary job records, including duplicate identities and mixed
+array/non-array shapes.
 
 ## Throttling and limits
 
@@ -253,8 +253,8 @@ max_tasks_per_allocation = 20
 allocation_idle_timeout = 300
 ```
 
-pytask submits a persistent allocation job per compatible resource request only when
-no idle allocation is available. The allocation runs
+pytask submits a persistent allocation job per compatible resource request only when no
+idle allocation is available. The allocation runs
 `python -m pytask_parallel.workers.persistent` with the prepared runtime or interpreter.
 Before decoding any task it initializes the worker bootstrap/runtime once (interpreter,
 import paths, source map and working directory). The coordinator assigns tasks through
@@ -288,14 +288,14 @@ semantics:
   To stop a running task immediately, cancel its allocation with the CLI/admin tools
   (the active task then fails as unknown because it was terminated without a result).
 
-Persistent reuse is not beneficial for a handful of tasks, when tasks have
-heterogeneous resource requests or markers (each compatibility group needs its own
-allocation), or when task runtime is large compared with interpreter startup. It also
-does not provide a fresh interpreter per task: tasks run sequentially in one process, so
-process-global changes such as `os.chdir`, `os.environ`, module globals or logging setup
-can outlive a task. Each task still gets an independent result, capture context and
-payload directory, and tracebacks remap through the same runtime source map, but choose
-`per_task` or `array_size` when tasks require strict per-process isolation.
+Persistent reuse is not beneficial for a handful of tasks, when tasks have heterogeneous
+resource requests or markers (each compatibility group needs its own allocation), or
+when task runtime is large compared with interpreter startup. It also does not provide a
+fresh interpreter per task: tasks run sequentially in one process, so process-global
+changes such as `os.chdir`, `os.environ`, module globals or logging setup can outlive a
+task. Each task still gets an independent result, capture context and payload directory,
+and tracebacks remap through the same runtime source map, but choose `per_task` or
+`array_size` when tasks require strict per-process isolation.
 
 Environment provisioning and source snapshots work in both array and persistent modes:
 the resolved runtime is baked into `bootstrap.json`, exported/activation environment and
@@ -372,8 +372,9 @@ verifies its allocation first and writes a cooperative cancel marker instead of 
 `scancel`. `--dry-run` performs all verification and prints planned actions without
 cancelling. Without `--yes`, the CLI prompts for confirmation. `--all` selects every
 valid record. The API exposes the same operations as `SlurmBackend.inspect_jobs()`,
-`SlurmBackend.reconcile(action=...)`, `SlurmBackend.cancel_jobs([...], dry_run=...,
-yes=...)` and the module functions in `pytask_parallel.slurm_admin`.
+`SlurmBackend.reconcile(action=...)`,
+`SlurmBackend.cancel_jobs([...], dry_run=..., yes=...)` and the module functions in
+`pytask_parallel.slurm_admin`.
 
 Avoid editing inputs or project code while jobs are queued. Workers read shared files
 when they run, possibly long after pytask checked those files. Write job files outside
@@ -422,9 +423,9 @@ same guard runs. Active and uncertain records still block the build; profiles sh
 `work_dir` must use the same `reconcile` and `accounting` settings.
 
 `pytask slurm reconcile` classifies every record without changing files for
-`--action report` (the default), or removes safe records with `--action clean` and
-moves them under `work_dir/.reconciled/` with `--action archive`. It uses the same
-evidence as the restart guard:
+`--action report` (the default), or removes safe records with `--action clean` and moves
+them under `work_dir/.reconciled/` with `--action archive`. It uses the same evidence as
+the restart guard:
 
 - **terminal with valid result**: the record/controller/accounting proves the job ended
   and `result` is a readable `TaskResult`. Safe to clean or archive. Reconciliation
@@ -443,11 +444,11 @@ evidence as the restart guard:
   has no matching allocation record. Never resubmit or delete automatically; files stay
   in place with actionable diagnostics.
 
-For persistent allocations, `job.json` tracks the allocation while each task has its
-own `task.json` and result directory. Task classification follows its allocation:
-active or uncertain allocations protect all their task directories; once the allocation
-is provably terminal, task directories with valid results are terminal with result,
-those without a result are terminal without result, and a missing allocation record is
+For persistent allocations, `job.json` tracks the allocation while each task has its own
+`task.json` and result directory. Task classification follows its allocation: active or
+uncertain allocations protect all their task directories; once the allocation is
+provably terminal, task directories with valid results are terminal with result, those
+without a result are terminal without result, and a missing allocation record is
 uncertain.
 
 Recovery procedure during an interruption at any boundary:

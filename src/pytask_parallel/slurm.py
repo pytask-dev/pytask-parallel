@@ -2107,9 +2107,7 @@ class SlurmBackend:
         self._manager: _SubmissionManager | None = None
         self._persistent: Any = None
         if allocation == "persistent":
-            from pytask_parallel.slurm_persistent import (  # noqa: PLC0415
-                PersistentManager,
-            )
+            from pytask_parallel.slurm_persistent import PersistentManager  # noqa: PLC0415
 
             self._persistent = PersistentManager(
                 self,

@@ -201,6 +201,22 @@ def test_cancel_timeout_fails_unknown(tmp_path, monkeypatch):
         job.result(timeout=0)
 
 
+@pytest.mark.parametrize("state", [None, "COMPLETED"])
+def test_cancel_timeout_for_missing_or_completed_state(tmp_path, monkeypatch, state):
+    client = Mock()
+    client.Job.load.return_value = SimpleNamespace(name="ours", state="RUNNING")
+    job = SlurmJob(client, 9, tmp_path)
+    job.record = {"name": "ours"}
+    job.running_ids = set()
+    now = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: now[0])
+    assert not job.cancel()
+    now[0] = 106.0
+    job.update(state, 5)
+    with pytest.raises(ExecutionStateUnknownError, match="cancellation"):
+        job.result(timeout=0)
+
+
 def test_controller_retry(tmp_path, monkeypatch):
     job = SlurmJob(Mock(), 5, tmp_path)
     monkeypatch.setattr(slurm, "monotonic", Mock(side_effect=[1, 7, 13]))
@@ -505,7 +521,9 @@ def test_monitor_restarts_after_close(monkeypatch):
     assert not second.is_alive()
 
 
-def test_monitor_caches_controller_status(tmp_path):
+def test_monitor_caches_controller_status(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
     client = Mock()
     monitor = slurm.SlurmMonitor(1, status_interval=60)
     monitor.client = client
@@ -517,6 +535,7 @@ def test_monitor_caches_controller_status(tmp_path):
         7: SimpleNamespace(name="first", state="RUNNING", state_reason=None)
     }
     monitor.poll()
+    clock[0] = 120.0
     monitor.poll()
     assert client.Jobs.load.call_count == 1
     client.Jobs.load.return_value = {
@@ -525,7 +544,7 @@ def test_monitor_caches_controller_status(tmp_path):
     monitor.poll()
     assert client.Jobs.load.call_count == 1
     assert not job.completed
-    monitor._status_cache_since = 0  # noqa: SLF001
+    clock[0] = 161.0
     monitor.poll()
     assert client.Jobs.load.call_count == 2
     assert job.completed
@@ -541,7 +560,9 @@ def test_monitor_caches_controller_status(tmp_path):
     assert "second" in other.running_ids
 
 
-def test_monitor_status_backoff_resets_on_change(tmp_path):
+def test_monitor_status_backoff_resets_on_change(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
     client = Mock()
     monitor = slurm.SlurmMonitor(1, status_interval=60)
     monitor.client = client
@@ -554,15 +575,65 @@ def test_monitor_status_backoff_resets_on_change(tmp_path):
     }
     monitor.poll()
     assert monitor._next_status_interval == 60  # noqa: SLF001
-    monitor._status_cache_since = 0  # noqa: SLF001
+    clock[0] = 161.0
     monitor.poll()
     assert monitor._next_status_interval == 70  # noqa: SLF001
-    monitor._status_cache_since = 0  # noqa: SLF001
+    clock[0] = 232.0
+    monitor.poll()
+    assert monitor._next_status_interval == 80  # noqa: SLF001
+    clock[0] = 313.0
     client.Jobs.load.return_value = {
         1: SimpleNamespace(name="job", state="RUNNING", state_reason=None)
     }
     monitor.poll()
     assert monitor._next_status_interval == 60  # noqa: SLF001
+
+
+def test_monitor_refreshes_status_for_cancel(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    client = Mock()
+    client.Job.load.return_value = SimpleNamespace(name="job", state="RUNNING")
+    monitor = slurm.SlurmMonitor(1, status_interval=60)
+    monitor.client = client
+    job = SlurmJob(client, 1, tmp_path)
+    job.record = {"task": "a", "name": "job"}
+    job.running_ids = set()
+    monitor.jobs["job"] = (job, 30)
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="job", state="RUNNING", state_reason=None)
+    }
+    monitor.poll()
+    job.cancel()
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="job", state="CANCELLED", state_reason=None)
+    }
+    clock[0] = 101.0
+    monitor.poll()
+    assert client.Jobs.load.call_count == 2
+    assert job.cancelled()
+
+
+def test_monitor_retries_transient_controller_failure(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    client = Mock()
+    client.Jobs.load.side_effect = [
+        RuntimeError("transient"),
+        {1: SimpleNamespace(name="job", state="RUNNING", state_reason=None)},
+    ]
+    monitor = slurm.SlurmMonitor(1, status_interval=60)
+    monitor.client = client
+    job = SlurmJob(client, 1, tmp_path)
+    job.record = {"task": "a", "name": "job"}
+    job.running_ids = set()
+    monitor.jobs["job"] = (job, 30)
+    monitor.poll()
+    clock[0] = 105.0
+    monitor.poll()
+    assert client.Jobs.load.call_count == 2
+    assert not job.done()
+    assert monitor._status_cache is not None  # noqa: SLF001
 
 
 def test_monitor_reads_result_during_controller_failure(tmp_path):

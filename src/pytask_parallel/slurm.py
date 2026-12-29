@@ -480,17 +480,18 @@ class SlurmJob(Future[TaskResult]):
             self.cancel_sent = True
             self.cancel_error = None
 
-    def _fail_if_cancel_unconfirmed(self, grace: float) -> None:
+    def _fail_if_cancel_unconfirmed(self, grace: float) -> bool:
         if (
             not self.requested
             or self.cancel_since is None
             or monotonic() - self.cancel_since < grace
         ):
-            return
+            return False
         reason = "cancellation was not confirmed"
         if self.cancel_error is not None:
             reason += f" ({self.cancel_error})"
         self.fail(reason, unknown=True)
+        return True
 
     def retry_cancel(self) -> None:
         """Attempt a pending cancellation; the caller holds the RPC lock."""
@@ -501,6 +502,11 @@ class SlurmJob(Future[TaskResult]):
         """Report whether the controller reported completion."""
         with self._lock:
             return self.completed
+
+    def needs_status_refresh(self) -> bool:
+        """Keep cancellation confirmation independent of the status cache."""
+        with self._lock:
+            return self.requested and not self.completed and not self.done()
 
     def metadata(self) -> tuple[int, str | None, bool]:
         """Snapshot identity fields while holding the RPC lock."""
@@ -548,6 +554,8 @@ class SlurmJob(Future[TaskResult]):
                 self.completed = True
                 self.missing_since = None
             if self._read_result_locked():
+                return
+            if self._fail_if_cancel_unconfirmed(grace):
                 return
             now = monotonic()
             if self.missing_since is None:
@@ -710,16 +718,21 @@ class SlurmMonitor:
             or self._status_cache_since is None
             or now - self._status_cache_since >= self._next_status_interval
             or not keys.issubset(self._status_cache_keys)
+            or any(pending[key][0].needs_status_refresh() for key in active)
         )
         if refresh:
             states, reasons, failure = self._controller_states(pending, active)
+            if failure is not None:
+                self._status_cache = None
+                self._status_cache_keys = set()
+                self._status_cache_since = None
+                self._next_status_interval = self.status_interval
+                return states, reasons, failure
+            completed_at = monotonic()
             if cache is not None and self.status_interval > 0:
                 previous_states = cache[0]
-                changed = (
-                    cache[2] is not None
-                    or failure is not None
-                    or self._status_cache_keys != keys
-                    or any(previous_states.get(key) != states.get(key) for key in keys)
+                changed = self._status_cache_keys != keys or any(
+                    previous_states.get(key) != states.get(key) for key in keys
                 )
                 if changed:
                     self._next_status_interval = self.status_interval
@@ -728,10 +741,10 @@ class SlurmMonitor:
                         self._next_status_interval + 10,
                         max(self.status_interval, _MAX_STATUS_INTERVAL),
                     )
-            self._status_cache = (states, reasons, failure)
+            self._status_cache = (states, reasons, None)
             self._status_cache_keys = keys
-            self._status_cache_since = now
-            return states, reasons, failure
+            self._status_cache_since = completed_at
+            return states, reasons, None
         cached_states, cached_reasons, cached_failure = cache
         return (
             {key: cached_states.get(key) for key in keys},

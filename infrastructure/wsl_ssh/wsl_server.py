@@ -168,11 +168,17 @@ async def _handle_process(
         process.exit(127)
         return
 
+    stdout = proc.stdout
+    stderr = proc.stderr
+    if proc.stdin is None or stdout is None or stderr is None:
+        proc.kill()
+        msg = "failed to create SSH command pipes"
+        raise RuntimeError(msg)
     stdin_task = asyncio.create_task(
         _pump(process.stdin, proc.stdin, to_bytes=True, close_on_eof=True)
     )
-    stdout_task = asyncio.create_task(_pump(proc.stdout, process.stdout, to_bytes=True))
-    stderr_task = asyncio.create_task(_pump(proc.stderr, process.stderr, to_bytes=True))
+    stdout_task = asyncio.create_task(_pump(stdout, process.stdout, to_bytes=True))
+    stderr_task = asyncio.create_task(_pump(stderr, process.stderr, to_bytes=True))
     try:
         returncode = await proc.wait()
         await asyncio.gather(stdout_task, stderr_task)
@@ -204,7 +210,7 @@ async def _main(args: argparse.Namespace) -> None:
         try:
             if getattr(process, "subsystem", None) == "sftp":
                 sftp_server = asyncssh.SFTPServer(process.channel)
-                await sftp_server.wait()
+                await sftp_server.channel.wait_closed()
                 return
             await _handle_process(
                 process,

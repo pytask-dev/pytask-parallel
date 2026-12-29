@@ -377,12 +377,14 @@ def _write_endpoint(credentials: Mapping[str, str], port: int) -> dict[str, Any]
 
 
 def _wait_ready(port: int, timeout: float) -> dict[str, Any]:
-    deadline_state = {"last_check": 0.0, "last_probe": ""}
+    last_check = 0.0
+    last_probe = ""
 
     def _probe() -> dict[str, Any] | None:
+        nonlocal last_check, last_probe
         now = time.monotonic()
-        if now - deadline_state["last_check"] >= 8.0:
-            deadline_state["last_check"] = now
+        if now - last_check >= 8.0:
+            last_check = now
             entries = _compose_ps()
             problems = _container_problems(entries, allow_starting=True)
             fatal = [
@@ -399,7 +401,7 @@ def _wait_ready(port: int, timeout: float) -> dict[str, Any]:
                 )
                 raise FixtureError(msg)
         healthy, output, states = _ssh_probe(port, timeout=10.0)
-        deadline_state["last_probe"] = output
+        last_probe = output
         if healthy:
             return {"states": states, "probe": output}
         return None
@@ -416,10 +418,7 @@ def _wait_ready(port: int, timeout: float) -> dict[str, Any]:
         )
     except FixtureError as exc:
         logs = _compose_logs_text(tail=80)
-        msg = (
-            f"{exc}\nLast SSH probe output:\n{deadline_state['last_probe']}\n"
-            f"Recent logs:\n{logs}"
-        )
+        msg = f"{exc}\nLast SSH probe output:\n{last_probe}\nRecent logs:\n{logs}"
         raise FixtureError(msg) from exc
 
 

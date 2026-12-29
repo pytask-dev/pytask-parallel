@@ -12,7 +12,7 @@ import shlex
 import subprocess
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any
 
 import pytest
 
@@ -22,9 +22,6 @@ from infrastructure.fixture_common import ssh_command
 from tests.test_infrastructure._support import env_kwargs
 from tests.test_infrastructure._support import load_live_env
 from tests.test_infrastructure._support import require_env
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 LIVE_ENV = load_live_env("PYTASK_LIVE_SSH", "PYTASK_LIVE_SSH_ENDPOINT")
 pytestmark = [
@@ -40,7 +37,7 @@ pytestmark = [
 
 
 @pytest.fixture(scope="module")
-def wsl() -> Iterator[dict[str, str]]:
+def wsl() -> dict[str, str]:
     assert LIVE_ENV is not None
     require_env(
         LIVE_ENV,
@@ -55,19 +52,19 @@ def wsl() -> Iterator[dict[str, str]]:
 
 
 @pytest.fixture(scope="module")
-def connection(wsl: dict[str, str]) -> dict[str, object]:
+def connection(wsl: dict[str, str]) -> dict[str, Any]:
     del wsl
     assert LIVE_ENV is not None
     return env_kwargs(LIVE_ENV, "PYTASK_LIVE_SSH")
 
 
 def _run(
-    connection: dict[str, object],
+    connection: dict[str, Any],
     command: str,
     *,
     timeout: float = 30.0,
     check: bool = True,
-    **overrides: object,
+    **overrides: Any,
 ) -> tuple[int, str, str]:
     kwargs = dict(connection)
     kwargs.update(overrides)
@@ -86,7 +83,7 @@ def _run(
 
 
 def test_identity_linux_workspace_and_host_key(
-    wsl: dict[str, str], connection: dict[str, object]
+    wsl: dict[str, str], connection: dict[str, Any]
 ) -> None:
     _, stdout, _ = _run(
         connection,
@@ -138,7 +135,7 @@ def test_identity_linux_workspace_and_host_key(
 
 
 def test_wrong_username_is_rejected_without_authentication(
-    wsl: dict[str, str], connection: dict[str, object]
+    wsl: dict[str, str], connection: dict[str, Any]
 ) -> None:
     returncode, _, stderr = _run(
         connection,
@@ -152,7 +149,7 @@ def test_wrong_username_is_rejected_without_authentication(
 
 
 def test_binary_stdin_and_stdout_are_preserved(
-    wsl: dict[str, str], connection: dict[str, object]
+    wsl: dict[str, str], connection: dict[str, Any]
 ) -> None:
     del wsl
     payload = b"\x00\xff\x8bhello\r\n\x00"
@@ -176,7 +173,7 @@ def test_binary_stdin_and_stdout_are_preserved(
 
 
 def test_remote_python_uv_pixi_probe(
-    wsl: dict[str, str], connection: dict[str, object]
+    wsl: dict[str, str], connection: dict[str, Any]
 ) -> None:
     _, stdout, _ = _run(
         connection,
@@ -208,7 +205,7 @@ def test_remote_python_uv_pixi_probe(
 
 
 def test_linux_workspace_read_write_and_cleanup(
-    wsl: dict[str, str], connection: dict[str, object]
+    wsl: dict[str, str], connection: dict[str, Any]
 ) -> None:
     workspace = wsl["PYTASK_LIVE_SSH_WORKSPACE"].rstrip("/")
     name = f".pytask-smoke-{uuid.uuid4().hex[:10]}"

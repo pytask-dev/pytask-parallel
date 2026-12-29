@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any
 
 import pytest
 
@@ -28,9 +28,6 @@ from tests.test_infrastructure._support import bool_env
 from tests.test_infrastructure._support import env_kwargs
 from tests.test_infrastructure._support import load_live_env
 from tests.test_infrastructure._support import require_env
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANAGE = REPO_ROOT / "infrastructure" / "slurm" / "manage.py"
@@ -48,7 +45,7 @@ pytestmark = [
 
 
 @pytest.fixture(scope="module")
-def slurm() -> Iterator[dict[str, str]]:
+def slurm() -> dict[str, str]:
     assert LIVE_ENV is not None
     require_env(
         LIVE_ENV,
@@ -63,12 +60,12 @@ def slurm() -> Iterator[dict[str, str]]:
 
 
 @pytest.fixture(scope="module")
-def connection(slurm: dict[str, str]) -> dict[str, object]:
+def connection(slurm: dict[str, str]) -> dict[str, Any]:
     return env_kwargs(slurm, "PYTASK_LIVE_SLURM")
 
 
 def _run(
-    connection: dict[str, object],
+    connection: dict[str, Any],
     command: str,
     *,
     timeout: float = 30.0,
@@ -89,7 +86,7 @@ def _run(
 
 
 def _wait_job_state(
-    connection: dict[str, object],
+    connection: dict[str, Any],
     job_id: str,
     target_states: set[str],
     *,
@@ -120,7 +117,7 @@ def _wait_job_state(
 
 
 def _wait_sacct_fields(
-    connection: dict[str, object],
+    connection: dict[str, Any],
     job_id: str,
     fields_spec: str,
     *,
@@ -147,7 +144,7 @@ def _wait_sacct_fields(
     )
 
 
-def _submit(connection: dict[str, object], command: str) -> str:
+def _submit(connection: dict[str, Any], command: str) -> str:
     result = _run(connection, command)
     lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     if not lines or not lines[-1].isdigit():
@@ -155,7 +152,7 @@ def _submit(connection: dict[str, object], command: str) -> str:
     return lines[-1]
 
 
-def _make_script(connection: dict[str, object], path: str, content: str) -> None:
+def _make_script(connection: dict[str, Any], path: str, content: str) -> None:
     encoded = base64.b64encode(content.replace("\r\n", "\n").encode()).decode()
     _run(
         connection,
@@ -165,12 +162,12 @@ def _make_script(connection: dict[str, object], path: str, content: str) -> None
     )
 
 
-def _cancel_quietly(connection: dict[str, object], job_id: str) -> None:
+def _cancel_quietly(connection: dict[str, Any], job_id: str) -> None:
     _run(connection, f"scancel {shlex.quote(job_id)} 2>/dev/null || true", check=False)
 
 
 def test_cluster_identity_and_compute_nodes(
-    slurm: dict[str, str], connection: dict[str, object]
+    slurm: dict[str, str], connection: dict[str, Any]
 ) -> None:
     result = _run(
         connection,
@@ -195,7 +192,7 @@ def test_cluster_identity_and_compute_nodes(
 
 
 def test_batch_job_shared_path_user_and_accounting(
-    slurm: dict[str, str], connection: dict[str, object]
+    slurm: dict[str, str], connection: dict[str, Any]
 ) -> None:
     shared = slurm["PYTASK_LIVE_SLURM_SHARED_PATH"].rstrip("/")
     work = f"{shared}/pytask-slurm-smoke-{uuid.uuid4().hex[:10]}"
@@ -244,9 +241,7 @@ env | sort > {work}/env.txt
         _run(connection, f"rm -rf {shlex.quote(work)}", check=False)
 
 
-def test_array_job_support(
-    slurm: dict[str, str], connection: dict[str, object]
-) -> None:
+def test_array_job_support(slurm: dict[str, str], connection: dict[str, Any]) -> None:
     shared = slurm["PYTASK_LIVE_SLURM_SHARED_PATH"].rstrip("/")
     work = f"{shared}/pytask-slurm-array-{uuid.uuid4().hex[:10]}"
     array_id = ""
@@ -296,9 +291,7 @@ printf 'task=%s job=%s array_job=%s host=%s user=%s\\n' \\
         _run(connection, f"rm -rf {shlex.quote(work)}", check=False)
 
 
-def test_scancel_running_job(
-    slurm: dict[str, str], connection: dict[str, object]
-) -> None:
+def test_scancel_running_job(slurm: dict[str, str], connection: dict[str, Any]) -> None:
     del slurm
     job_id = ""
     try:
@@ -334,7 +327,7 @@ def test_scancel_running_job(
     reason="Extended live tests require PYTASK_LIVE_SLURM_EXTENDED=1",
 )
 def test_accounting_persists_after_controller_restart(
-    slurm: dict[str, str], connection: dict[str, object]
+    slurm: dict[str, str], connection: dict[str, Any]
 ) -> None:
     shared = slurm["PYTASK_LIVE_SLURM_SHARED_PATH"].rstrip("/")
     work = f"{shared}/pytask-slurm-restart-{uuid.uuid4().hex[:10]}"

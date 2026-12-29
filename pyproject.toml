@@ -63,6 +63,7 @@ docs = [
 coiled = [ "coiled>=0.9.4; python_version<'3.15'" ]
 dask = [ "dask[complete]", "distributed" ]
 typing = [
+  "asyncssh",
   "pytask-parallel",
   "ty>=0.0.8,<1.5.1",
   { include-group = "coiled" },

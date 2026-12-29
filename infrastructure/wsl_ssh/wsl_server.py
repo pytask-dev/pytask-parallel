@@ -139,7 +139,6 @@ async def _handle_process(
     workspace: Path,
     bin_dir: Path,
 ) -> None:
-    process.channel.set_encoding(None)
     command = process.command
     if command is None:
         command = "/bin/bash -l"
@@ -220,6 +219,7 @@ async def _main(args: argparse.Namespace) -> None:
         args.host,
         args.port,
         server_host_keys=[args.host_key],
+        encoding=None,
         process_factory=process_factory,
         sftp_factory=True,
     )

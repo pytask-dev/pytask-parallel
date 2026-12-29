@@ -258,8 +258,8 @@ that only need `PYTASK_LIVE_SLURM_*`, while WSL SSH tests skip clearly when
 - live Slurm smoke tests (marked `live`) covering SSH identity, node health,
   `sbatch`/`squeue`/`sacct`, shared `/shared` visibility, job user/account/env, arrays,
   `scancel`, and accounting queries;
-- an extended Slurm test (marked `extended`) that restarts `slurmctld`, confirms the
-  job leaves the controller queue and its accounting record remains queryable through
+- an extended Slurm test (marked `extended`) that restarts `slurmctld`, confirms the job
+  leaves the controller queue and its accounting record remains queryable through
   `sacct` with the original user, partition, and compute node;
 - live WSL SSH tests (marked `live`) covering identity, Linux-native workspace, pinned
   host-key enforcement (a wrong `known_hosts` entry is rejected), Python

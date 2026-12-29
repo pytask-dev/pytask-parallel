@@ -30,6 +30,7 @@ custom_executors
 remote_backends
 api
 developers_guide
+infrastructure
 changelog
 On Github <https://github.com/pytask-dev/pytask-parallel>
 ```

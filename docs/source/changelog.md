@@ -7,6 +7,11 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 ## Unreleased
 
+- Adds reusable local infrastructure fixtures: an isolated Docker Compose Slurm
+  cluster with SSH, shared storage, arrays, and slurmdbd/MariaDB accounting, plus a
+  nonprivileged WSL2 SSH endpoint for Windows-to-Linux live tests. Includes
+  lifecycle/health/cleanup commands, fixture-free unit tests, opt-in live smoke
+  tests, developer documentation, and Linux CI with scheduled extended runs.
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
 

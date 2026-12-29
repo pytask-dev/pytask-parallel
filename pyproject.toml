@@ -127,3 +127,10 @@ report.exclude_also = [
   "if TYPE_CHECKING.*:",
   "pragma: no cover",
 ]
+<<<<<<< HEAD
+=======
+
+# Development only. Set the released pytask minimum and remove this pin before publishing.
+[tool.uv.sources]
+pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "01fe7f60fd6756125efd1f96a0da9b89af7a1ee2" }
+>>>>>>> 1ca48b4 (build: pin final pytask worker lifecycle head)

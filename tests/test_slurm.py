@@ -12,6 +12,7 @@ from textwrap import dedent
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
+from typing import cast
 from unittest.mock import Mock
 
 import cloudpickle
@@ -30,6 +31,7 @@ from pytask_parallel import adapters
 from pytask_parallel import slurm
 from pytask_parallel.adapters import create_slurm_executor
 from pytask_parallel.slurm import SlurmJob
+from pytask_parallel.slurm_cli import SlurmCommandError
 from pytask_parallel.slurm_cli import SlurmSubmissionError
 
 
@@ -291,6 +293,7 @@ def test_corrupt_result_does_not_stop_monitor(tmp_path, monkeypatch):
     client.Jobs.load.assert_called_once()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires a POSIX batch shell")
 @pytest.mark.skipif(
     "PYTASK_SLURM_TEST_DIR" not in os.environ,
     reason="Requires a shared directory and permission to submit a Slurm job",
@@ -452,7 +455,8 @@ def test_unconfigure_settles_pending_jobs_before_runner_shutdown(tmp_path, monke
     assert not monitor.jobs
 
 
-def test_monitor_loop_survives_poll_error(monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError("boom"), KeyboardInterrupt()])
+def test_monitor_loop_survives_poll_error(monkeypatch, error):
     monitor = slurm.SlurmMonitor(0.01)
     calls = []
     recovered = Event()
@@ -460,8 +464,7 @@ def test_monitor_loop_survives_poll_error(monkeypatch):
     def poll():
         calls.append(1)
         if len(calls) == 1:
-            msg = "boom"
-            raise RuntimeError(msg)
+            raise error
         recovered.set()
         monitor.stop.set()
 
@@ -1706,3 +1709,200 @@ def test_unconfigure_clears_checked_work_dirs(tmp_path, monkeypatch):
         assert check.call_count == 2
     finally:
         adapters.pytask_unconfigure(session)
+
+
+def test_result_read_releases_running_capacity(tmp_path):
+    client = Mock()
+    directory = tmp_path / "job"
+    directory.mkdir()
+    job = SlurmJob(client, 7, directory)
+    job.record = {"task": "a", "name": "job"}
+    running_ids: set[int | str] = set()
+    job.running_ids = running_ids
+    job.update("RUNNING", 30)
+    assert running_ids == {"job"}
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="ok",
+        stderr="",
+    )
+    (directory / "result").write_bytes(cloudpickle.dumps(result))
+    monitor = slurm.SlurmMonitor(1)
+    monitor.client = client
+    monitor.jobs["job"] = (job, 30)
+    client.Jobs.load.side_effect = RuntimeError("controller down")
+    monitor.poll()
+    assert job.result(timeout=0).stdout == "ok"
+    assert running_ids == set()
+    backend = Mock(running_ids=running_ids)
+    assert slurm.SlurmBackend.capacity(backend, 2, 1).limit.n_workers == 1
+    assert not monitor.jobs
+
+
+def test_cancelled_requested_job_consumes_late_result(tmp_path):
+    client = Mock()
+    directory = tmp_path / "job"
+    directory.mkdir()
+    job = SlurmJob(client, 9, directory)
+    job.record = {"task": "a", "name": "ours"}
+    job.running_ids = set()
+    assert not job.cancel()
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="late",
+        stderr="",
+    )
+    (directory / "result").write_bytes(cloudpickle.dumps(result))
+    job.update("CANCELLED", 30)
+    assert not job.cancelled()
+    assert job.result(timeout=0).stdout == "late"
+    assert not directory.exists()
+
+
+def test_accounting_failure_is_retryable_and_recovers(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(slurm, "monotonic", lambda: clock[0])
+    client, db = Mock(), Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm, "_get_slurm_db", lambda: db)
+    client.Jobs.load.return_value = {}
+    directory = tmp_path / "job"
+    directory.mkdir()
+    monitor = slurm.SlurmMonitor(1, status_interval=60)
+    monitor.client = client
+    job = SlurmJob(client, 7, directory)
+    job.accounting = True
+    job.record = {"task": "a", "name": "job"}
+    job.running_ids = set()
+    monitor.jobs["job"] = (job, 10)
+    db.Jobs.load.side_effect = RuntimeError("accounting unavailable")
+    monitor.poll()
+    assert not job.done()
+    assert monitor._status_cache is None  # noqa: SLF001
+    result = TaskResult(
+        carry_over_products={},
+        warning_reports=[],
+        exc_info=None,
+        stdout="ok",
+        stderr="",
+    )
+    (directory / "result").write_bytes(cloudpickle.dumps(result))
+    db.Jobs.load.side_effect = None
+    db.Jobs.load.return_value = {7: SimpleNamespace(name="job", state="COMPLETED")}
+    clock[0] = 105.0
+    monitor.poll()
+    assert job.result(timeout=0).stdout == "ok"
+    assert not directory.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
+def test_factory_rejects_symlinked_work_dir_before_resolution(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "jobs"
+    link.symlink_to(real, target_is_directory=True)
+    check = Mock()
+    monkeypatch.setattr(adapters, "check_previous_jobs", check)
+    session = Mock(config={"root": tmp_path})
+    with pytest.raises(RuntimeError, match="symlinked"):
+        create_slurm_executor(session, worker=Mock(), work_dir="jobs")
+    check.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlinks")
+def test_factory_rejects_symlinked_work_dir_component(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "parent"
+    link.symlink_to(real, target_is_directory=True)
+    check = Mock()
+    monkeypatch.setattr(adapters, "check_previous_jobs", check)
+    session = Mock(config={"root": tmp_path})
+    with pytest.raises(RuntimeError, match="symlink"):
+        create_slurm_executor(session, worker=Mock(), work_dir="parent/jobs")
+    check.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
+def test_factory_rejects_insecure_existing_work_dir_before_scan(tmp_path, monkeypatch):
+    work = tmp_path / "jobs"
+    work.mkdir(mode=0o700)
+    _prior_job(work, "old", 42, "RUNNING")
+    work.chmod(0o755)
+    load = Mock()
+    monkeypatch.setattr(slurm, "_get_slurm_client", lambda: load)
+    session = Mock(config={"root": tmp_path})
+    with pytest.raises(RuntimeError, match="group or world"):
+        create_slurm_executor(session, worker=Mock(), work_dir="jobs")
+    load.Jobs.load.assert_not_called()
+    with pytest.raises(RuntimeError, match="group or world"):
+        slurm.check_previous_jobs(work, accounting=False)
+    load.Jobs.load.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
+def test_factory_rejects_insecure_work_dir_ancestor(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    session = Mock(config={"root": tmp_path})
+    with pytest.raises(RuntimeError, match=r"ancestor.*group or world"):
+        create_slurm_executor(session, worker=Mock(), work_dir="shared/jobs")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX permissions")
+def test_factory_allows_sticky_shared_ancestor(tmp_path, monkeypatch):
+    sticky = tmp_path / "sticky"
+    sticky.mkdir()
+    sticky.chmod(0o1777)
+    check = Mock()
+    monkeypatch.setattr(adapters, "check_previous_jobs", check)
+    session = Mock(config={"root": tmp_path})
+    executor = create_slurm_executor(session, worker=Mock(), work_dir="sticky/jobs")
+    backend = executor.backend.worker_backend
+    assert isinstance(backend, slurm.SlurmBackend)
+    try:
+        check.assert_called_once()
+        assert backend.directory == (tmp_path / "sticky" / "jobs").resolve()
+    finally:
+        backend.shutdown()
+        session.config["_remote_runner"].shutdown()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX FIFOs")
+def test_fifo_job_record_does_not_block(tmp_path):
+    directory = tmp_path / "job"
+    directory.mkdir()
+    mkfifo = cast("Any", os).mkfifo
+    mkfifo(directory / "job.json")
+    with pytest.raises(ExecutionStateUnknownError, match="Invalid Slurm job record"):
+        slurm.check_previous_jobs(tmp_path, accounting=False)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX FIFOs")
+def test_fifo_result_does_not_block(tmp_path):
+    mkfifo = cast("Any", os).mkfifo
+    mkfifo(tmp_path / "result")
+    job = SlurmJob(Mock(), 5, tmp_path)
+    with pytest.raises(TypeError, match="Invalid worker result"):
+        job.try_result()
+
+
+def test_unrecognized_submission_failure_keeps_payload(tmp_path):
+    monitor = slurm.SlurmMonitor(1)
+    client = monitor.client = Mock()
+    client.JobSubmitDescription.return_value.submit.side_effect = SlurmCommandError(
+        "sbatch failed",
+        returncode=1,
+        stderr="sbatch: error: unrecognized controller failure",
+    )
+    backend = slurm.SlurmBackend(TaskWorker(), tmp_path, {}, monitor, 30)
+    task = Task(base_name="example", path=tmp_path / "task.py", function=json.dumps)
+    with pytest.raises(ExecutionStateUnknownError):
+        backend.submit(task, task)
+    assert len(list(tmp_path.iterdir())) == 1
+    backend.shutdown()

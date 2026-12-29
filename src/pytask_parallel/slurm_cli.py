@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import getpass
 import os
+import stat
 import subprocess
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from tempfile import mkstemp
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -40,18 +42,24 @@ _OPTION_FLAGS = {
 class SlurmCommandError(RuntimeError):
     """A Slurm command failed or timed out."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         message: str,
         *,
         timed_out: bool = False,
         returncode: int | None = None,
         missing_command: bool = False,
+        command: Sequence[str] | None = None,
+        stdout: str = "",
+        stderr: str = "",
     ) -> None:
         super().__init__(message)
         self.timed_out = timed_out
         self.returncode = returncode
         self.missing_command = missing_command
+        self.command = tuple(command) if command is not None else ()
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 class SlurmSubmissionError(SlurmCommandError):
@@ -66,6 +74,46 @@ _AMBIGUOUS_SUBMIT_ERRORS = (
     "send/recv",
     "slurm_load",
 )
+_DEFINITE_SUBMIT_ERRORS = (
+    "invalid partition",
+    "invalid account",
+    "invalid qos",
+    "invalid time",
+    "invalid job",
+    "invalid option",
+    "invalid argument",
+    "invalid node",
+    "invalid feature",
+    "invalid reservation",
+    "invalid constraint",
+    "invalid dependency",
+    "invalid array",
+    "invalid memory",
+    "invalid mem",
+    "invalid cpu",
+    "invalid gres",
+    "invalid gpu",
+    "invalid filesystem",
+    "invalid name",
+    "not permitted",
+    "not allowed",
+    "unable to read script",
+    "script is not executable",
+    "no such file or directory",
+)
+
+
+def _submission_failure_is_definite(error: SlurmCommandError) -> bool:
+    if error.missing_command:
+        return True
+    if error.timed_out or error.returncode is None or error.returncode <= 0:
+        return False
+    output = "\n".join(text for text in (error.stderr, error.stdout) if text).casefold()
+    if not output.strip():
+        return False
+    if any(marker in output for marker in _AMBIGUOUS_SUBMIT_ERRORS):
+        return False
+    return any(pattern in output for pattern in _DEFINITE_SUBMIT_ERRORS)
 
 
 def _is_missing_job_error(error: Exception) -> bool:
@@ -215,19 +263,29 @@ class SlurmCLI:
             msg = (
                 f"Slurm command timed out after {command_timeout}s: {' '.join(command)}"
             )
-            raise SlurmCommandError(msg, timed_out=True) from error
+            raise SlurmCommandError(msg, timed_out=True, command=command) from error
         except OSError as error:
             msg = f"Cannot execute Slurm command {command[0]!r}: {error}"
-            raise SlurmCommandError(msg, missing_command=True) from error
+            raise SlurmCommandError(
+                msg, missing_command=True, command=command
+            ) from error
         if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or "").strip()
+            stderr = completed.stderr or ""
+            stdout = completed.stdout or ""
+            detail = (stderr or stdout).strip()
             msg = (
                 f"Slurm command failed with status {completed.returncode}: "
                 f"{' '.join(command)}"
             )
             if detail:
                 msg += f": {detail}"
-            raise SlurmCommandError(msg, returncode=completed.returncode)
+            raise SlurmCommandError(
+                msg,
+                returncode=completed.returncode,
+                command=command,
+                stdout=stdout,
+                stderr=stderr,
+            )
         return completed.stdout or ""
 
     def _load_jobs(
@@ -360,15 +418,49 @@ class JobSubmitDescription:
             if key not in _OPTION_FLAGS:
                 msg = f"Unsupported Slurm submission option {key!r}."
                 raise ValueError(msg)
+        if self.standard_output and Path(self.standard_output).is_symlink():
+            msg = f"Slurm standard_output must not be a symlink: {self.standard_output}"
+            raise ValueError(msg)
         script_directory = (
             Path(self.standard_output).parent
             if self.standard_output
             else Path(self.working_directory or ".")
         )
         self.script_path = script_directory / "job.sh"
-        fd = os.open(self.script_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(self.script)
+        self._write_script()
+
+    def _validate_script_fd(self, fd: int) -> None:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            msg = f"Slurm job script is not a regular file: {self.script_path}"
+            raise RuntimeError(msg)
+        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            msg = (
+                f"Slurm job script is not owned by the current user: {self.script_path}"
+            )
+            raise RuntimeError(msg)
+
+    def _write_script(self) -> None:
+        fd = -1
+        temp_path: Path | None = None
+        try:
+            fd, name = mkstemp(
+                prefix=".job.sh.", suffix=".tmp", dir=self.script_path.parent
+            )
+            temp_path = Path(name)
+            self._validate_script_fd(fd)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                fd = -1
+                stream.write(self.script)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temp_path.replace(self.script_path)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+            raise
 
     def submit(self) -> int:
         """Submit the prepared batch script and return its Slurm job ID."""
@@ -390,14 +482,16 @@ class JobSubmitDescription:
         try:
             output = self.client._execute(args, env=self.environment)  # noqa: SLF001
         except SlurmCommandError as error:
-            text = str(error).casefold()
-            definite = error.missing_command or (
-                error.returncode is not None
-                and error.returncode > 0
-                and not any(marker in text for marker in _AMBIGUOUS_SUBMIT_ERRORS)
-            )
-            if definite:
-                raise SlurmSubmissionError(str(error)) from error
+            if _submission_failure_is_definite(error):
+                raise SlurmSubmissionError(
+                    str(error),
+                    timed_out=error.timed_out,
+                    returncode=error.returncode,
+                    missing_command=error.missing_command,
+                    command=error.command,
+                    stdout=error.stdout,
+                    stderr=error.stderr,
+                ) from error
             raise
         for line in output.splitlines():
             token = line.strip()
@@ -428,6 +522,28 @@ class _AccountingJobsAPI:
         self._client = client
 
     def load(self, job_filter: SlurmJobFilter | None = None) -> dict[int, SlurmJobInfo]:
+        ids = tuple(dict.fromkeys(job_filter.ids)) if job_filter is not None else ()
+        names = tuple(dict.fromkeys(job_filter.names)) if job_filter is not None else ()
+        start_time = job_filter.start_time if job_filter is not None else None
+        if len(ids) <= _QUERY_CHUNK_SIZE and len(names) <= _QUERY_CHUNK_SIZE:
+            return self._load_chunk(ids, names, start_time)
+        jobs: dict[int, SlurmJobInfo] = {}
+        if ids:
+            for start in range(0, len(ids), _QUERY_CHUNK_SIZE):
+                chunk = ids[start : start + _QUERY_CHUNK_SIZE]
+                jobs.update(self._load_chunk(chunk, (), start_time))
+        if names:
+            for start in range(0, len(names), _QUERY_CHUNK_SIZE):
+                chunk = names[start : start + _QUERY_CHUNK_SIZE]
+                jobs.update(self._load_chunk((), chunk, start_time))
+        return jobs
+
+    def _load_chunk(
+        self,
+        ids: Sequence[int],
+        names: Sequence[str],
+        start_time: float | None,
+    ) -> dict[int, SlurmJobInfo]:
         args = [
             "sacct",
             "--noheader",
@@ -435,14 +551,12 @@ class _AccountingJobsAPI:
             "--allocations",
             "--format=JobID,State,Submit,JobName",
         ]
-        if job_filter is not None:
-            if job_filter.ids:
-                ids = ",".join(str(number) for number in job_filter.ids)
-                args.append(f"--jobs={ids}")
-            if job_filter.names:
-                args.append(f"--name={','.join(job_filter.names)}")
-            if job_filter.start_time is not None:
-                start = datetime.fromtimestamp(job_filter.start_time)  # noqa: DTZ006
-                args.append(f"--starttime={start.strftime('%Y-%m-%dT%H:%M:%S')}")
+        if ids:
+            args.append(f"--jobs={','.join(str(number) for number in ids)}")
+        if names:
+            args.append(f"--name={','.join(names)}")
+        if start_time is not None:
+            start = datetime.fromtimestamp(start_time)  # noqa: DTZ006
+            args.append(f"--starttime={start.strftime('%Y-%m-%dT%H:%M:%S')}")
         output = self._client._execute(args)  # noqa: SLF001
         return _parse_sacct(output)

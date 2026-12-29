@@ -58,6 +58,8 @@ class Element(SlurmJob):
     def cancel(self) -> bool:
         """Only the submission thread decides whether the job reached Slurm."""
         self.stop.set()
+        if self.cancel_since is None:
+            self.cancel_since = monotonic()
         return self.cancelled()
 
     def cancel_before_submit(self) -> bool:
@@ -75,10 +77,13 @@ class Element(SlurmJob):
     def request_stop(self) -> None:
         """Only call after confirming the unique name in a controller snapshot."""
         if self.stop.is_set() and not self.requested:
+            timeout = getattr(self.client, "cancel_timeout", 10)
+            if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
+                timeout = 10
             subprocess.run(  # noqa: S603
                 ["scancel", self.identity],  # noqa: S607
                 check=True,
-                timeout=10,
+                timeout=timeout,
             )
             self.requested = True
 

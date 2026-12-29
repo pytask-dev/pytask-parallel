@@ -199,9 +199,7 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
             value = spec.get(policy.work_dir_option)
             if not isinstance(value, str) or not value:
                 continue
-            directory = Path(os.path.expandvars(Path(value).expanduser()))
-            if not directory.is_absolute():
-                directory = root / directory
+            directory = expand_configured_path(value, root)
             try:
                 relative = directory.resolve().relative_to(root)
             except (OSError, ValueError):

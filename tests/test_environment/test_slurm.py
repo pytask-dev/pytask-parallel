@@ -5,7 +5,9 @@ import os
 import sys
 from pathlib import Path
 from textwrap import dedent
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import cast
 from unittest.mock import Mock
 
@@ -24,10 +26,14 @@ if TYPE_CHECKING:
 from pytask import Task
 from pytask import TaskWorker
 
+from pytask_parallel import adapters
 from pytask_parallel import slurm
+from pytask_parallel.environments.config import configure_environments
+from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.manager import PreparedRuntime
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import PreparedWorkspace
+from pytask_parallel.environments.types import WorkspaceSpec
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
@@ -280,3 +286,63 @@ def test_slurm_existing_skips_ambiguous_detection(tmp_path):
     )
     assert session.exit_code == ExitCode.OK
     assert "auto" not in session.config["_environments"]
+
+
+def test_slurm_work_dir_expands_environment_variables(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTASK_SLURM_ENV_DIR", "env-job-dir")
+    monkeypatch.setattr(adapters, "check_previous_jobs", Mock())
+    config = {
+        "root": tmp_path,
+        "_named_executors": {
+            "batch": {"type": "slurm", "work_dir": "$PYTASK_SLURM_ENV_DIR/jobs"}
+        },
+        "_environment_policies": {},
+    }
+    register_environment_support(
+        config, "slurm", default="existing", work_dir_option="work_dir"
+    )
+    configure_environments(config)
+    workspace = cast("WorkspaceSpec", config["_workspace_spec"])
+    assert "env-job-dir/jobs" in workspace.exclude
+    assert "env-job-dir/jobs/**" in workspace.exclude
+    session = Mock(config=config)
+    executor = adapters.create_slurm_executor(
+        session, worker=Mock(), work_dir="$PYTASK_SLURM_ENV_DIR/jobs"
+    )
+    try:
+        backend = executor.backend.worker_backend
+        assert isinstance(backend, SlurmBackend)
+        assert backend.directory == (tmp_path / "env-job-dir" / "jobs").resolve()
+    finally:
+        executor.backend.worker_backend.shutdown()
+        cast("Any", config["_remote_runner"]).shutdown()
+
+
+def test_slurm_export_empty_without_runtime_has_no_implicit_path(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm, "_SLURM_CLIENT", client)
+    client.Jobs.load.return_value = {}
+    options = {}
+
+    def description(**kwargs):
+        options.update(kwargs)
+        return SimpleNamespace(submit=lambda: 7)
+
+    client.JobSubmitDescription.side_effect = description
+    monitor = SlurmMonitor(100)
+    backend = SlurmBackend(TaskWorker(), tmp_path / "jobs", {}, monitor, 30, export=[])
+    backend.initialize()
+    task = Task(
+        base_name="example",
+        path=tmp_path / "task_example.py",
+        function=json.dumps,
+    )
+    try:
+        backend.submit(task, task)
+    finally:
+        monitor.jobs.clear()
+        backend.shutdown()
+    environment = options["environment"]
+    assert "PATH" not in environment
+    assert environment["PYTASK_SLURM_WORKER"] == "1"
+    assert environment["SLURM_CPUS_PER_TASK"] == "1"

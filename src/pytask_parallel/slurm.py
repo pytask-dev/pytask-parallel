@@ -135,7 +135,7 @@ def _get_slurm_db() -> SlurmDatabase:
 
 
 def _read_regular_bytes(path: Path, kind: str) -> bytes | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -143,10 +143,16 @@ def _read_regular_bytes(path: Path, kind: str) -> bytes | None:
     except OSError as error:
         msg = f"Unreadable Slurm {kind} {path}."
         raise ExecutionStateUnknownError(msg) from error
+    try:
+        info = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        msg = f"Invalid Slurm {kind} {path}."
+        raise ExecutionStateUnknownError(msg)
     with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            msg = f"Invalid Slurm {kind} {path}."
-            raise ExecutionStateUnknownError(msg)
         return stream.read()
 
 
@@ -165,10 +171,86 @@ def _read_job_record(path: Path) -> dict[str, Any] | None:
     return record
 
 
-def _ensure_private_directory(directory: Path) -> None:
-    if directory.is_symlink():
-        msg = f"Invalid symlinked Slurm work_dir {directory}."
+def _work_dir_components(directory: Path) -> tuple[list[Path], Path]:
+    path = directory if directory.is_absolute() else Path.cwd() / directory
+    current = Path(path.anchor) if path.anchor else Path()
+    components: list[Path] = []
+    for part in path.parts:
+        if part == path.anchor or part in ("", "."):
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        current = current / part
+        components.append(current)
+    return components, current
+
+
+def _validate_posix_work_dir_component(
+    directory: Path,
+    component: Path,
+    info: os.stat_result,
+    *,
+    is_final: bool,
+) -> None:
+    if os.name != "posix":
+        return
+    if is_final:
+        if info.st_uid != os.geteuid():
+            msg = f"Slurm work_dir {directory} is not owned by the current user."
+            raise RuntimeError(msg)
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            msg = (
+                f"Slurm work_dir {directory} must not be group or world "
+                "accessible. Use mode 0700."
+            )
+            raise RuntimeError(msg)
+        return
+    if info.st_uid not in (os.geteuid(), 0):
+        msg = (
+            f"Slurm work_dir ancestor {component} is not owned by the "
+            "current user or root."
+        )
         raise RuntimeError(msg)
+    mode = stat.S_IMODE(info.st_mode)
+    if (mode & 0o022) and not (mode & stat.S_ISVTX):
+        msg = (
+            f"Slurm work_dir ancestor {component} must not be group or world writable."
+        )
+        raise RuntimeError(msg)
+
+
+def validate_work_dir(directory: Path) -> None:
+    """Reject symlinked, non-directory or insecure Slurm work directories."""
+    components, final = _work_dir_components(directory)
+    for component in components:
+        try:
+            info = os.lstat(component)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            msg = f"Cannot inspect Slurm work_dir {directory}: {error}"
+            raise RuntimeError(msg) from error
+        if stat.S_ISLNK(info.st_mode):
+            msg = (
+                f"Invalid symlinked Slurm work_dir {directory}: "
+                f"{component} is a symlink."
+            )
+            raise RuntimeError(msg)
+        is_final = component == final
+        if not stat.S_ISDIR(info.st_mode):
+            if is_final:
+                msg = f"Slurm work_dir {directory} must be a real directory."
+            else:
+                msg = f"Slurm work_dir ancestor {component} must be a real directory."
+            raise RuntimeError(msg)
+        _validate_posix_work_dir_component(
+            directory, component, info, is_final=is_final
+        )
+
+
+def _ensure_private_directory(directory: Path) -> None:
+    validate_work_dir(directory)
     missing = []
     current = directory
     while not current.exists() and not current.is_symlink():
@@ -177,23 +259,7 @@ def _ensure_private_directory(directory: Path) -> None:
     for part in reversed(missing):
         with suppress(FileExistsError):
             part.mkdir(mode=0o700)
-    if directory.is_symlink():
-        msg = f"Invalid symlinked Slurm work_dir {directory}."
-        raise RuntimeError(msg)
-    path_stat = directory.lstat()
-    if not stat.S_ISDIR(path_stat.st_mode):
-        msg = f"Slurm work_dir {directory} must be a real directory."
-        raise RuntimeError(msg)
-    if os.name == "posix":
-        if path_stat.st_uid != os.geteuid():
-            msg = f"Slurm work_dir {directory} is not owned by the current user."
-            raise RuntimeError(msg)
-        if stat.S_IMODE(path_stat.st_mode) & 0o077:
-            msg = (
-                f"Slurm work_dir {directory} must not be group or world accessible. "
-                "Use mode 0700."
-            )
-            raise RuntimeError(msg)
+    validate_work_dir(directory)
 
 
 def _remove_directory(directory: Path) -> None:
@@ -266,6 +332,7 @@ def _unfinished_records(
 
 def check_previous_jobs(directory: Path, *, accounting: bool) -> None:
     """Check prior submissions before the coordinator dispatches any task."""
+    validate_work_dir(directory)
     try:
         records = _unfinished_records(directory)
         if records:
@@ -656,6 +723,8 @@ class SlurmJob(Future[TaskResult]):
             self.report_state(state or "UNKNOWN", str(reason) if reason else None)
             self.outage_since = None
             if state == "CANCELLED" and self.requested:
+                if self._read_result_locked():
+                    return
                 super().cancel()
                 self.set_running_or_notify_cancel()
                 return
@@ -682,19 +751,29 @@ class SlurmJob(Future[TaskResult]):
                 self.fail(f"{reason} without a result", unknown=not self.completed)
 
     def _read_result_locked(self) -> bool:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
             fd = os.open(self.directory / "result", flags)
         except FileNotFoundError:
             return False
+        try:
+            info = os.fstat(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            msg = "Invalid worker result"
+            raise TypeError(msg)
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                msg = "Invalid worker result"
-                raise TypeError(msg)
             result = cloudpickle.load(stream)
         if not isinstance(result, TaskResult):
             msg = "Invalid worker result"
             raise TypeError(msg)
+        self.completed = True
+        self.observe(None)
         if self.record:
             self.record_state(state="COMPLETED")
         _remove_directory(self.directory)
@@ -777,7 +856,9 @@ class SlurmMonitor:
         while not self.stop.wait(self.interval):
             try:
                 self.poll()
-            except Exception:
+            except BaseException:
+                if self.stop.is_set():
+                    break
                 logging.getLogger(__name__).exception("Slurm monitor poll failed")
 
     def _controller_states(
@@ -827,6 +908,11 @@ class SlurmMonitor:
                     and (number, expected) in history
                 ):
                     states[key] = history[(number, expected)]
+            if accounting_error is not None and any(
+                states[key] is None and meta[key][2] and meta[key][1] is not None
+                for key in active
+            ):
+                return states, reasons, accounting_error
         except Exception as error:  # noqa: BLE001
             return {}, {}, error
         return states, reasons, None

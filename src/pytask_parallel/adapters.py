@@ -12,7 +12,6 @@ from dataclasses import replace
 from functools import partial
 from importlib import import_module
 from math import isfinite
-from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Generic
@@ -30,6 +29,7 @@ from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
+from pytask_parallel.environments.config import expand_configured_path
 from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.manager import resolve_runtime
@@ -42,6 +42,7 @@ from pytask_parallel.slurm import check_previous_jobs
 from pytask_parallel.slurm import configure_slurm_timeouts
 from pytask_parallel.slurm import reset_slurm_client
 from pytask_parallel.slurm import validate_job_options
+from pytask_parallel.slurm import validate_work_dir
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
@@ -485,7 +486,7 @@ def create_dask_executor(  # noqa: PLR0913
     )
 
 
-def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
+def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913, PLR0915
     session: Session,
     *,
     worker: TaskWorker,
@@ -560,7 +561,9 @@ def create_slurm_executor(  # noqa: C901, PLR0912, PLR0913
             "cancel_timeout settings."
         )
         raise ValueError(msg)
-    directory = (session.config["root"] / Path(work_dir).expanduser()).resolve()
+    configured_directory = expand_configured_path(work_dir, session.config["root"])
+    validate_work_dir(configured_directory)
+    directory = configured_directory.resolve()
     checked = session.config.setdefault("_slurm_checked", {})
     if directory in checked:
         if checked[directory] != accounting:

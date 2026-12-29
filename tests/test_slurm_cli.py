@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -147,6 +150,76 @@ def test_cli_submit_description(tmp_path):
     assert kwargs["timeout"] == 4
 
 
+def test_cli_submit_description_writes_unix_newlines(tmp_path):
+    runner = Runner("123;cluster\n")
+    client = SlurmCLI(runner=runner)
+    client.JobSubmitDescription(
+        name="example",
+        script="#!/bin/sh\necho hello\n",
+        working_directory=str(tmp_path),
+        standard_output=str(tmp_path / "job.log"),
+    )
+    data = (tmp_path / "job.sh").read_bytes()
+    assert data == b"#!/bin/sh\necho hello\n"
+    assert b"\r\n" not in data
+    if os.name == "posix":
+        assert stat.S_IMODE((tmp_path / "job.sh").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlinks")
+def test_cli_submit_description_does_not_follow_symlinked_script(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("safe")
+    script = tmp_path / "job.sh"
+    script.symlink_to(victim)
+    client = SlurmCLI(runner=Runner("123;cluster\n"))
+    client.JobSubmitDescription(
+        name="example",
+        script="#!/bin/sh\necho safe\n",
+        working_directory=str(tmp_path),
+        standard_output=str(tmp_path / "job.log"),
+    )
+    assert not script.is_symlink()
+    assert victim.read_text() == "safe"
+    assert script.read_text() == "#!/bin/sh\necho safe\n"
+    assert stat.S_IMODE(script.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlinks")
+def test_cli_submit_description_rejects_symlinked_standard_output(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("safe")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    output = output_dir / "job.log"
+    output.symlink_to(victim)
+    client = SlurmCLI(runner=Runner("123;cluster\n"))
+    with pytest.raises(ValueError, match="symlink"):
+        client.JobSubmitDescription(
+            name="example",
+            script="#!/bin/sh\n",
+            working_directory=str(tmp_path),
+            standard_output=str(output),
+        )
+    assert victim.read_text() == "safe"
+    assert not (output_dir / "job.sh").exists()
+    assert not list(output_dir.glob(".job.sh.*.tmp"))
+
+
+def test_cli_submit_description_cleans_temp_file_on_replace_failure(tmp_path):
+    (tmp_path / "job.sh").mkdir()
+    client = SlurmCLI(runner=Runner("123;cluster\n"))
+    with pytest.raises((IsADirectoryError, PermissionError)):
+        client.JobSubmitDescription(
+            name="example",
+            script="#!/bin/sh\n",
+            working_directory=str(tmp_path),
+            standard_output=str(tmp_path / "job.log"),
+        )
+    assert not list(tmp_path.glob(".job.sh.*.tmp"))
+    assert (tmp_path / "job.sh").is_dir()
+
+
 def test_cli_submit_failure_classification(tmp_path):
     rejected = SimpleNamespace(
         returncode=1, stdout="", stderr="sbatch: error: Invalid partition"
@@ -180,6 +253,36 @@ def test_cli_submit_failure_classification(tmp_path):
             working_directory=str(tmp_path),
             standard_output=str(tmp_path / "job.log"),
         ).submit()
+
+
+def test_cli_submit_classification_ignores_command_path_and_unknown_errors(tmp_path):
+    directory = tmp_path / "socket-paths"
+    directory.mkdir()
+    rejected = SimpleNamespace(
+        returncode=1, stdout="", stderr="sbatch: error: Invalid partition"
+    )
+    client = SlurmCLI(runner=Runner(rejected))
+    with pytest.raises(SlurmSubmissionError, match="Invalid partition"):
+        client.JobSubmitDescription(
+            name="example",
+            script="#!/bin/sh\n",
+            working_directory=str(directory),
+            standard_output=str(directory / "job.log"),
+        ).submit()
+    unexpected = SimpleNamespace(
+        returncode=1,
+        stdout="",
+        stderr="sbatch: error: unrecognized controller failure",
+    )
+    client = SlurmCLI(runner=Runner(unexpected))
+    with pytest.raises(SlurmCommandError) as caught:
+        client.JobSubmitDescription(
+            name="example",
+            script="#!/bin/sh\n",
+            working_directory=str(directory),
+            standard_output=str(directory / "job.log"),
+        ).submit()
+    assert not isinstance(caught.value, SlurmSubmissionError)
 
 
 def test_cli_submit_invalid_response(tmp_path):
@@ -225,6 +328,64 @@ def test_cli_accounting_query():
     assert "--jobs=123,456" in args
     assert "--name=job-a,job-b" in args
     assert any(arg.startswith("--starttime=") for arg in args)
+
+
+def test_cli_accounting_query_chunks_ids_and_names():
+    ids = list(range(1, 106))
+    names = [(index, f"job-{index}") for index in range(105)]
+    outputs = [
+        "".join(
+            f"{number}|COMPLETED|2024-01-01T00:00:00|job-{number}\n" for number in chunk
+        )
+        for chunk in (ids[:100], ids[100:])
+    ]
+    outputs.extend(
+        "".join(
+            f"{2000 + index}|FAILED|2024-01-01T00:00:00|{name}\n"
+            for index, name in chunk
+        )
+        for chunk in (names[:100], names[100:])
+    )
+    runner = Runner(*outputs)
+    client = SlurmCLI(runner=runner)
+    rows = client.db.Jobs.load(
+        client.db.JobFilter(ids=ids, names=[name for _, name in names])
+    )
+    assert len(runner.calls) == 4
+    arguments = [call[0] for call in runner.calls]
+    assert [arg.split("=", 1)[0] for arg in (args[-1] for args in arguments)] == [
+        "--jobs",
+        "--jobs",
+        "--name",
+        "--name",
+    ]
+    for args in arguments:
+        query = args[-1].split("=", 1)[1]
+        assert len(query.split(",")) <= 100
+    assert set(range(1, 106)) <= set(rows)
+    assert set(range(2000, 2105)) <= set(rows)
+
+
+def test_cli_accounting_chunk_failure_is_not_silent():
+    failure = SimpleNamespace(returncode=1, stdout="", stderr="accounting down")
+    runner = Runner(
+        "1|COMPLETED|2024-01-01T00:00:00|job-1\n",
+        failure,
+    )
+    client = SlurmCLI(runner=runner)
+    with pytest.raises(SlurmCommandError, match="accounting down"):
+        client.db.Jobs.load(client.db.JobFilter(ids=list(range(1, 102))))
+    assert len(runner.calls) == 2
+
+
+def test_cli_accounting_parses_timezone_aware_submit_time():
+    runner = Runner("12|COMPLETED|2024-01-01T00:00:00+02:00|job\n")
+    client = SlurmCLI(runner=runner)
+    rows = client.db.Jobs.load(client.db.JobFilter(ids=[12]))
+    assert (
+        rows[12].submit_time
+        == datetime.fromisoformat("2024-01-01T00:00:00+02:00").timestamp()
+    )
 
 
 def test_cli_parsers_preserve_delimiters_in_names():

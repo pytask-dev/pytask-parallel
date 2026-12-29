@@ -18,7 +18,8 @@ execution, real RPCs and shared network storage.
 On an isolated test cluster with Slurm command-line tools available, run from a shared
 checkout. Set the directory variable only on a trusted integration runner. The test
 submits a one-CPU job to the default partition. Keep untrusted PRs off this runner. The
-ordinary test suite uses a fake controller and skips the live job.
+ordinary test suite uses a fake controller and skips the live job; the live test is also
+skipped on Windows because it requires a POSIX batch shell.
 
 ```sh
 export PYTASK_SLURM_TEST_DIR="$(mktemp -d "$PWD/slurm-ci.XXXXXXXX")"

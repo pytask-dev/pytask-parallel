@@ -231,6 +231,35 @@ def test_element_cancel_requires_confirmation(
             job.result(timeout=0)
 
 
+def test_element_cancel_times_out_after_grace(tmp_path, monkeypatch, controller):
+    clock = [100.0]
+    monkeypatch.setattr(slurm_arrays, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        slurm_arrays.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0))
+    )
+    job = Element(controller, tmp_path, _task("queued"))
+    job.number = 71
+    job.index = 4
+    job.cancel()
+    job.request_stop()
+    assert job.requested
+    clock[0] = 111.0
+    job.update("RUNNING", 10)
+    with pytest.raises(ExecutionStateUnknownError, match="cancellation"):
+        job.result(timeout=0)
+
+
+def test_element_cancel_routes_configured_timeout(tmp_path, monkeypatch, controller):
+    controller.cancel_timeout = 3.5
+    cancel = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(slurm_arrays.subprocess, "run", cancel)
+    job = Element(controller, tmp_path, _task("queued"))
+    job.number = 71
+    job.cancel()
+    job.request_stop()
+    cancel.assert_called_once_with(["scancel", "71"], check=True, timeout=3.5)
+
+
 def test_grouped_row_cannot_confirm_missing_element(tmp_path, controller, monkeypatch):
     cancel = Mock()
     monkeypatch.setattr(slurm_arrays.subprocess, "run", cancel)

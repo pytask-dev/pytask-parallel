@@ -1,7 +1,7 @@
 # Slurm experiments
 
-Run the following commands in an environment containing this checkout and the pinned
-pytask. The local benchmark uses a fake controller, writes payloads to temporary storage
+The experiment drivers use `pytask_parallel.slurm_cli.SlurmCLI` and the Slurm CLI. Run the
+following commands in an environment containing this checkout and the pinned pytask. The local benchmark uses a fake controller, writes payloads to temporary storage
 and never submits a job.
 
 ```sh
@@ -14,7 +14,7 @@ execution, real RPCs and shared network storage.
 
 ## Cluster checks
 
-On an isolated test cluster with the matching PySlurm installed, run from a shared
+On an isolated test cluster with Slurm command-line tools available, run from a shared
 checkout. Set the directory variable only on a trusted integration runner. The test
 submits a one-CPU job to the default partition. Keep untrusted PRs off this runner. The
 ordinary test suite uses a fake controller and skips the live job.
@@ -32,7 +32,8 @@ and cancel outstanding jobs before repeating.
 python -m experiments.slurm_benchmark --jobs 8
 ```
 
-On a single Slurm 24.11.5 node with PySlurm 24.11.0, individual submissions took 13.9 ms
+In the earlier PySlurm prototype on a single Slurm 24.11.5 node with PySlurm 24.11.0,
+individual submissions took 13.9 ms
 and all outputs appeared within 3.52 s. The array took 1.7 ms to submit and 11.51 s for
 all outputs. The array had a two-element concurrency limit and the individual jobs used
 the site default. This is a submission experiment, not a controlled throughput
@@ -195,8 +196,7 @@ The simulated controller tests in `tests/test_slurm_arrays.py` separately exerci
 engine dispatch, including dependencies, generated tasks and boundaries between
 priorities and resource requests. Slurm controls the actual start order.
 
-Use one-based indices because this PySlurm version exposed index zero as `None`. Track
-the array ID and index together. Pending elements can share a compressed controller row,
+The array experiment uses one-based indices. Track the array ID and index together. Pending elements can share a compressed controller row,
 and numeric job IDs need not follow index order.
 
 In a live three-element probe, cancelling one running element left its siblings free to

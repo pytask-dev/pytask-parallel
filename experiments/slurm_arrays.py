@@ -8,7 +8,6 @@ import subprocess
 import sys
 from concurrent.futures import Future
 from concurrent.futures import wait
-from importlib import import_module
 from itertools import groupby
 from pathlib import Path
 from queue import Empty
@@ -25,6 +24,7 @@ from pytask import ExecutionStateUnknownError
 
 from pytask_parallel.slurm import SlurmJob
 from pytask_parallel.slurm import job_options
+from pytask_parallel.slurm_cli import SlurmCLI
 from pytask_parallel.utils import prepare_task_for_serialization
 
 if TYPE_CHECKING:
@@ -104,7 +104,7 @@ class ArrayExecutor:
     ) -> None:
         if size < 1 or window < 0:
             raise ValueError((size, window))
-        self.client = import_module("pyslurm")
+        self.client = SlurmCLI()
         self.root = root
         self.worker = worker
         self.size = size

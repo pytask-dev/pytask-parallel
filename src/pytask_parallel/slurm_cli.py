@@ -16,9 +16,10 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 _DEFAULT_TIMEOUT = 30.0
-_SQUEUE_FORMAT = "%i|%j|%T|%r"
-_SQUEUE_FIELD_COUNT = 4
+_SQUEUE_FORMAT = "%i|%F|%K|%j|%T|%r"
+_SQUEUE_FIELD_COUNT = 6
 _SACCT_FIELD_COUNT = 3
+_EMPTY_VALUES = ("", "N/A", "None")
 _OPTION_FLAGS = {
     "partitions": "--partition",
     "account": "--account",
@@ -27,6 +28,7 @@ _OPTION_FLAGS = {
     "cpus_per_task": "--cpus-per-task",
     "memory_per_node": "--mem",
     "gpus": "--gpus",
+    "array": "--array",
 }
 
 
@@ -41,6 +43,9 @@ class SlurmJobInfo:
     name: str
     state: str
     state_reason: str | None = None
+    array_id: int | None = None
+    array_task_id: int | None = None
+    array_tasks_waiting: str | None = None
 
 
 class SlurmJobFilter:
@@ -58,21 +63,50 @@ class SlurmJobFilter:
         self.start_time = start_time
 
 
-def _parse_squeue(output: str) -> dict[int, SlurmJobInfo]:
-    jobs = {}
+def _parse_squeue(output: str) -> dict[int | str, SlurmJobInfo]:
+    jobs: dict[int | str, SlurmJobInfo] = {}
     for line in output.splitlines():
         parts = line.split("|", _SQUEUE_FIELD_COUNT - 1)
         if len(parts) != _SQUEUE_FIELD_COUNT:
             continue
-        raw_id, name, state, reason = (part.strip() for part in parts)
-        try:
-            number = int(raw_id)
-        except ValueError:
-            continue
-        pending_reason = (
-            reason if state == "PENDING" and reason not in ("", "None") else None
+        raw_id, raw_array_id, raw_index, name, state, reason = (
+            part.strip() for part in parts
         )
-        jobs[number] = SlurmJobInfo(name, state, pending_reason or None)
+        is_array = "_" in raw_id or (
+            raw_array_id not in _EMPTY_VALUES and raw_array_id != raw_id
+        )
+        array_id = None
+        array_task_id = None
+        array_tasks_waiting = None
+        if is_array:
+            base = raw_array_id if raw_array_id.isdecimal() else raw_id.split("_")[0]
+            array_id = int(base) if base.isdecimal() else None
+            suffix = (
+                raw_id.split("_", 1)[1].strip("[]")
+                if "_" in raw_id
+                else raw_index.strip("[]")
+            )
+            if suffix.isdecimal():
+                array_task_id = int(suffix)
+            else:
+                array_tasks_waiting = suffix or None
+            key: int | str = raw_id
+        else:
+            try:
+                key = int(raw_id)
+            except ValueError:
+                continue
+        pending_reason = (
+            reason if state == "PENDING" and reason not in _EMPTY_VALUES else None
+        )
+        jobs[key] = SlurmJobInfo(
+            name,
+            state,
+            pending_reason or None,
+            array_id,
+            array_task_id,
+            array_tasks_waiting,
+        )
     return jobs
 
 
@@ -146,7 +180,7 @@ class SlurmCLI:
             raise SlurmCommandError(msg)
         return completed.stdout or ""
 
-    def _load_jobs(self) -> dict[int, SlurmJobInfo]:
+    def _load_jobs(self) -> dict[int | str, SlurmJobInfo]:
         output = self._execute(
             [
                 "squeue",
@@ -179,7 +213,7 @@ class _JobsAPI:
     def __init__(self, client: SlurmCLI) -> None:
         self._client = client
 
-    def load(self) -> dict[int, SlurmJobInfo]:
+    def load(self) -> dict[int | str, SlurmJobInfo]:
         return self._client._load_jobs()  # noqa: SLF001
 
 
@@ -220,7 +254,12 @@ class JobSubmitDescription:
             if key not in _OPTION_FLAGS:
                 msg = f"Unsupported Slurm submission option {key!r}."
                 raise ValueError(msg)
-        self.script_path = Path(self.standard_output).with_name("job.sh")
+        script_directory = (
+            Path(self.standard_output).parent
+            if self.standard_output
+            else Path(self.working_directory or ".")
+        )
+        self.script_path = script_directory / "job.sh"
         self.script_path.write_text(self.script, encoding="utf-8")
 
     def submit(self) -> int:
@@ -230,13 +269,15 @@ class JobSubmitDescription:
             "--parsable",
             f"--job-name={self.name}",
             f"--chdir={self.working_directory}",
-            f"--output={self.standard_output}",
             "--export=ALL",
         ]
+        if self.standard_output:
+            args.append(f"--output={self.standard_output}")
         if not self.is_requeueable:
             args.append("--no-requeue")
         for key, value in self.options.items():
-            args.append(f"{_OPTION_FLAGS[key]}={value}")
+            if value is not None:
+                args.append(f"{_OPTION_FLAGS[key]}={value}")
         args.append(str(self.script_path))
         output = self.client._execute(args, env=self.environment)  # noqa: SLF001
         for line in output.splitlines():

@@ -25,7 +25,7 @@ from experiments.slurm_arrays import Element
 @pytest.fixture
 def controller(monkeypatch):
     client = Mock()
-    monkeypatch.setattr(slurm_arrays, "import_module", lambda _: client)
+    monkeypatch.setattr(slurm_arrays, "SlurmCLI", lambda: client)
     rows = {}
     client.Jobs.load.return_value = rows
 

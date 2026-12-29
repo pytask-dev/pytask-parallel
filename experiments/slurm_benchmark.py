@@ -3,23 +3,24 @@
 import argparse
 import os
 import time
-from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-pyslurm = import_module("pyslurm")
+from pytask_parallel.slurm_cli import SlurmCLI
 
 
 def benchmark(count: int, *, array: bool) -> None:
     """Compare equal numbers of tiny jobs, checking each output."""
+    client = SlurmCLI()
     with TemporaryDirectory(dir=Path.cwd()) as directory:
         root = Path(directory)
         start = time.monotonic()
         numbers = []
         for i in range(1 if array else count):
-            job = pyslurm.JobSubmitDescription(
+            job = client.JobSubmitDescription(
                 name="pytask-benchmark",
                 working_directory=directory,
+                standard_output=str(root / f"job-{i}.log"),
                 script=f'#!/bin/sh\ntouch "done-${{SLURM_ARRAY_TASK_ID:-{i}}}"\n',
                 array=f"0-{count - 1}%2" if array else None,
                 time_limit="00:01:00",

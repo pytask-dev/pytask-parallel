@@ -26,8 +26,10 @@ class Runner:
 
 def test_cli_load_jobs_and_cancel():
     runner = Runner(
-        "12|job-a|PENDING|Resources\n34|job-b|RUNNING|None\nignored|bad\n",
-        "34|job-b|RUNNING|None\n",
+        "12|12|N/A|job-a|PENDING|Resources\n"
+        "34|34|N/A|job-b|RUNNING|None\n"
+        "ignored|bad\n",
+        "34|34|N/A|job-b|RUNNING|None\n",
         "",
     )
     client = SlurmCLI(runner=runner, user="tester", timeout=5)
@@ -36,14 +38,36 @@ def test_cli_load_jobs_and_cancel():
     assert jobs[12].state == "PENDING"
     assert jobs[12].state_reason == "Resources"
     assert jobs[34].state_reason is None
+    assert jobs[34].array_id is None
     args, kwargs = runner.calls[0]
-    assert args[:4] == ["squeue", "--noheader", "--format=%i|%j|%T|%r", "--states=all"]
+    assert args[:4] == [
+        "squeue",
+        "--noheader",
+        "--format=%i|%F|%K|%j|%T|%r",
+        "--states=all",
+    ]
     assert "--user=tester" in args
     assert kwargs["timeout"] == 5
 
     assert client.Job.load(34).name == "job-b"
     client.Job(34).cancel()
     assert runner.calls[-1][0] == ["scancel", "34"]
+
+
+def test_cli_load_array_jobs():
+    runner = Runner(
+        "100_1|100|1|wave|RUNNING|None\n"
+        "100_2|100|2|wave|PENDING|Resources\n"
+        "100_[3-5%2]|100|3-5%2|wave|PENDING|Resources\n"
+    )
+    client = SlurmCLI(runner=runner)
+    jobs = client.Jobs.load()
+    assert jobs["100_1"].array_id == 100
+    assert jobs["100_1"].array_task_id == 1
+    assert jobs["100_1"].array_tasks_waiting is None
+    assert jobs["100_2"].array_task_id == 2
+    assert jobs["100_[3-5%2]"].array_id == 100
+    assert jobs["100_[3-5%2]"].array_tasks_waiting == "3-5%2"
 
 
 def test_cli_command_failure_and_timeout():
@@ -74,6 +98,7 @@ def test_cli_submit_description(tmp_path):
         cpus_per_task=3,
         memory_per_node="2M",
         gpus=1,
+        array="1-2",
     )
     assert description.submit() == 123
     assert (tmp_path / "job.sh").read_text(encoding="utf-8") == (
@@ -94,6 +119,7 @@ def test_cli_submit_description(tmp_path):
     assert "--cpus-per-task=3" in args
     assert "--mem=2M" in args
     assert "--gpus=1" in args
+    assert "--array=1-2" in args
     assert args[-1] == str(tmp_path / "job.sh")
     assert kwargs["env"] == {"PATH": "/bin"}
     assert kwargs["timeout"] == 4

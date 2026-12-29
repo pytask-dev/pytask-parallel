@@ -28,6 +28,7 @@ from pytask_parallel.workers.bootstrap import initialize_worker
 from pytask_parallel.workers.bootstrap import plan_launch
 from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.invocation import remap_trace
+from pytask_parallel.workers.pickling import dump_task
 from pytask_parallel.workers.process import publish_result
 from pytask_parallel.workers.process import run
 from pytask_parallel.workers.serialization import serialize_argument
@@ -264,3 +265,17 @@ def test_traceback_source_path_without_map(monkeypatch):
 def test_traceback_source_path_ignores_invalid_map(monkeypatch):
     monkeypatch.setenv("PYTASK_SOURCE_MAP", "not-json")
     assert _source_path("/other/file.py") == Path("/other/file.py")
+
+
+def test_task_pickling_preserves_nested_code_and_leaves_cloudpickle_alone():
+    def outer():
+        def inner():
+            return 1
+
+        return inner
+
+    original = cloudpickle.dumps(outer)
+    restored = cloudpickle.loads(dump_task(outer))
+    assert restored.__code__.co_filename == outer.__code__.co_filename
+    assert restored().__code__.co_filename == outer().__code__.co_filename
+    assert cloudpickle.dumps(outer) == original

@@ -10,6 +10,7 @@ import cloudpickle
 from pytask_parallel.transport import Payload
 from pytask_parallel.utils import prepare_task_for_serialization
 from pytask_parallel.workers.invocation import WorkerInvocation
+from pytask_parallel.workers.pickling import dump_task
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -25,7 +26,7 @@ def serialize_argument(argument: PTask | Payload) -> bytes | Payload:
     if isinstance(argument, Payload):
         return argument
     prepare_task_for_serialization(argument, distributed=True)
-    return cloudpickle.dumps(argument)
+    return dump_task(argument)
 
 
 def write_invocation(

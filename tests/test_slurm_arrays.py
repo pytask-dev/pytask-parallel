@@ -80,6 +80,30 @@ def test_compatible_runs_only(tmp_path, controller):
     assert all(isinstance(j.exception(), RuntimeError) for j in jobs)
 
 
+def test_experiment_validation_errors_leave_no_directories(
+    tmp_path, controller, monkeypatch
+):
+    monkeypatch.setattr(
+        slurm_arrays, "job_options", Mock(side_effect=ValueError("bad option"))
+    )
+    with pytest.raises(ValueError, match="bad option"):
+        Element(controller, tmp_path, _task("bad"))
+    assert not list(tmp_path.iterdir())
+
+
+def test_experiment_stage_errors_leave_no_directories(tmp_path, monkeypatch):
+    executor = ArrayExecutor(tmp_path, TaskWorker(), 2)
+    executor.shutdown()
+    monkeypatch.setattr(
+        slurm_arrays,
+        "prepare_task_for_serialization",
+        Mock(side_effect=RuntimeError("cannot serialize")),
+    )
+    with pytest.raises(RuntimeError, match="cannot serialize"):
+        executor._stage(_task("bad"))  # noqa: SLF001
+    assert not list(tmp_path.iterdir())
+
+
 def test_partial_flush_and_buffered_cancel(tmp_path, controller):
     executor = ArrayExecutor(tmp_path, TaskWorker(), 2, window=5.0)
     job = executor.submit(_task("a"))
@@ -237,6 +261,10 @@ def test_grouped_row_cannot_confirm_missing_element(tmp_path, controller, monkey
         ("3-5", 2, False),
         ("1,3-5%2", 5, True),
         ("1,3-5%2", 2, False),
+        ("1-5:2", 1, True),
+        ("1-5:2", 3, True),
+        ("1-5:2", 2, False),
+        ("1-5:0", 1, False),
         ("", 1, False),
         ("abc", 1, False),
         ("1-2-3", 1, False),

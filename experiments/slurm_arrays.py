@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from concurrent.futures import Future
@@ -41,8 +42,9 @@ class Element(SlurmJob):
     """One admission slot, result directory and cancellation request per task."""
 
     def __init__(self, client: ModuleType, root: Path, task: PTask) -> None:
+        options = job_options(task, {})
         super().__init__(client, 0, Path(mkdtemp(dir=root)))
-        self.options = job_options(task, {})
+        self.options = options
         self.priority = tuple(
             m.name for m in task.markers if m.name in ("try_first", "try_last")
         )
@@ -84,14 +86,22 @@ class Element(SlurmJob):
 
 
 def _waiting(indices: str, index: int) -> bool:
-    """Match one element against grouped pending rows such as 1,3-5%2."""
+    """Match one element against grouped pending rows such as 1,3-5:2%2."""
     for part in indices.partition("%")[0].split(","):
-        left, _, right = part.partition("-")
-        if (
-            left.isdecimal()
-            and (right or left).isdecimal()
-            and int(left) <= index <= int(right or left)
-        ):
+        range_text, _, step_text = part.partition(":")
+        if step_text and (not step_text.isdecimal() or int(step_text) <= 0):
+            continue
+        step = int(step_text) if step_text else 1
+        left, separator, right = range_text.partition("-")
+        if not left.isdecimal():
+            continue
+        if separator:
+            if not right.isdecimal():
+                continue
+            start, end = int(left), int(right)
+        else:
+            start = end = int(left)
+        if start <= index <= end and (index - start) % step == 0:
             return True
     return False
 
@@ -123,10 +133,14 @@ class ArrayExecutor:
 
     def _stage(self, task: PTask) -> Element:
         job = Element(self.client, self.root, task)
-        prepare_task_for_serialization(task, distributed=True)
-        with (job.directory / "input").open("wb") as stream:
-            cloudpickle.dump(list(sys.path), stream)
-            cloudpickle.dump((self.worker, task), stream)
+        try:
+            prepare_task_for_serialization(task, distributed=True)
+            with (job.directory / "input").open("wb") as stream:
+                cloudpickle.dump(list(sys.path), stream)
+                cloudpickle.dump((self.worker, task), stream)
+        except BaseException:
+            shutil.rmtree(job.directory, ignore_errors=True)
+            raise
         return job
 
     def submit(self, task: PTask) -> Element:

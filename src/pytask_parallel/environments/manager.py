@@ -374,8 +374,8 @@ class RuntimeManager:
             fallback_python=Path(sys.executable),
         )
 
-    def close(self) -> None:
-        """Wait for in-flight preparation and remove build-owned directories."""
+    def close(self, *, cleanup: bool = True) -> None:
+        """Wait for in-flight preparation and optionally remove owned build dirs."""
         with self._lock:
             if self._closed:
                 return
@@ -391,6 +391,8 @@ class RuntimeManager:
         with self._lock:
             owned = list(self._owned_builds)
             self._owned_builds.clear()
+        if not cleanup:
+            return
         failures: list[str] = []
         for store, build_dir in owned:
             try:

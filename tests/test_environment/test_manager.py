@@ -354,6 +354,23 @@ def test_closed_manager_rejects_new_work(tmp_path: Path) -> None:
         )
 
 
+def test_close_can_retain_build_dirs_for_uncertain_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    store_root = tmp_path / "store"
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    runtime = manager.ensure_runtime(
+        make_spec(project, store_root), WorkspaceSpec(root=project)
+    )
+    build_dir = runtime.environment.root.parent
+    manager.close(cleanup=False)
+    assert build_dir.is_dir()
+    manager.close()
+
+
 def test_activation_merges_provider_pythonpath_and_preserves_workdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

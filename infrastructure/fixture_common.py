@@ -112,20 +112,21 @@ def _windows_permission_tool(name: str) -> str:
 
 
 def _windows_acl_trustees(output: str, path: Path) -> list[str]:
-    candidates = {str(path).replace("/", "\\").casefold()}
+    candidates = {str(path).replace("\\", "/").casefold()}
     try:
         resolved = path.resolve()
     except OSError:
         resolved = path
-    candidates.add(str(resolved).replace("/", "\\").casefold())
+    candidates.add(str(resolved).replace("\\", "/").casefold())
     trustees: list[str] = []
     for raw_line in output.splitlines():
         line = raw_line.strip()
         if not line or ":(" not in line:
             continue
         head = line.split(":(", 1)[0].strip()
+        normalized_head = head.replace("\\", "/")
         for candidate in candidates:
-            if head.casefold().startswith(candidate):
+            if normalized_head.casefold().startswith(candidate):
                 head = head[len(candidate) :].strip()
                 break
         if head:

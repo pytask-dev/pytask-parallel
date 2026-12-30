@@ -257,7 +257,6 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
             selection=_selection_from_spec(raw),
             python=python,
             store=_resolve_store(raw.get("store"), root),
-            lock_drift="error",
             target=None,
             image_uri=image_uri,
             image_runtime=image_runtime,
@@ -271,7 +270,6 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
         selection=Selection(),
         python=None,
         store=_resolve_store(None, root),
-        lock_drift="error",
         target=None,
     )
     existing_context = replace(default_context, name="existing")

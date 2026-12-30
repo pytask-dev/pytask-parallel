@@ -43,9 +43,6 @@ class FakeProvider:
             "target": target.to_dict(),
         }
 
-    def validate(self, spec, target, *, project_root, runner, log):
-        self.calls.append({"action": "validate"})
-
     def prepare(
         self,
         spec,
@@ -54,7 +51,6 @@ class FakeProvider:
         key,
         store,
         project_root,
-        source_root=None,
         runner,
         cancel,
         log,
@@ -112,13 +108,13 @@ def test_prepare_cache_reuse_and_source_only_change(tmp_path, monkeypatch):
     workspace = WorkspaceSpec(root=project)
     runtime = manager.ensure_runtime(spec, workspace)
 
-    assert [call["action"] for call in provider.calls] == ["validate", "prepare"]
+    assert [call["action"] for call in provider.calls] == ["prepare"]
     assert (store_root / "envs" / runtime.environment.key / "complete").is_file()
     activation = runtime.activate()
     assert activation.argv_prefix == (str(runtime.environment.executable),)
     assert str(runtime.workspace.root) in activation.extra_sys_path
 
-    # A fresh manager checks lock freshness before reusing the environment.
+    # A fresh manager reuses the cached environment.
     second = RuntimeManager()
     runtime2 = second.ensure_runtime(spec, workspace)
     assert sum(call["action"] == "prepare" for call in provider.calls) == 1
@@ -229,9 +225,7 @@ def test_corrupt_metadata_triggers_reprepare(tmp_path, monkeypatch):
     runtime2 = second.ensure_runtime(spec, workspace)
     assert runtime2.environment.key == runtime.environment.key
     assert [call["action"] for call in provider.calls] == [
-        "validate",
         "prepare",
-        "validate",
         "prepare",
     ]
 
@@ -408,24 +402,18 @@ def test_image_reuse_binds_current_snapshot(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("uv"), reason="requires uv")
-def test_uv_interpreter_and_member_drift_on_cache_hit(tmp_path, monkeypatch):
+def test_uv_cache_reuse_and_manifest_change(tmp_path, monkeypatch):
     monkeypatch.setenv("UV_OFFLINE", "1")
     monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
     project = tmp_path / "project"
-    member = project / "member"
-    member.mkdir(parents=True)
-    (project / "pyproject.toml").write_text(
-        '[tool.uv.workspace]\nmembers = ["member"]\n', encoding="utf-8"
-    )
-    manifest = member / "pyproject.toml"
-    content = (
-        '[project]\nname = "member"\nversion = "1.0"\nrequires-python = ">=3.11"\n'
-    )
+    project.mkdir()
+    manifest = project / "pyproject.toml"
+    content = '[project]\nname = "demo"\nversion = "1.0"\nrequires-python = ">=3.11"\n'
     manifest.write_text(content, encoding="utf-8")
     result = LocalRunner().run(["uv", "lock", "--python", sys.executable], cwd=project)
     assert result.returncode == 0, result.output
     context = ResolveContext(
-        "test", project, Selection(), sys.executable, tmp_path / "store", "error", None
+        "test", project, Selection(), sys.executable, tmp_path / "store", None
     )
     provider = UvProvider()
     workspace = WorkspaceSpec(root=project)
@@ -437,16 +425,17 @@ def test_uv_interpreter_and_member_drift_on_cache_hit(tmp_path, monkeypatch):
     if os.name == "posix":
         assert python.is_symlink()
         assert not python.resolve().is_relative_to(first.environment.root)
-    assert (
-        RuntimeManager().ensure_runtime(spec, workspace).environment.key
-        == first.environment.key
-    )
+    second = RuntimeManager().ensure_runtime(spec, workspace)
+    assert second.environment.key == first.environment.key
+
     manifest.write_text(
         content + 'dependencies = ["missing-dependency"]\n', encoding="utf-8"
     )
+    changed = provider.resolve(context)
+    assert changed.manifest_digest != spec.manifest_digest
     with pytest.raises(ProvisioningError) as error:
-        RuntimeManager().ensure_runtime(provider.resolve(context), workspace)
-    assert error.value.code == "PYTASK-ENV-110"
+        RuntimeManager().ensure_runtime(changed, workspace)
+    assert error.value.code == "PYTASK-ENV-130"
     assert python.is_file()
 
 

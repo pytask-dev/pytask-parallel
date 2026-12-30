@@ -26,7 +26,6 @@ ProviderName = Literal["uv", "pixi", "existing", "image"]
 ProviderSelection = ProviderName | Literal["auto"]
 ImageRuntime = Literal["apptainer", "singularity"]
 WorkspaceSync = Literal["auto", "snapshot", "off"]
-LockDrift = Literal["error", "warn", "ignore"]
 PROVIDER_NAMES: tuple[ProviderName, ...] = ("uv", "pixi", "existing", "image")
 SCHEMA_VERSION = 1
 
@@ -159,24 +158,14 @@ class Selection:
     """User-selected features of a lockfile-backed environment."""
 
     groups: tuple[str, ...] = ()
-    only_groups: tuple[str, ...] = ()
     extras: tuple[str, ...] = ()
-    all_groups: bool = False
-    all_extras: bool = False
-    packages: tuple[str, ...] = ()
-    all_packages: bool = False
     pixi_environment: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the selection into canonical key input."""
         return {
             "groups": list(self.groups),
-            "only_groups": list(self.only_groups),
             "extras": list(self.extras),
-            "all_groups": self.all_groups,
-            "all_extras": self.all_extras,
-            "packages": list(self.packages),
-            "all_packages": self.all_packages,
             "pixi_environment": self.pixi_environment,
         }
 
@@ -203,7 +192,6 @@ class ResolveContext:
     selection: Selection
     python: str | None
     store: Path
-    lock_drift: LockDrift
     target: TargetPlatform | None
     image_uri: str | None = None
     image_runtime: ImageRuntime = "apptainer"
@@ -219,7 +207,6 @@ class EnvironmentSpec:
     selection: Selection = field(default_factory=Selection)
     python: str | None = None
     store: Path = Path(".pytask/store")
-    lock_drift: LockDrift = "error"
     target: TargetPlatform | None = None
     source_roots: tuple[str, ...] = (".",)
     lock_digest: str | None = None

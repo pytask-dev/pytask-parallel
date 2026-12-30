@@ -82,10 +82,10 @@ class RuntimeManager:
             tuple[object, ...], Future[PreparedWorkspace]
         ] = {}
         self._environment_futures: dict[
-            tuple[Path, str, Path, str, tuple[str, ...]], Future[PreparedEnvironment]
+            tuple[Path, str, Path, tuple[str, ...]], Future[PreparedEnvironment]
         ] = {}
         self._environments: dict[
-            tuple[Path, str, Path, str, tuple[str, ...]], PreparedEnvironment
+            tuple[Path, str, Path, tuple[str, ...]], PreparedEnvironment
         ] = {}
         self._lock = threading.Lock()
 
@@ -196,13 +196,7 @@ class RuntimeManager:
         store = self.store(store_root)
         store.ensure()
         source_roots = tuple(spec.source_roots)
-        cache_key = (
-            store.root,
-            key,
-            spec.root,
-            spec.lock_drift,
-            source_roots,
-        )
+        cache_key = (store.root, key, spec.root, source_roots)
         with self._lock:
             cached = self._environments.get(cache_key)
             if cached is not None:
@@ -220,7 +214,6 @@ class RuntimeManager:
                 spec,
                 target,
                 key,
-                workspace,
                 store,
                 cancel=cancel,
             )
@@ -232,13 +225,12 @@ class RuntimeManager:
             future.set_result(prepared)
             return prepared
 
-    def _prepare_environment(  # noqa: PLR0913, PLR0917
+    def _prepare_environment(  # noqa: PLR0913
         self,
         provider: Any,  # noqa: ANN401
         spec: EnvironmentSpec,
         target: TargetPlatform,
         key: str,
-        workspace: PreparedWorkspace,
         store: LocalDirectoryStore,
         *,
         cancel: Event | None,
@@ -249,13 +241,6 @@ class RuntimeManager:
             runner = LocalRunner()
             if not log_path.exists():
                 log_path.write_text("", encoding="utf-8")
-            provider.validate(
-                spec,
-                target,
-                project_root=spec.root,
-                runner=runner,
-                log=log_path,
-            )
             if store.env_ready(key):
                 try:
                     metadata = store.read_env_metadata(key)
@@ -289,7 +274,6 @@ class RuntimeManager:
                     key=key,
                     store=store,
                     project_root=spec.root,
-                    source_root=workspace.root,
                     runner=runner,
                     cancel=cancel or Event(),
                     log=log_path,

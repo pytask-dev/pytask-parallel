@@ -16,7 +16,6 @@ from pytask_parallel.environments.types import ProviderName
 from pytask_parallel.environments.types import local_target_platform
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
     from pathlib import Path
     from threading import Event
 
@@ -36,7 +35,6 @@ __all__ = [
     "load_toml",
     "mapping",
     "spec_from_context",
-    "unique",
 ]
 
 
@@ -62,15 +60,6 @@ def load_toml(path: Path, *, kind: str, lock_command: str) -> dict[str, Any]:
 def mapping(value: object) -> dict[str, Any]:
     """Return a TOML table as a dict, or an empty table for other values."""
     return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
-
-
-def unique(values: Iterable[str]) -> list[str]:
-    """Deduplicate strings while preserving order."""
-    result: list[str] = []
-    for value in values:
-        if value not in result:
-            result.append(value)
-    return result
 
 
 def environment_key_inputs(
@@ -108,18 +97,6 @@ class Provider(Protocol):
         """Return the canonical cache-key inputs for an environment."""
         ...
 
-    def validate(
-        self,
-        spec: EnvironmentSpec,
-        target: TargetPlatform,
-        *,
-        project_root: Path,
-        runner: CommandRunner,
-        log: Path,
-    ) -> None:
-        """Validate that the environment can be prepared for the target."""
-        ...
-
     def prepare(  # noqa: PLR0913
         self,
         spec: EnvironmentSpec,
@@ -128,7 +105,6 @@ class Provider(Protocol):
         key: str,
         store: Any,  # noqa: ANN401
         project_root: Path,
-        source_root: Path | None = None,
         runner: CommandRunner,
         cancel: Event,
         log: Path,
@@ -154,7 +130,6 @@ def spec_from_context(  # noqa: PLR0913
         selection=context.selection if selection is None else selection,
         python=context.python,
         store=context.store,
-        lock_drift=context.lock_drift,
         target=context.target,
         source_roots=tuple(source_roots),
         lock_digest=lock_digest,

@@ -10,7 +10,7 @@ from dataclasses import FrozenInstanceError
 
 import cloudpickle
 import pytest
-from pytask import Config
+from pytask import EXECUTOR_REGISTRY
 from pytask import ExitCode
 from pytask import PytaskWarning
 from pytask import build
@@ -30,18 +30,6 @@ def _auto_worker_count() -> int:
     return max((os.cpu_count() or 1) - 1, 1)
 
 
-def _config(session) -> Config:
-    config = session.config
-    assert isinstance(config, Config)
-    return config
-
-
-def _state(session) -> ParallelState:
-    state = _config(session).stash[PARALLEL_STATE]
-    assert isinstance(state, ParallelState)
-    return state
-
-
 @pytest.mark.parametrize(
     ("pdb", "n_workers", "expected"),
     [
@@ -59,7 +47,7 @@ def test_interplay_between_debugging_and_parallel(
         session = build(paths=tmp_path, pdb=pdb, n_workers=n_workers)
     assert session.config["plugins.parallel.n_workers"] == n_workers
     assert session.config["n_workers"] == n_workers
-    state = _state(session)
+    state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == expected
     assert state.experimental is pytestconfig.getoption("--experimental-execution")
 
@@ -115,13 +103,15 @@ def test_reading_values_from_legacy_flat_config_file(
     if configuration_option == "n_workers":
         assert session.config["plugins.parallel.n_workers"] == config_value
         if value == "auto":
-            assert _state(session).n_workers == _auto_worker_count()
+            assert (
+                session.config.stash[PARALLEL_STATE].n_workers == _auto_worker_count()
+            )
         elif value != "unknown_backend":
-            assert _state(session).n_workers == value
+            assert session.config.stash[PARALLEL_STATE].n_workers == value
     elif value != "unknown_backend":
         expected = ParallelBackend(config_value)
         assert session.config["plugins.parallel.backend"] == expected
-        state = _state(session)
+        state = session.config.stash[PARALLEL_STATE]
         if value == ParallelBackend.CUSTOM and session.exit_code == ExitCode.FAILED:
             assert state.parallel_backend in (expected, config_value)
         elif enabled:
@@ -158,7 +148,7 @@ def test_reading_values_from_canonical_config_file(
         session = build(paths=tmp_path)
 
     enabled = pytestconfig.getoption("--experimental-execution")
-    state = _state(session)
+    state = session.config.stash[PARALLEL_STATE]
     assert session.exit_code == ExitCode.OK
     assert state.experimental is enabled
     assert state.backend == state.parallel_backend
@@ -201,7 +191,7 @@ def test_legacy_flat_plugin_keys_warn_deprecation(tmp_path, pytestconfig):
     assert session.config["n_workers"] == 2
     assert session.config["plugins.parallel.backend"] == ParallelBackend.THREADS
     assert session.config["parallel_backend"] == ParallelBackend.THREADS
-    state = _state(session)
+    state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == 2
     assert state.parallel_backend == expected_backend
     messages = [str(record.message) for record in records]
@@ -247,55 +237,37 @@ def test_dedicated_cli_options_do_not_warn(tmp_path, runner, args):
     assert f"Starting {expected} workers." in result.output
 
 
-def test_cli_override_canonical_values_and_origin(tmp_path, runner):
-    (tmp_path / "task_x.py").write_text("def task_x(): pass\n")
-
+@pytest.mark.parametrize(
+    ("key", "raw", "expected"),
+    [
+        ("n_workers", "2", 2),
+        ("n_workers", "auto", "auto"),
+        ("backend", '"threads"', "threads"),
+    ],
+)
+def test_override_conversion(runner, key, raw, expected):
+    option = f"plugins.parallel.{key}"
     result = runner.invoke(
         cli,
         [
             "config",
             "show",
-            "plugins.parallel.n_workers",
-            "plugins.parallel.backend",
+            option,
             "-O",
-            "plugins.parallel.n_workers=2",
-            "-O",
-            'plugins.parallel.backend="threads"',
-            "--origin",
+            f"{option}={raw}",
             "--format",
             "json",
         ],
     )
     assert result.exit_code == ExitCode.OK, result.output
-    entries = {entry["key"]: entry for entry in json.loads(result.output)["values"]}
-    assert set(entries) == {
-        "plugins.parallel.n_workers",
-        "plugins.parallel.backend",
-    }
-    assert entries["plugins.parallel.n_workers"]["value"] == 2
-    assert entries["plugins.parallel.n_workers"]["origin"].startswith("override:")
-    assert entries["plugins.parallel.backend"]["value"] == "threads"
-    assert entries["plugins.parallel.backend"]["origin"].startswith("override:")
-
-    result = runner.invoke(
-        cli,
-        [
-            "config",
-            "show",
-            "plugins.parallel.n_workers",
-            "-O",
-            "plugins.parallel.n_workers=auto",
-            "--origin",
-            "--format",
-            "json",
-        ],
-    )
-    assert result.exit_code == ExitCode.OK, result.output
-    entry = json.loads(result.output)["values"][0]
-    assert entry["key"] == "plugins.parallel.n_workers"
-    assert entry["value"] == "auto"
+    [entry] = json.loads(result.output)["values"]
+    assert entry["key"] == option
+    assert entry["value"] == expected
     assert entry["origin"].startswith("override:")
 
+
+def test_build_with_worker_override(tmp_path, runner):
+    (tmp_path / "task_x.py").write_text("def task_x(): pass\n")
     result = runner.invoke(
         cli,
         [
@@ -339,46 +311,25 @@ def test_describe_parallel_plugin_options(runner):
     )
     assert result.exit_code == ExitCode.OK, result.output
     options = {option["key"]: option for option in json.loads(result.output)["options"]}
-    assert set(options) == {
-        "plugins.parallel.n_workers",
-        "plugins.parallel.backend",
-    }
-    n_workers = options["plugins.parallel.n_workers"]
-    assert n_workers["default"] is None
-    assert n_workers["commands"] == ["build"]
-    assert n_workers["cli_option"] == "n_workers"
-    assert n_workers["aliases"] == ["n_workers"]
-    assert n_workers["plugin"] == "parallel"
-    assert "Worker count or auto" in n_workers["help"]
-    backend = options["plugins.parallel.backend"]
-    assert backend["default"] is None
-    assert backend["commands"] == ["build"]
-    assert backend["cli_option"] == "parallel_backend"
-    assert backend["aliases"] == ["parallel_backend"]
-    assert backend["plugin"] == "parallel"
-    assert "Parallel backend" in backend["help"]
+    assert set(options) == {N_WORKERS_KEY.key, BACKEND_KEY.key}
+    for key, name, help_text in [
+        (N_WORKERS_KEY.key, "n_workers", "Worker count or auto"),
+        (BACKEND_KEY.key, "parallel_backend", "Parallel backend"),
+    ]:
+        option = options[key]
+        assert option["default"] is None
+        assert option["commands"] == ["build"]
+        assert option["cli_option"] == name
+        assert option["aliases"] == [name]
+        assert help_text in option["help"]
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        """
-        [tool.pytask.ini_options]
-        n_workers = 2
-        parallel_backend = "threads"
-        """,
-        """
-        [tool.pytask]
-        n_workers = 2
-        parallel_backend = "threads"
-        """,
-    ],
-)
+@pytest.mark.parametrize("table", ["tool.pytask", "tool.pytask.ini_options"])
 def test_config_migrate_moves_parallel_options_into_plugin_table(
-    tmp_path, runner, source
+    tmp_path, runner, table
 ):
     path = tmp_path / "pyproject.toml"
-    path.write_text(textwrap.dedent(source), encoding="utf-8")
+    path.write_text(f'[{table}]\nn_workers = 2\nparallel_backend = "threads"\n')
 
     result = runner.invoke(cli, ["config", "migrate", "-c", str(path)])
     assert result.exit_code == ExitCode.OK, result.output
@@ -416,7 +367,7 @@ def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
     session = build(paths=tmp_path)
     assert session.exit_code == ExitCode.OK
 
-    state = _state(session)
+    state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == 2
     expected = (
         "threads"
@@ -427,16 +378,14 @@ def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
     assert state.delay == 0.1
     assert state.experimental is pytestconfig.getoption("--experimental-execution")
 
-    view = session.settings
+    view = session.config.settings
     assert session.config.stash[PARALLEL_STATE] is state
     assert view[N_WORKERS_KEY] == 2
     assert view[BACKEND_KEY] == ParallelBackend.THREADS
-    assert view.get_value("plugins.parallel.n_workers") == 2
-    assert view.get_value("plugins.parallel.backend") == ParallelBackend.THREADS
-    workers_origin = view.get_origin("plugins.parallel.n_workers")
+    workers_origin = view.get_origin(N_WORKERS_KEY)
     assert workers_origin is not None
     assert workers_origin.layer == "file"
-    backend_origin = view.get_origin("plugins.parallel.backend")
+    backend_origin = view.get_origin(BACKEND_KEY)
     assert backend_origin is not None
     assert backend_origin.layer == "file"
     assert session.config["plugins.parallel.n_workers"] == 2
@@ -463,14 +412,14 @@ def test_configured_auto_preserved_while_state_has_effective_count(
         session = build(paths=tmp_path, experimental={"execution-engine": experimental})
 
     assert session.exit_code == ExitCode.OK
-    view = session.settings
-    assert view.get_value("plugins.parallel.n_workers") == "auto"
-    origin = view.get_origin("plugins.parallel.n_workers")
+    view = session.config.settings
+    assert view[N_WORKERS_KEY] == "auto"
+    origin = view.get_origin(N_WORKERS_KEY)
     assert origin is not None
     assert origin.layer == "file"
     assert session.config["plugins.parallel.n_workers"] == "auto"
     assert session.config["n_workers"] == "auto"
-    state = _state(session)
+    state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == 4
     assert state.experimental is experimental
     assert state.parallel_backend == ("loky" if experimental else ParallelBackend.LOKY)
@@ -554,7 +503,7 @@ def test_parallel_state_effective_settings(
     canonical["experimental"] = options.get("experimental", {"execution-engine": False})
     session = build(paths=tmp_path, **canonical)
     assert session.exit_code == ExitCode.OK
-    state = _state(session)
+    state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == expected_workers
     assert state.parallel_backend == expected_backend
     assert state.backend == expected_backend
@@ -742,3 +691,19 @@ def test_parallel_state_is_frozen_and_pickleable(state):
         restored = serializer.loads(serializer.dumps(state))
         assert restored == state
         assert restored.backend == state.parallel_backend
+
+
+def test_executor_normalization_keeps_original_settings(tmp_path):
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        executors={"cpu": {"type": "threads", "n_workers": "auto"}},
+        default_executor="cpu",
+    )
+    assert session.exit_code == ExitCode.OK
+    config = session.config
+    assert config.settings["executors"]["cpu"]["n_workers"] == "auto"
+    assert (
+        config.stash[EXECUTOR_REGISTRY].instances["cpu"]["n_workers"]
+        == _auto_worker_count()
+    )

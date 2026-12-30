@@ -15,6 +15,7 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 from pytask import build
 
+from pytask_parallel.adapters import REMOTE_RUNNER
 from pytask_parallel.adapters import CoiledBackend
 from pytask_parallel.adapters import _task_key
 from pytask_parallel.adapters import create_coiled_executor
@@ -138,7 +139,7 @@ def task_two(data=Path("data"), produces=Path("result")):
     assert "name" not in calls[0][0]
     client.close.assert_not_called()
     cluster.close.assert_not_called()
-    assert "_remote_runner" not in session.config
+    assert REMOTE_RUNNER not in session.config.stash
 
 
 def test_migration(tmp_path, capsys):

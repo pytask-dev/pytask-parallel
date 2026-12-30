@@ -13,6 +13,7 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 from pytask import build
 
+from pytask_parallel.adapters import REMOTE_RUNNER
 from pytask_parallel.adapters import DaskBackend
 from pytask_parallel.adapters import create_dask_executor
 from pytask_parallel.adapters import pytask_unconfigure
@@ -92,7 +93,7 @@ def task_compute(produces=Path("result")):
         )
     assert session.exit_code == ExitCode.OK
     assert (nested / "result").read_text() == "local"
-    assert "_remote_runner" not in session.config
+    assert REMOTE_RUNNER not in session.config.stash
 
 
 def test_no_implicit_discovery(tmp_path, cluster):

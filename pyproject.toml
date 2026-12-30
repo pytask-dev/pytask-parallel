@@ -10,7 +10,6 @@ readme.file = "README.md"
 license.text = "MIT"
 authors = [ { name = "Tobias Raabe", email = "raabe@posteo.de" } ]
 requires-python = ">=3.11"
-<<<<<<< HEAD
 classifiers = [
   "Development Status :: 4 - Beta",
   "License :: OSI Approved :: MIT License",
@@ -21,15 +20,6 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
   "Programming Language :: Python :: 3.15",
-=======
-dependencies = [
-    "click>=8.1.8,!=8.2.0",
-    "cloudpickle",
-    "loky",
-    "pluggy>=1.0.0",
-    "pytask>=0.7.2",
-    "rich",
->>>>>>> 61f5477 (fix: align worker session dependency, docs, and nested policy coverage)
 ]
 dynamic = [ "version" ]
 dependencies = [
@@ -37,7 +27,7 @@ dependencies = [
   "cloudpickle",
   "loky",
   "pluggy>=1",
-  "pytask>=0.7.1",
+  "pytask>=0.7.2",
   "rich",
 ]
 urls.Changelog = "https://pytask-parallel.readthedocs.io/en/latest/changelog.html"
@@ -89,7 +79,7 @@ build.targets.wheel.only-packages = true
 
 [tool.uv]
 # Development only. Set the released pytask minimum and remove this pin before publishing.
-sources.pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "01fe7f60fd6756125efd1f96a0da9b89af7a1ee2" }
+sources.pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "c3e5d40480faff6e4532fb1d83b546321f1544a0" }
 
 [tool.ruff]
 fix = true
@@ -137,6 +127,3 @@ report.exclude_also = [
   "if TYPE_CHECKING.*:",
   "pragma: no cover",
 ]
-=======
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "4c53d1dca990299e7c4fe778864928712e3f188f" }
->>>>>>> 61f5477 (fix: align worker session dependency, docs, and nested policy coverage)

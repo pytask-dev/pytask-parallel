@@ -80,8 +80,16 @@ services:
     volumes:
       - slurm-shared:/shared
       - type: bind
-        source: ${PYTASK_SLURM_SSH_DIR:?PYTASK_SLURM_SSH_DIR must be set by manage.py}
-        target: /opt/fixture-ssh
+        source: ${PYTASK_SLURM_HOST_KEY:?PYTASK_SLURM_HOST_KEY must be set by manage.py}
+        target: /opt/fixture-ssh/ssh_host_ed25519_key
+        read_only: true
+      - type: bind
+        source: ${PYTASK_SLURM_HOST_PUB:?PYTASK_SLURM_HOST_PUB must be set by manage.py}
+        target: /opt/fixture-ssh/ssh_host_ed25519_key.pub
+        read_only: true
+      - type: bind
+        source: ${PYTASK_SLURM_AUTHORIZED_KEYS:?PYTASK_SLURM_AUTHORIZED_KEYS must be set by manage.py}
+        target: /opt/fixture-ssh/authorized_keys
         read_only: true
     ports:
       - "127.0.0.1:${PYTASK_SLURM_SSH_PORT:-22222}:22"

@@ -6,12 +6,14 @@ imported by the fixture management scripts and by the test suite.
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import json
 import math
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -79,10 +81,23 @@ def state_root() -> Path:
 
 
 def _restrict_mode(path: Path, mode: int) -> None:
-    """Best-effort POSIX permission restriction on a fixture path."""
+    """Restrict POSIX permissions on a private fixture path, failing closed."""
     try:
         path.chmod(mode)
-    except OSError:  # pragma: no cover - Windows only best effort
+        actual = stat.S_IMODE(path.stat().st_mode)
+    except OSError as exc:
+        msg = f"Could not set private permissions {oct(mode)} on {path}: {exc}"
+        raise FixtureError(msg) from exc
+    if actual != mode:
+        msg = f"Private permissions for {path} are {oct(actual)}, expected {oct(mode)}."
+        raise FixtureError(msg)
+
+
+def _restrict_public_mode(path: Path, mode: int) -> None:
+    """Best-effort permission adjustment for non-secret fixture artifacts."""
+    try:
+        path.chmod(mode)
+    except OSError:  # pragma: no cover - public artifact permissions are advisory
         pass
 
 
@@ -94,6 +109,28 @@ def _windows_permission_tool(name: str) -> str:
         )
         raise FixtureError(msg)
     return executable
+
+
+def _windows_acl_trustees(output: str, path: Path) -> list[str]:
+    candidates = {str(path).replace("/", "\\").casefold()}
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    candidates.add(str(resolved).replace("/", "\\").casefold())
+    trustees: list[str] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or ":(" not in line:
+            continue
+        head = line.split(":(", 1)[0].strip()
+        for candidate in candidates:
+            if head.casefold().startswith(candidate):
+                head = head[len(candidate) :].strip()
+                break
+        if head:
+            trustees.append(head)
+    return trustees
 
 
 def restrict_private_path(path: Path, *, directory: bool = False) -> None:
@@ -115,20 +152,31 @@ def restrict_private_path(path: Path, *, directory: bool = False) -> None:
         msg = "Could not determine the current user to restrict fixture permissions."
         raise FixtureError(msg)
     grant = f"{user}:(OI)(CI)F" if directory else f"{user}:F"
-    result = run_command(
-        [
-            icacls,
-            str(path),
-            "/inheritance:r",
-            "/grant:r",
-            grant,
-        ],
-        timeout=15,
-    )
-    if result.returncode != 0:
+    for command in (
+        [icacls, str(path), "/reset"],
+        [icacls, str(path), "/inheritance:r", "/grant:r", grant],
+    ):
+        result = run_command(command, timeout=15)
+        if result.returncode != 0:
+            msg = (
+                f"icacls failed with exit code {result.returncode}; cannot restrict "
+                "fixture permissions on Windows."
+            )
+            raise FixtureError(msg)
+    verify = run_command([icacls, str(path)], timeout=15)
+    if verify.returncode != 0:
         msg = (
-            f"icacls failed with exit code {result.returncode}; cannot restrict "
-            "fixture permissions on Windows."
+            f"icacls verification failed with exit code {verify.returncode}; cannot "
+            "verify fixture permissions on Windows."
+        )
+        raise FixtureError(msg)
+    trustees = _windows_acl_trustees(verify.stdout, path)
+    if not trustees or any(
+        trustee.casefold() != user.casefold() for trustee in trustees
+    ):
+        msg = (
+            f"ACL verification failed for {path}: permissions are not restricted to "
+            "the current user."
         )
         raise FixtureError(msg)
 
@@ -141,15 +189,45 @@ def ensure_private_dir(path: Path) -> Path:
 
 
 def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
-    """Atomically write text to ``path`` and set permissions best effort."""
+    """Atomically write text and fail closed when private permissions fail."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    _restrict_mode(tmp, mode)
-    tmp.replace(path)
-    _restrict_mode(path, mode)
-    if mode == 0o600:
-        restrict_private_path(path)
+    private = mode & 0o077 == 0
+    try:
+        if private:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            restrict_private_path(tmp)
+        else:
+            tmp.write_text(text, encoding="utf-8")
+            _restrict_public_mode(tmp, mode)
+        tmp.replace(path)
+        if private:
+            restrict_private_path(path)
+        else:
+            _restrict_public_mode(path, mode)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def remove_path_verified(path: Path) -> None:
+    """Remove a file, symlink, or directory tree and verify that it is gone."""
+    if not path.exists() and not path.is_symlink():
+        return
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+    except OSError as exc:
+        msg = f"Could not remove fixture path {path}: {exc}"
+        raise FixtureError(msg) from exc
+    if path.exists() or path.is_symlink():
+        msg = f"Fixture path {path} still exists after removal."
+        raise FixtureError(msg)
 
 
 def read_endpoint(path: Path) -> dict[str, object]:

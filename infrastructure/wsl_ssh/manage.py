@@ -13,7 +13,6 @@ Usage examples (PowerShell or cmd)::
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
 import shutil
@@ -36,6 +35,7 @@ from infrastructure.fixture_common import known_hosts_entry
 from infrastructure.fixture_common import parse_positive_float
 from infrastructure.fixture_common import poll_until
 from infrastructure.fixture_common import read_endpoint
+from infrastructure.fixture_common import remove_path_verified
 from infrastructure.fixture_common import restrict_private_path
 from infrastructure.fixture_common import run_command
 from infrastructure.fixture_common import run_ssh
@@ -73,8 +73,22 @@ def _wsl_state_dir() -> str:
     return os.environ.get("PYTASK_WSL_STATE_DIR", DEFAULT_WSL_STATE_DIR)
 
 
-def _user() -> str:
-    return os.environ.get("PYTASK_WSL_USER", getpass.getuser())
+def _linux_user(timeout: float = 20.0) -> str:
+    _, payload, details = _wsl_json(["user"], timeout=timeout)
+    user = payload.get("user") if payload else None
+    if not isinstance(user, str) or not user.strip():
+        msg = f"WSL fixture controller did not report the Linux user: {details}"
+        raise FixtureError(msg)
+    return user.strip()
+
+
+def _user(linux_user: str | None = None) -> str:
+    override = os.environ.get("PYTASK_WSL_USER", "").strip()
+    if override:
+        return override
+    if linux_user is None:
+        linux_user = _linux_user()
+    return linux_user
 
 
 def _windows_state_dir() -> Path:
@@ -212,6 +226,7 @@ def _probe_ssh(
     port: int,
     user: str,
     workspace: str,
+    expected_linux_user: str | None = None,
 ) -> tuple[bool, str]:
     remote = (
         "set -e; "
@@ -239,8 +254,12 @@ def _probe_ssh(
         if "=" in line:
             name, value = line.split("=", 1)
             values[name.strip()] = value.strip()
-    if values.get("user") != user:
-        return False, f"unexpected remote user: {output}"
+    expected_user = expected_linux_user or user
+    if values.get("user") != expected_user:
+        return False, (
+            f"unexpected remote user {values.get('user')!r}, "
+            f"expected {expected_user!r}: {output}"
+        )
     if values.get("cwd") != workspace:
         return (
             False,
@@ -263,6 +282,7 @@ def _endpoint_document(
     port: int,
 ) -> dict[str, Any]:
     user = str(info["user"])
+    linux_user = str(info.get("linux_user") or user)
     workspace = str(info["workspace"])
     endpoint_path = _endpoint_file()
     identity = key.as_posix()
@@ -273,6 +293,7 @@ def _endpoint_document(
         "PYTASK_LIVE_SSH_HOST": "127.0.0.1",
         "PYTASK_LIVE_SSH_PORT": str(port),
         "PYTASK_LIVE_SSH_USER": user,
+        "PYTASK_LIVE_SSH_LINUX_USER": linux_user,
         "PYTASK_LIVE_SSH_KEY": identity,
         "PYTASK_LIVE_SSH_IDENTITY_FILE": identity,
         "PYTASK_LIVE_SSH_KNOWN_HOSTS": known_hosts.as_posix(),
@@ -294,6 +315,7 @@ def _endpoint_document(
         "host": "127.0.0.1",
         "port": port,
         "user": user,
+        "linux_user": linux_user,
         "identity_file": identity,
         "known_hosts_file": known_hosts.as_posix(),
         "host_key_fingerprint": str(info.get("host_key_fingerprint", "")),
@@ -324,6 +346,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     timeout = parse_positive_float(args.timeout)
     port = _port()
     _check_wsl_available()
+    linux_user = _linux_user(timeout=min(timeout, 20.0))
+    user = _user(linux_user)
     key = _ensure_client_key()
     pub = key.with_suffix(".pub").read_text(encoding="utf-8").strip()
     known_hosts = _windows_state_dir() / "known_hosts"
@@ -347,7 +371,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         "--state-dir",
         wsl_state_dir,
         "--user",
-        _user(),
+        user,
         "--client-public-key",
         pub,
         "--python-version",
@@ -379,7 +403,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     )
 
     workspace = str(info["workspace"])
-    user = str(info["user"])
+    user = str(info.get("user") or user)
+    probe_linux_user = str(info.get("linux_user") or linux_user)
     atomic_write_text(
         _windows_state_dir() / "workspace.txt",
         workspace + "\n",
@@ -393,6 +418,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             port=port,
             user=user,
             workspace=workspace,
+            expected_linux_user=probe_linux_user,
         )
         if healthy:
             return output
@@ -456,13 +482,20 @@ def cmd_status(args: argparse.Namespace) -> int:
                 problems.append("Windows client key or known_hosts file is missing")
             else:
                 port = int(health_payload.get("port") or _port())
-                user = _user()
                 doc = None
                 if _endpoint_file().is_file():
                     try:
                         doc = read_endpoint(_endpoint_file())
                     except FixtureError as exc:
                         problems.append(str(exc))
+                linux_user = ""
+                if doc and doc.get("linux_user"):
+                    linux_user = str(doc["linux_user"])
+                elif health_payload.get("linux_user"):
+                    linux_user = str(health_payload["linux_user"])
+                if not linux_user:
+                    linux_user = _linux_user(timeout=min(timeout, 20.0))
+                user = _user(linux_user)
                 workspace = (
                     str(doc.get("workspace"))
                     if doc and doc.get("workspace")
@@ -476,6 +509,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     port=port,
                     user=user,
                     workspace=workspace,
+                    expected_linux_user=linux_user,
                 )
                 checks["ssh_probe"] = {"healthy": healthy, "output": output}
                 if not healthy:
@@ -556,10 +590,13 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     elif args.workspace:
         args_list.extend(["--workspace", args.workspace])
     _, wsl_payload, _ = _wsl_json(args_list, timeout=timeout)
-    shutil.rmtree(_windows_state_dir(), ignore_errors=True)
-    _endpoint_file().unlink(missing_ok=True)
-    state_removed = bool(wsl_payload and wsl_payload.get("removed_state"))
-    workspace_removed = bool(wsl_payload and wsl_payload.get("removed_workspace"))
+    if not isinstance(wsl_payload, dict):
+        msg = "WSL fixture cleanup did not return status metadata."
+        raise FixtureError(msg)
+    remove_path_verified(_windows_state_dir())
+    remove_path_verified(_endpoint_file())
+    state_removed = bool(wsl_payload.get("removed_state"))
+    workspace_removed = bool(wsl_payload.get("removed_workspace"))
     print(
         "WSL SSH fixture cleaned up: "
         f"wsl_state_removed={state_removed} "

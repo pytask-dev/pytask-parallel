@@ -91,7 +91,10 @@ def test_identity_linux_workspace_and_host_key(
         "printf 'kernel=%s\\n' \"$(uname -s)\"",
     )
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-    assert lines[0] == wsl["PYTASK_LIVE_SSH_USER"]
+    expected_linux_user = wsl.get(
+        "PYTASK_LIVE_SSH_LINUX_USER", wsl["PYTASK_LIVE_SSH_USER"]
+    )
+    assert lines[0] == expected_linux_user
     workspace = wsl["PYTASK_LIVE_SSH_WORKSPACE"].rstrip("/")
     assert lines[1] == workspace
     assert lines[2] == workspace

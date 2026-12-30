@@ -140,8 +140,13 @@ async def _pump(
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if killpg is not None:
+            killpg(proc.pid, sigkill)
+        else:  # pragma: no cover - WSL is POSIX
+            proc.kill()
     except (OSError, ProcessLookupError):
         with contextlib.suppress(ProcessLookupError):
             proc.kill()

@@ -119,9 +119,11 @@ $ python infrastructure/slurm/manage.py cleanup
   by extended accounting tests.
 - `down` stops and removes containers and the network, retaining named volumes and local
   keys so the next `up` starts quickly. It removes the endpoint file.
-- `cleanup` runs `docker compose down -v --remove-orphans`, verifies no containers or
-  volumes remain for the Compose project, and removes the fixture key/state directory.
-  It never runs a global Docker prune and never touches other Compose projects.
+- `cleanup` runs `docker compose down -v --remove-orphans`, verifies no containers,
+  volumes, or networks remain for the Compose project, then verifies removal of the
+  fixture key/state directory and endpoint metadata. Removal failures exit non-zero and
+  preserve metadata for retry. It never runs a global Docker prune and never touches
+  other Compose projects.
 
 All commands are bounded by timeouts. `down` and `cleanup` only address the project name
 selected by `PYTASK_SLURM_PROJECT` (default `pytask-infra-slurm`).
@@ -166,10 +168,14 @@ $doc.env.PSObject.Properties | ForEach-Object { Set-Item "Env:$($_.Name)" $_.Val
 
 The fixture's fixture-only MariaDB password in `slurmdbd.conf` is not a secret and is
 never reachable from the host because no database port is published. SSH host and client
-keys are generated per state root at runtime and are never committed. The state
-directory is created with restrictive permissions where the platform supports it;
-private key files are `0600` on POSIX and restricted to the current user via `icacls` on
-Windows.
+keys are generated per state root at runtime and are never committed. The login
+container receives read-only bind mounts for only the host key pair and
+`authorized_keys`; the client private key and `known_hosts` remain on the host and are
+never mounted into the container. The state directory is created with restrictive
+permissions where the platform supports it; private key files are `0600` on POSIX and
+restricted to the current user via `icacls` on Windows, with permission failures treated
+as fatal. On Windows, ACL hardening clears prior explicit grants, sets an owner-only
+grant, and verifies the resulting ACL before continuing.
 
 ### Slurm Overrides and Parallel Fixtures
 
@@ -218,44 +224,55 @@ python infrastructure\wsl_ssh\manage.py down
 python infrastructure\wsl_ssh\manage.py cleanup
 ```
 
-- `up` checks WSL availability, generates the Windows client keypair if absent, restarts
-  the WSL server with the current code/keys, writes `known_hosts` and the endpoint JSON,
-  then verifies an actual Windows OpenSSH connection (remote user, workspace cwd, Linux
-  kernel, Python >= 3.11, and `uv`).
+- `up` checks WSL availability, queries the actual WSL Linux user (`id -un`), generates
+  the Windows client keypair if absent, restarts the WSL server with the current
+  code/keys, writes `known_hosts` and the endpoint JSON, then verifies an actual Windows
+  OpenSSH connection (remote user, workspace cwd, Linux kernel, Python >= 3.11, and
+  `uv`). Its `--timeout` is one absolute deadline shared by toolchain preparation, host
+  key generation, and server readiness; timed-out child process groups are terminated.
 - `health` checks the WSL pid/listener plus a real host-key-verified OpenSSH probe.
-- `down` stops the WSL server via its recorded PID (with SIGTERM, bounded wait, then
-  SIGKILL), keeps host/client keys and workspace.
-- `cleanup` stops the server, removes WSL fixture state
+- `down` stops the WSL server via its recorded PID, falling back to the validated
+  `server.pid` when `server.json` is missing or corrupt (with SIGTERM, bounded wait,
+  then SIGKILL), verifies that the server exited, and keeps host/client keys and
+  workspace. It fails without deleting metadata if the server remains alive.
+- `cleanup` stops the server, verifies removal of WSL fixture state
   (`/tmp/pytask-infrastructure/wsl_ssh` by default) and the workspace only if it
-  contains the fixture ownership marker, then removes the Windows `wsl_ssh` key
-  directory and endpoint file. User-local `uv`, managed Python, `pixi`, and caches
+  contains the fixture ownership marker, then verifies removal of the Windows `wsl_ssh`
+  key directory and endpoint file. Removal failures exit non-zero and preserve metadata
+  so cleanup can be retried. User-local `uv`, managed Python, `pixi`, and caches
   (including the checksum-verified artifact cache) under the WSL home are intentionally
   retained as reusable offline tooling.
 
 Paths overridable for parallel or disposable runs: `PYTASK_INFRA_STATE_DIR` (Windows
 keys/endpoints), `PYTASK_WSL_STATE_DIR` (WSL state), `PYTASK_WSL_SSH_PORT`,
-`PYTASK_WSL_WORKSPACE`, `PYTASK_WSL_DISTRO`, `PYTASK_WSL_USER`.
+`PYTASK_WSL_WORKSPACE`, `PYTASK_WSL_DISTRO`, `PYTASK_WSL_USER`. If `PYTASK_WSL_USER` is
+unset, the SSH username defaults to the actual WSL Linux user reported by `id -un`
+(which may differ from the Windows username). If it is set explicitly, that value is
+used as the SSH login alias accepted by the fixture and commands still run as the actual
+WSL Linux user; the readiness probe checks `id -un` against the actual Linux user rather
+than the alias.
 
 ### WSL SSH Live Environment
 
 The endpoint file defaults to `<state_root>/endpoints/ssh.json`. `endpoint --env`
 exports:
 
-| Variable                                                         | Meaning                                 |
-| ---------------------------------------------------------------- | --------------------------------------- |
-| `PYTASK_LIVE_SSH`                                                | Set to `1` to opt into live SSH tests   |
-| `PYTASK_LIVE_SSH_HOST`                                           | Always `127.0.0.1`                      |
-| `PYTASK_LIVE_SSH_PORT`                                           | Windows loopback port (default `22223`) |
-| `PYTASK_LIVE_SSH_USER`                                           | WSL user (defaults to current user)     |
-| `PYTASK_LIVE_SSH_KEY` / `PYTASK_LIVE_SSH_IDENTITY_FILE`          | Generated Windows client key            |
-| `PYTASK_LIVE_SSH_KNOWN_HOSTS`                                    | Pinned host-key `known_hosts` file      |
-| `PYTASK_LIVE_SSH_HOST_KEY_FINGERPRINT`                           | Host key SHA256 fingerprint             |
-| `PYTASK_LIVE_SSH_WORKSPACE`                                      | Linux-native remote workspace           |
-| `PYTASK_LIVE_SSH_REMOTE_HOME`                                    | WSL home directory                      |
-| `PYTASK_LIVE_SSH_PYTHON_VERSION` / `PYTASK_LIVE_SSH_PYTHON_PATH` | Managed Python probe                    |
-| `PYTASK_LIVE_SSH_UV_PATH` / `PYTASK_LIVE_SSH_PIXI_PATH`          | User-local tooling paths                |
-| `PYTASK_LIVE_SSH_PROVIDER` / `PYTASK_LIVE_SSH_DISTRO`            | `wsl2` / distro name                    |
-| `PYTASK_LIVE_SSH_ENDPOINT`                                       | Path to this JSON endpoint file         |
+| Variable                                                         | Meaning                                     |
+| ---------------------------------------------------------------- | ------------------------------------------- |
+| `PYTASK_LIVE_SSH`                                                | Set to `1` to opt into live SSH tests       |
+| `PYTASK_LIVE_SSH_HOST`                                           | Always `127.0.0.1`                          |
+| `PYTASK_LIVE_SSH_PORT`                                           | Windows loopback port (default `22223`)     |
+| `PYTASK_LIVE_SSH_USER`                                           | SSH login user (WSL Linux user or override) |
+| `PYTASK_LIVE_SSH_LINUX_USER`                                     | Actual WSL Linux user from `id -un`         |
+| `PYTASK_LIVE_SSH_KEY` / `PYTASK_LIVE_SSH_IDENTITY_FILE`          | Generated Windows client key                |
+| `PYTASK_LIVE_SSH_KNOWN_HOSTS`                                    | Pinned host-key `known_hosts` file          |
+| `PYTASK_LIVE_SSH_HOST_KEY_FINGERPRINT`                           | Host key SHA256 fingerprint                 |
+| `PYTASK_LIVE_SSH_WORKSPACE`                                      | Linux-native remote workspace               |
+| `PYTASK_LIVE_SSH_REMOTE_HOME`                                    | WSL home directory                          |
+| `PYTASK_LIVE_SSH_PYTHON_VERSION` / `PYTASK_LIVE_SSH_PYTHON_PATH` | Managed Python probe                        |
+| `PYTASK_LIVE_SSH_UV_PATH` / `PYTASK_LIVE_SSH_PIXI_PATH`          | User-local tooling paths                    |
+| `PYTASK_LIVE_SSH_PROVIDER` / `PYTASK_LIVE_SSH_DISTRO`            | `wsl2` / distro name                        |
+| `PYTASK_LIVE_SSH_ENDPOINT`                                       | Path to this JSON endpoint file             |
 
 The WSL fixture is Windows/WSL-specific; Linux CI runs the Slurm fixture and live tests
 that only need `PYTASK_LIVE_SLURM_*`, while WSL SSH tests skip clearly when
@@ -302,8 +319,11 @@ Feature-specific live tests in owning PRs should:
 1. gate execution on a `PYTASK_LIVE_*` environment variable (the helper
    `tests.test_infrastructure._support.load_live_env` can load the endpoint JSON
    fallback);
-1. mark tests with `@pytest.mark.live` (and `@pytest.mark.extended` if slow) so the CI
-   workflow discovers them via `-m live`;
+1. mark tests with `@pytest.mark.live` (and `@pytest.mark.extended` if slow) so local
+   `pytest -m live` runs and the CI live step discovers them when they live under
+   `tests/test_infrastructure/`. For the CI login-container step, the feature test file
+   must use one of the exact currently supported paths: `tests/test_slurm_live.py` or
+   `tests/test_slurm_basic_live.py`;
 1. skip clearly when their live environment is absent and clean up any jobs or temporary
    remote files they create;
 1. never stop or clean the shared fixture itself.
@@ -315,23 +335,29 @@ Feature-specific live tests in owning PRs should:
 - On pull requests touching `infrastructure/**`, `tests/**`, `src/**`, `pyproject.toml`,
   or the workflow itself, and on pushes to `main`, it runs the fixture unit tests,
   builds and starts the Slurm fixture with bounded timeouts, exports
-  `PYTASK_LIVE_SLURM_*` via `$GITHUB_ENV`, and runs `pytest -m live`.
+  `PYTASK_LIVE_SLURM_*` via `$GITHUB_ENV`, and runs
+  `pytest -q tests/test_infrastructure -m live`. This step intentionally runs only the
+  tests under `tests/test_infrastructure/`; it does not discover live tests elsewhere in
+  `tests/` and does not run environment/isolation live tests.
 - On weekly schedule and `workflow_dispatch`, the same job sets
   `PYTASK_LIVE_SLURM_EXTENDED=1`, enabling the controller-restart/accounting test.
-- If the checked-out branch contains feature Slurm live tests
-  (`tests/test_slurm_live.py` or `tests/test_slurm_basic_live.py`), a follow-up step
+- If the checked-out branch contains feature Slurm live tests at exactly
+  `tests/test_slurm_live.py` or `tests/test_slurm_basic_live.py`, a follow-up step
   copies the checkout into the fixture's `login` container, installs the branch and
-  pinned pytask there, and runs `pytest -m live` inside the submission host with
-  `PYTASK_LIVE_SLURM=1` and `/shared` configured. All `docker exec` commands in this
-  step run as the nonprivileged `pytask` user with `HOME=/home/pytask` and a
-  `pytask`-owned workspace under `/shared`. On the infrastructure branch itself that
-  step skips because no feature tests are present; once this workflow is on `main`,
-  relevant feature PRs automatically exercise their live Slurm tests.
+  pinned pytask there, and runs `pytest -q -m live` on only those listed files inside
+  the submission host with `PYTASK_LIVE_SLURM=1` and `/shared` configured. Other
+  filenames are not discovered by this step. All `docker exec` commands in this step run
+  as the nonprivileged `pytask` user with `HOME=/home/pytask` and a `pytask`-owned
+  workspace under `/shared`. On the infrastructure branch itself that step skips because
+  no feature tests are present; once this workflow is on `main`, relevant feature PRs
+  using those filenames automatically exercise their live Slurm tests.
 - Cleanup runs in an `if: always()` step with a bounded timeout. On failure, bounded
   fixture logs are collected and uploaded as an artifact. The job has a 30-minute
   overall timeout; no global Docker prune is performed. Slurm `cleanup` refuses to
-  delete local credentials while Docker is unavailable and verifies project containers,
-  volumes, and networks are gone; WSL `cleanup` keeps its own state removal idempotent.
+  delete local credentials while Docker is unavailable, verifies project containers,
+  volumes, and networks are gone, and verifies local credential and endpoint removal
+  before reporting success; WSL `cleanup` verifies state, workspace, key, and endpoint
+  removal and fails non-zero while preserving metadata if any removal fails.
 
 The workflow runs the default unit suite separately; existing feature test suites remain
 unchanged when live environment variables are absent.

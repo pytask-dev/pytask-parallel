@@ -29,6 +29,7 @@ from infrastructure.fixture_common import parse_positive_float
 from infrastructure.fixture_common import parse_sinfo_node_states
 from infrastructure.fixture_common import poll_until
 from infrastructure.fixture_common import read_endpoint
+from infrastructure.fixture_common import remove_path_verified
 from infrastructure.fixture_common import restrict_private_path
 from infrastructure.fixture_common import run_command
 from infrastructure.fixture_common import run_ssh
@@ -100,8 +101,17 @@ def _check_docker() -> None:
 
 
 def _compose_env(port: int) -> dict[str, str]:
+    ssh_dir = _ssh_state_dir()
     return {
-        "PYTASK_SLURM_SSH_DIR": _ssh_state_dir().resolve().as_posix(),
+        "PYTASK_SLURM_HOST_KEY": (ssh_dir / "ssh_host_ed25519_key")
+        .resolve()
+        .as_posix(),
+        "PYTASK_SLURM_HOST_PUB": (ssh_dir / "ssh_host_ed25519_key.pub")
+        .resolve()
+        .as_posix(),
+        "PYTASK_SLURM_AUTHORIZED_KEYS": (ssh_dir / "authorized_keys")
+        .resolve()
+        .as_posix(),
         "PYTASK_SLURM_SSH_PORT": str(port),
     }
 
@@ -602,7 +612,7 @@ def cmd_down(args: argparse.Namespace) -> int:
     if result.returncode != 0:
         msg = _format_failure("docker compose down failed", result)
         raise FixtureError(msg)
-    _endpoint_file().unlink(missing_ok=True)
+    remove_path_verified(_endpoint_file())
     print(f"Slurm fixture stopped (project={_project()}); volumes retained.")
     return 0
 
@@ -688,8 +698,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             f"{_project()}: {leftover}"
         )
         raise FixtureError(msg)
-    shutil.rmtree(_slurm_state_dir(), ignore_errors=True)
-    _endpoint_file().unlink(missing_ok=True)
+    remove_path_verified(_slurm_state_dir())
+    remove_path_verified(_endpoint_file())
     print(
         f"Slurm fixture cleaned up (project={_project()}, "
         "containers, networks, volumes and local credentials removed)."

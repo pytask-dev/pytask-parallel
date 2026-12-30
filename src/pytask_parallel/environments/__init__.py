@@ -76,6 +76,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "pytask_parallel.environments.management",
         "probe_environment",
     ),
+    "replace_spec_store": (
+        "pytask_parallel.environments.management",
+        "replace_spec_store",
+    ),
     "run_doctor": ("pytask_parallel.environments.management", "run_doctor"),
 }
 
@@ -111,6 +115,7 @@ __all__ = [
     "parse_size",
     "prepare_environments",
     "probe_environment",
+    "replace_spec_store",
     "run_doctor",
 ]
 

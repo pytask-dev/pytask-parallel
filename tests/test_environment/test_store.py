@@ -13,9 +13,11 @@ from pathlib import Path
 
 import pytest
 
+from pytask_parallel.environments import store as store_module
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.management import clean_store
 from pytask_parallel.environments.store import LocalDirectoryStore
+from pytask_parallel.environments.validation import resolve_store_path
 
 
 def test_ensure_creates_private_layout(tmp_path):
@@ -391,6 +393,8 @@ def test_lock_times_out_against_active_disk_owner(tmp_path):
     }
     owner_path = lock_dir / "owner.json"
     owner_path.write_text(json.dumps(owner), encoding="utf-8")
+    heartbeat = lock_dir / "heartbeat"
+    heartbeat.write_text(f"{time.time():.6f}\n", encoding="utf-8")
 
     started = time.monotonic()
     with (
@@ -613,6 +617,7 @@ def test_reap_stale_lease_serializes_refresh(tmp_path, monkeypatch):
             ttl=1.0,
         )
         lease.path.write_text(json.dumps(data), encoding="utf-8")
+        os.utime(lease.path, (1000.0, 1000.0))
         refresh_started = threading.Event()
         refresh_done = threading.Event()
         original_rename = Path.rename
@@ -801,6 +806,204 @@ def test_clean_reports_removal_failure_without_claiming_bytes(tmp_path, monkeypa
     assert env_dir.exists()
 
 
+def test_ensure_recreates_private_cache_layout_after_removal(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    shutil.rmtree(store.root / "cache")
+    shutil.rmtree(store.root / "pixi-home")
+    store.ensure()
+    for relative in (
+        "cache",
+        "cache/uv",
+        "cache/pixi",
+        "pixi-home",
+        "apptainer-cache",
+    ):
+        path = store.root / relative
+        assert path.is_dir()
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o700
+
+
+def test_complete_markers_validate_schema_and_key(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "envkey"
+    digest = "a" * 64
+    store.mark_env_ready(key)
+    store.mark_source_ready(digest)
+    env_marker = store.env_dir(key) / "complete"
+    source_marker = store.source_dir(digest) / "complete"
+    env_marker.write_text(json.dumps({"key": key, "schema": 2}), encoding="utf-8")
+    source_marker.write_text(
+        json.dumps({"digest": digest, "schema": 2}), encoding="utf-8"
+    )
+    assert not store.env_ready(key)
+    assert not store.source_ready(digest)
+
+
+def test_metadata_rejects_unsupported_schema_version(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    store.write_env_metadata("key", {"provider": "uv", "schema_version": 99})
+    assert isinstance(store.root, Path)
+    with pytest.raises(ProvisioningError) as excinfo:
+        store.read_env_metadata("key")
+    assert excinfo.value.code == "PYTASK-ENV-150"
+    assert "schema version" in str(excinfo.value)
+
+
+def test_remote_lease_uses_filesystem_mtime_for_clock_skew(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    lease = store.acquire_lease(kind="job", heartbeat=False, ttl=60.0)
+    try:
+        now = time.time()
+        data = json.loads(lease.path.read_text(encoding="utf-8"))
+        data.update(host="remote.invalid", updated=now + 10_000.0)
+        lease.path.write_text(json.dumps(data), encoding="utf-8")
+        os.utime(lease.path, (now - 120.0, now - 120.0))
+        info = next(
+            item for item in store.list_leases(now=now) if item.token == lease.token
+        )
+        assert info.stale
+
+        data.update(updated=1.0)
+        lease.path.write_text(json.dumps(data), encoding="utf-8")
+        os.utime(lease.path, (now, now))
+        info = next(
+            item for item in store.list_leases(now=now) if item.token == lease.token
+        )
+        assert not info.stale
+    finally:
+        lease.release()
+
+
+def test_missing_start_token_falls_back_to_heartbeat_and_ttl(tmp_path, monkeypatch):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    lease = store.acquire_lease(kind="job", heartbeat=False, ttl=1.0)
+    try:
+        now = time.time()
+        data = json.loads(lease.path.read_text(encoding="utf-8"))
+        data.update(
+            pid=os.getpid(),
+            host=socket.gethostname(),
+            updated=1000.0,
+            pid_start=None,
+        )
+        lease.path.write_text(json.dumps(data), encoding="utf-8")
+        monkeypatch.setattr(store_module, "_process_start_token", lambda *_args: None)
+        info = next(
+            item for item in store.list_leases(now=2000.0) if item.token == lease.token
+        )
+        assert info.stale
+        data["updated"] = 2000.0
+        lease.path.write_text(json.dumps(data), encoding="utf-8")
+        info = next(
+            item for item in store.list_leases(now=2000.0) if item.token == lease.token
+        )
+        assert not info.stale
+
+        key = "no-token-lock"
+        lock_dir = store.lock_path(key)
+        lock_dir.mkdir()
+        (lock_dir / "owner.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "host": socket.gethostname(),
+                    "created": 1.0,
+                    "token": "live",
+                }
+            ),
+            encoding="utf-8",
+        )
+        heartbeat = lock_dir / "heartbeat"
+        heartbeat.write_text(f"{now:.6f}\n", encoding="utf-8")
+        os.utime(heartbeat, (now, now))
+        assert store.lock_is_active(key, now=now)
+        old = now - 100.0
+        os.utime(heartbeat, (old, old))
+        assert not store.lock_is_active(key, now=now)
+    finally:
+        lease.release()
+
+
+def test_reap_stale_leases_and_lock_tombstones_only_report_removed(
+    tmp_path, monkeypatch
+):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    lease = store.acquire_lease(kind="job", heartbeat=False, ttl=1.0)
+    data = json.loads(lease.path.read_text(encoding="utf-8"))
+    data.update(pid=999_999_999, host=socket.gethostname(), updated=1.0)
+    lease.path.write_text(json.dumps(data), encoding="utf-8")
+    original_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if ".json.stale-" in self.name:
+            msg = "denied"
+            raise PermissionError(msg)
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    assert store.reap_stale_leases(now=1000.0) == []
+    tombstones = store.lease_tombstones()
+    assert tombstones
+    monkeypatch.undo()
+
+    released = store.root / "locks" / ".old.lock.released-1"
+    released.mkdir()
+    (released / "owner.json").write_text("{}", encoding="utf-8")
+    stale = store.root / "locks" / ".other.lock.stale-2"
+    stale.mkdir()
+    assert {path.name for path in store.lock_tombstones()} == {
+        released.name,
+        stale.name,
+    }
+
+    stale_lock = store.lock_path("dead")
+    stale_lock.mkdir()
+    (stale_lock / "owner.json").write_text(
+        json.dumps(
+            {
+                "pid": 999_999_999,
+                "host": socket.gethostname(),
+                "created": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    original_rmdir = Path.rmdir
+
+    def failing_rmdir(self, *args, **kwargs):
+        if ".lock.stale-" in self.name or ".lock.released-" in self.name:
+            msg = "denied"
+            raise PermissionError(msg)
+        return original_rmdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "rmdir", failing_rmdir)
+    assert "dead" not in store.reap_stale_locks(now=1000.0)
+    assert any("dead.lock.stale-" in path.name for path in store.lock_tombstones())
+    monkeypatch.undo()
+    assert store.reap_stale_locks(now=1000.0) == []
+    assert store.lock_tombstones() == []
+    assert store.remove_lease_tombstones()
+    assert store.lease_tombstones() == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows junctions")
+def test_windows_junction_store_path_component_is_rejected(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    _make_junction(project / "linked", target)
+    with pytest.raises(ValueError, match="must not contain symlinks"):
+        resolve_store_path("linked/store", project)
+
+
 @pytest.mark.parametrize(
     "relative",
     ["cache", "cache/uv", "cache/pixi", "pixi-home", "apptainer-cache"],
@@ -813,8 +1016,8 @@ def test_store_rejects_symlinked_cache_layout_paths(tmp_path, relative):
     sentinel = outside / "keep.txt"
     sentinel.write_text("keep", encoding="utf-8")
     link = store.root / relative
-    if relative.startswith("cache/"):
-        (store.root / "cache").mkdir(exist_ok=True)
+    if link.exists():
+        shutil.rmtree(link)
     try:
         link.symlink_to(outside, target_is_directory=True)
     except OSError:

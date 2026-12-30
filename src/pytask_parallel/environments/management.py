@@ -31,6 +31,7 @@ from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.manager import RuntimeManager
 from pytask_parallel.environments.providers import provider_for
 from pytask_parallel.environments.runner import LocalRunner
+from pytask_parallel.environments.runner import _redact_argv
 from pytask_parallel.environments.runner import redact_environment
 from pytask_parallel.environments.runner import redact_text
 from pytask_parallel.environments.runner import tail_file
@@ -38,6 +39,7 @@ from pytask_parallel.environments.store import LeaseInfo
 from pytask_parallel.environments.store import LocalDirectoryStore
 from pytask_parallel.environments.store import _is_link_like
 from pytask_parallel.environments.store import _remove_tree
+from pytask_parallel.environments.types import SCHEMA_VERSION
 from pytask_parallel.environments.types import EnvironmentSpec
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import PreparedWorkspace
@@ -410,12 +412,30 @@ def _path_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _lexists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _is_executable_file(path: Path) -> bool:
-    if not path.is_file():
+    if not _regular_file_without_link(path):
         return False
     if os.name == "posix":
         return os.access(path, os.X_OK)
     return True
+
+
+def _regular_file_without_link(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and not _is_link_like(path)
 
 
 @dataclass(frozen=True)
@@ -624,6 +644,8 @@ class StoreInventory:
     tmp: tuple[TempEntry, ...]
     total_bytes: int
     generated_at: float
+    lease_tombstones: tuple[Path, ...] = ()
+    lock_tombstones: tuple[Path, ...] = ()
 
     @property
     def total_size(self) -> int:
@@ -660,6 +682,8 @@ class StoreInventory:
             "locks": [entry.to_dict() for entry in self.locks],
             "leases": [entry.to_dict() for entry in self.leases],
             "tmp": [entry.to_dict() for entry in self.tmp],
+            "lease_tombstones": [str(path) for path in self.lease_tombstones],
+            "lock_tombstones": [str(path) for path in self.lock_tombstones],
         }
 
 
@@ -681,7 +705,7 @@ def _lease_maps(
     )
 
 
-def _inspect_environment_entry(  # noqa: C901
+def _inspect_environment_entry(  # noqa: C901, PLR0912
     store: LocalDirectoryStore,
     key: str,
     *,
@@ -696,9 +720,13 @@ def _inspect_environment_entry(  # noqa: C901
     root: Path | None = None
     executable: Path | None = None
     metadata_valid = False
-    complete = (path / _COMPLETE_MARKER).is_file()
     marker_path = path / _COMPLETE_MARKER
     metadata_path = path / _METADATA_FILE
+    complete = store.env_ready(key)
+    if _is_link_like(marker_path):
+        issues.append("complete marker is a symlink or reparse point")
+    if _is_link_like(metadata_path):
+        issues.append("metadata is a symlink or reparse point")
     created_at: float | None = None
     for candidate in (metadata_path, marker_path):
         try:
@@ -723,7 +751,7 @@ def _inspect_environment_entry(  # noqa: C901
             root = prepared.root
             executable = prepared.executable
             issues.extend(validate_prepared_environment(prepared, path))
-    if not complete:
+    if not complete and not any("complete marker" in issue for issue in issues):
         issues.insert(0, "missing complete marker")
     locked = store.lock_is_active(f"env-{key}", now=now)
     tokens = lease_env_tokens.get(key, ())
@@ -770,11 +798,15 @@ def _verify_source_snapshot(  # noqa: C901, PLR0912, PLR0915
     tree_path = path / _TREE_NAME
     manifest_entries: int | None = None
     manifest_size = 0
-    if not manifest_path.is_file():
+    if _is_link_like(path):
+        issues.append("snapshot directory is a symlink or reparse point")
+    if _is_link_like(manifest_path):
+        issues.append("snapshot manifest is a symlink or reparse point")
+    elif not _regular_file_without_link(manifest_path):
         issues.append("missing snapshot manifest")
     else:
-        manifest_size = manifest_path.stat().st_size
         try:
+            manifest_size = manifest_path.lstat().st_size
             raw = manifest_path.read_bytes()
             manifest = json.loads(raw.decode("utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -788,12 +820,34 @@ def _verify_source_snapshot(  # noqa: C901, PLR0912, PLR0915
             else:
                 entries = manifest["entries"]
                 manifest_entries = len(entries)
+                schema_version = manifest.get("schema_version")
+                if isinstance(schema_version, bool) or schema_version != SCHEMA_VERSION:
+                    issues.append(
+                        "unsupported snapshot manifest schema version: "
+                        f"{schema_version!r}"
+                    )
                 expected_digest = hashlib.sha256(raw).hexdigest()
                 if expected_digest != digest:
                     issues.append("snapshot manifest digest does not match directory")
-                if not tree_path.is_dir():
+                resolved_tree: Path | None = None
+                if _is_link_like(tree_path):
+                    issues.append("snapshot tree is a symlink or reparse point")
+                elif not tree_path.is_dir():
                     issues.append("missing snapshot tree directory")
                 else:
+                    try:
+                        candidate_tree = tree_path.resolve(strict=True)
+                        resolved_snapshot = path.resolve(strict=True)
+                    except OSError:
+                        issues.append("snapshot tree is not accessible")
+                    else:
+                        if not candidate_tree.is_relative_to(resolved_snapshot):
+                            issues.append(
+                                "snapshot tree resolves outside snapshot directory"
+                            )
+                        else:
+                            resolved_tree = candidate_tree
+                if resolved_tree is not None:
                     expected_paths: set[str] = set()
                     for entry in entries:
                         if not isinstance(entry, dict):
@@ -812,14 +866,29 @@ def _verify_source_snapshot(  # noqa: C901, PLR0912, PLR0915
                         ):
                             issues.append(f"unsafe path in snapshot manifest: {rel!r}")
                             continue
+                        if entry_type not in {"file", "symlink"}:
+                            issues.append(
+                                f"unsupported snapshot entry type for {rel!r}: "
+                                f"{entry_type!r}"
+                            )
+                            continue
                         target = tree_path.joinpath(*parts)
                         try:
                             resolved_target = target.resolve(strict=False)
-                            resolved_tree = tree_path.resolve()
                         except OSError:
                             issues.append(f"unsafe path in snapshot manifest: {rel!r}")
                             continue
                         if not resolved_target.is_relative_to(resolved_tree):
+                            issues.append(f"unsafe path in snapshot manifest: {rel!r}")
+                            continue
+                        current = tree_path
+                        parent_is_link = False
+                        for part in parts[:-1]:
+                            current = current / part
+                            if _is_link_like(current):
+                                parent_is_link = True
+                                break
+                        if parent_is_link:
                             issues.append(f"unsafe path in snapshot manifest: {rel!r}")
                             continue
                         expected_paths.add(rel)
@@ -832,13 +901,23 @@ def _verify_source_snapshot(  # noqa: C901, PLR0912, PLR0915
                             if not stat.S_ISLNK(target_stat.st_mode):
                                 issues.append(f"snapshot entry is not a symlink: {rel}")
                             else:
-                                link_target = str(target.readlink()).replace("\\", "/")
-                                if entry.get("target") != link_target:
-                                    issues.append(
-                                        f"snapshot symlink target changed: {rel}"
+                                try:
+                                    link_target = str(target.readlink()).replace(
+                                        "\\", "/"
                                     )
+                                except OSError as error:
+                                    issues.append(
+                                        f"cannot read snapshot symlink {rel}: {error}"
+                                    )
+                                else:
+                                    if entry.get("target") != link_target:
+                                        issues.append(
+                                            f"snapshot symlink target changed: {rel}"
+                                        )
                         elif entry_type == "file":
-                            if not stat.S_ISREG(target_stat.st_mode):
+                            if _is_link_like(target) or not stat.S_ISREG(
+                                target_stat.st_mode
+                            ):
                                 issues.append(f"snapshot entry is not a file: {rel}")
                             elif entry.get("size") != target_stat.st_size:
                                 issues.append(f"snapshot file size changed: {rel}")
@@ -856,33 +935,39 @@ def _verify_source_snapshot(  # noqa: C901, PLR0912, PLR0915
                                         issues.append(
                                             f"snapshot file digest changed: {rel}"
                                         )
-                    if tree_path.is_dir():
-                        actual_paths: set[str] = set()
-                        stack: list[tuple[Path, str]] = [(tree_path, "")]
-                        while stack:
-                            current, prefix = stack.pop()
+                    actual_paths: set[str] = set()
+                    stack: list[tuple[Path, str]] = [(tree_path, "")]
+                    while stack:
+                        current_dir, prefix = stack.pop()
+                        try:
+                            children = list(os.scandir(current_dir))
+                        except OSError:
+                            continue
+                        for child in children:
+                            rel = f"{prefix}/{child.name}" if prefix else child.name
+                            child_path = Path(child.path)
                             try:
-                                children = list(os.scandir(current))
+                                child_stat = child_path.lstat()
                             except OSError:
                                 continue
-                            for child in children:
-                                rel = f"{prefix}/{child.name}" if prefix else child.name
-                                try:
-                                    child_stat = child.stat(follow_symlinks=False)
-                                except OSError:
-                                    continue
-                                if stat.S_ISDIR(child_stat.st_mode):
-                                    stack.append((Path(child.path), rel))
-                                else:
-                                    actual_paths.add(rel)
-                        extra = sorted(actual_paths - expected_paths)
-                        if extra:
-                            shown = ", ".join(extra[:_MAX_ISSUE_LIST])
-                            suffix = ""
-                            if len(extra) > _MAX_ISSUE_LIST:
-                                suffix = f" (+{len(extra) - _MAX_ISSUE_LIST} more)"
-                            issues.append(f"extra snapshot files: {shown}{suffix}")
-    if not archive_path.is_file():
+                            if _is_link_like(child_path) or stat.S_ISLNK(
+                                child_stat.st_mode
+                            ):
+                                actual_paths.add(rel)
+                            elif stat.S_ISDIR(child_stat.st_mode):
+                                stack.append((child_path, rel))
+                            else:
+                                actual_paths.add(rel)
+                    extra = sorted(actual_paths - expected_paths)
+                    if extra:
+                        shown = ", ".join(extra[:_MAX_ISSUE_LIST])
+                        suffix = ""
+                        if len(extra) > _MAX_ISSUE_LIST:
+                            suffix = f" (+{len(extra) - _MAX_ISSUE_LIST} more)"
+                        issues.append(f"extra snapshot files: {shown}{suffix}")
+    if _is_link_like(archive_path):
+        issues.append("snapshot archive is a symlink or reparse point")
+    elif not _regular_file_without_link(archive_path):
         issues.append("missing snapshot archive")
     return issues, manifest_entries, manifest_size
 
@@ -898,7 +983,7 @@ def _inspect_source_entry(
     path = store.source_dir(digest)
     size_bytes, file_count, _newest_file_mtime = _scan_stats(path)
     marker_path = path / _COMPLETE_MARKER
-    complete = marker_path.is_file()
+    complete = store.source_ready(digest)
     created_at: float | None = None
     time_candidates = (
         path / _MANIFEST_NAME,
@@ -916,7 +1001,9 @@ def _inspect_source_entry(
     issues, manifest_entries, manifest_size = _verify_source_snapshot(
         path, digest, verify_hashes=verify_hashes
     )
-    if not complete:
+    if _is_link_like(marker_path):
+        issues.insert(0, "complete marker is a symlink or reparse point")
+    elif not complete:
         issues.insert(0, "missing complete marker")
     locked = store.lock_is_active(f"source-{digest}", now=now)
     tokens = lease_source_tokens.get(digest, ())
@@ -929,8 +1016,12 @@ def _inspect_source_entry(
     else:
         status = "ready"
     archive_path = path / _ARCHIVE_NAME
-    archive_present = archive_path.is_file()
-    archive_size = archive_path.stat().st_size if archive_present else 0
+    archive_present = _regular_file_without_link(archive_path)
+    try:
+        archive_size = archive_path.lstat().st_size if archive_present else 0
+    except OSError:
+        archive_present = False
+        archive_size = 0
     return SourceEntry(
         digest=digest,
         path=path,
@@ -1117,6 +1208,8 @@ def list_inventory(  # noqa: C901, PLR0912, PLR0915
             generated_at=current,
         )
     leases = store.list_leases(now=current)
+    lease_tombstones = tuple(store.lease_tombstones())
+    lock_tombstones = tuple(store.lock_tombstones())
     lease_envs, lease_sources = _lease_maps(leases)
     environments: list[EnvironmentEntry] = []
     envs_dir = store.envs_dir
@@ -1199,6 +1292,8 @@ def list_inventory(  # noqa: C901, PLR0912, PLR0915
         + sum(entry.size_bytes for entry in tmp)
         + sum(_scan_stats(entry.path)[0] for entry in locks)
         + sum(_scan_stats(lease.path)[0] for lease in leases)
+        + sum(_scan_stats(path)[0] for path in lease_tombstones)
+        + sum(_scan_stats(path)[0] for path in lock_tombstones)
     )
     return StoreInventory(
         root=store.root,
@@ -1211,6 +1306,8 @@ def list_inventory(  # noqa: C901, PLR0912, PLR0915
         tmp=tuple(tmp),
         total_bytes=total_bytes,
         generated_at=current,
+        lease_tombstones=lease_tombstones,
+        lock_tombstones=lock_tombstones,
     )
 
 
@@ -1285,7 +1382,15 @@ class PrepareEntry:
     _raw_metadata: Mapping[str, Any] = field(
         default_factory=dict, repr=False, compare=False
     )
-    prepared: PreparedEnvironment | None = None
+    prepared: PreparedEnvironment | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        """Sanitize public metadata at construction time."""
+        if not isinstance(self.metadata, Mapping):
+            return
+        sanitized = _sanitize_value(dict(self.metadata))
+        if sanitized != dict(self.metadata):
+            object.__setattr__(self, "metadata", sanitized)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the preparation entry for JSON output."""
@@ -1432,10 +1537,7 @@ def prepare_environments(  # noqa: PLR0913
     if names is None or len(names) == 0:
         selected_names = [name for name in sorted(environments) if name != "existing"]
         if not selected_names:
-            try:
-                detected = detect_provider(project.root)
-            except ProvisioningError:
-                detected = "existing"
+            detected = detect_provider(project.root)
             if detected != "existing":
                 environments["auto"] = _resolve_auto_spec(
                     project.root, store_root=override
@@ -1684,7 +1786,7 @@ def _activation_summary(
     except ProvisioningError as error:
         return None, (redact_text(error.message),)
     summary = {
-        "argv_prefix": [redact_text(str(part)) for part in activation.argv_prefix],
+        "argv_prefix": _redact_argv(activation.argv_prefix),
         "environment": redact_environment(activation.environment),
         "source_root": str(activation.source_root),
         "extra_sys_path": [
@@ -2273,7 +2375,7 @@ class WorkerProbe:
         """Serialize the probe result for JSON output."""
         return {
             "ok": self.ok,
-            "command": [redact_text(part) for part in self.command],
+            "command": _redact_argv(self.command),
             "returncode": self.returncode,
             "output": redact_text(self.output),
             "issues": [redact_text(issue) for issue in self.issues],
@@ -2317,7 +2419,7 @@ def probe_environment(  # noqa: PLR0913
         candidate = Path(activation.working_directory)
         run_cwd = candidate if candidate.is_dir() else None
     active_runner = runner if runner is not None else LocalRunner()
-    safe_command = tuple(redact_text(str(part)) for part in command)
+    safe_command = tuple(_redact_argv(command))
     try:
         result = active_runner.run(
             command,
@@ -3410,7 +3512,7 @@ class CleanReport:
             "freed_bytes": self.freed_bytes,
             "remaining_bytes": self.remaining_bytes,
             "generated_at": self.generated_at,
-            "errors": list(self.errors),
+            "errors": [redact_text(error) for error in self.errors],
             "policy": self.policy.to_dict() if self.policy is not None else None,
             "removed": [entry.to_dict() for entry in self.removed],
             "skipped": [entry.to_dict() for entry in self.skipped],
@@ -3611,13 +3713,15 @@ def _scan_clean_candidates(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     locked=store.lock_is_active(lock_key, now=current),
                 )
             )
+    cache_maintenance = store.maintenance_lock_active("cache")
     for cache_entry in _list_cache_entries(store):
         cache_lock_key = _lock_key("cache", cache_entry.name)
-        cache_protected = (
-            "active lease or preparation"
-            if has_active_leases or has_active_other_locks
-            else None
-        )
+        if has_active_leases or has_active_other_locks:
+            cache_protected = "active lease or preparation"
+        elif cache_maintenance:
+            cache_protected = "locked"
+        else:
+            cache_protected = None
         total += cache_entry.size_bytes
         candidates.append(
             _CleanCandidate(
@@ -3629,10 +3733,12 @@ def _scan_clean_candidates(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 status="ready",
                 lock_key=cache_lock_key,
                 leased=False,
-                locked=store.lock_is_active(cache_lock_key, now=current),
+                locked=store.lock_is_active(cache_lock_key, now=current)
+                or cache_maintenance,
                 protected_reason=cache_protected,
             )
         )
+    tmp_maintenance = store.maintenance_lock_active("tmp")
     for temp_entry in _list_tmp_entries(store):
         if _is_link_like(temp_entry.path):
             skipped_unsafe.append(
@@ -3648,7 +3754,7 @@ def _scan_clean_candidates(  # noqa: C901, PLR0912, PLR0913, PLR0915
         temp_lock_key = _lock_key("tmp", temp_entry.name)
         if has_active_leases:
             temp_protected = "active lease"
-        elif has_active_other_locks:
+        elif has_active_other_locks or tmp_maintenance:
             temp_protected = "locked"
         else:
             temp_protected = None
@@ -3663,7 +3769,8 @@ def _scan_clean_candidates(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 status="ready",
                 lock_key=temp_lock_key,
                 leased=False,
-                locked=store.lock_is_active(temp_lock_key, now=current),
+                locked=store.lock_is_active(temp_lock_key, now=current)
+                or tmp_maintenance,
                 protected_reason=temp_protected,
             )
         )
@@ -3771,7 +3878,9 @@ def _clean_locked(  # noqa: C901, PLR0912, PLR0915
     stale_leases = [lease for lease in leases_before if lease.stale]
     stale_locks = store.stale_lock_keys(now=current)
     tombstones = store.lease_tombstones()
+    lock_tombstones = store.lock_tombstones()
     tombstone_sizes = {path: _scan_stats(path)[0] for path in tombstones}
+    lock_tombstone_sizes = {path: _scan_stats(path)[0] for path in lock_tombstones}
     lease_sizes = {lease.token: _scan_stats(lease.path)[0] for lease in stale_leases}
     lock_sizes = {key: _scan_stats(store.lock_path(key))[0] for key in stale_locks}
     active_env_keys = {
@@ -3793,28 +3902,30 @@ def _clean_locked(  # noqa: C901, PLR0912, PLR0915
         has_active_leases=has_active_leases,
         has_active_other_locks=has_active_other_locks,
     )
-    total += sum(tombstone_sizes.values())
+    total += sum(tombstone_sizes.values()) + sum(lock_tombstone_sizes.values())
     if policy.dry_run:
         reaped_lease_tokens = (
             {lease.token for lease in stale_leases} if policy.include_leases else set()
         )
-        removed_tombstones = tombstones if policy.include_leases else []
         reaped_lock_keys = set(stale_locks) if policy.include_locks else set()
+        leftover_lease_tombstones: set[Path] = set()
+        leftover_lock_tombstones: set[Path] = set()
     else:
         reaped_lease_tokens = (
             set(store.reap_stale_leases(now=current))
             if policy.include_leases and (stale_leases or tombstones)
             else set()
         )
-        removed_tombstones = (
-            [path for path in tombstones if not path.exists()]
-            if policy.include_leases
-            else []
-        )
         if policy.include_locks:
             reaped_lock_keys = set(store.reap_stale_locks(now=current))
         else:
             reaped_lock_keys = set()
+        leftover_lease_tombstones = (
+            set(store.lease_tombstones()) if policy.include_leases else set()
+        )
+        leftover_lock_tombstones = (
+            set(store.lock_tombstones()) if policy.include_locks else set()
+        )
     if policy.include_leases:
         for lease in sorted(stale_leases, key=lambda item: item.token):
             if lease.token in reaped_lease_tokens:
@@ -3837,16 +3948,33 @@ def _clean_locked(  # noqa: C901, PLR0912, PLR0915
                         "still active",
                     )
                 )
-        removed.extend(
-            CleanEntry(
-                "lease",
-                path.name,
-                path,
-                tombstone_sizes.get(path, 0),
-                "abandoned lease tombstone",
-            )
-            for path in sorted(removed_tombstones, key=lambda item: item.name)
+        lease_tombstone_paths = (
+            tombstones
+            if policy.dry_run
+            else list(set(tombstones) | leftover_lease_tombstones)
         )
+        for path in sorted(lease_tombstone_paths, key=lambda item: item.name):
+            if policy.dry_run or path not in leftover_lease_tombstones:
+                removed.append(
+                    CleanEntry(
+                        "lease",
+                        path.name,
+                        path,
+                        tombstone_sizes.get(path, _scan_stats(path)[0]),
+                        "abandoned lease tombstone",
+                    )
+                )
+            else:
+                errors.append(f"Could not remove lease tombstone {path.name}.")
+                skipped.append(
+                    CleanEntry(
+                        "lease",
+                        path.name,
+                        path,
+                        tombstone_sizes.get(path, _scan_stats(path)[0]),
+                        "removal failed",
+                    )
+                )
     if policy.include_locks:
         for key in sorted(stale_locks):
             if key in reaped_lock_keys:
@@ -3867,6 +3995,33 @@ def _clean_locked(  # noqa: C901, PLR0912, PLR0915
                         store.lock_path(key),
                         lock_sizes[key],
                         "still active",
+                    )
+                )
+        lock_tombstone_paths = (
+            lock_tombstones
+            if policy.dry_run
+            else list(set(lock_tombstones) | leftover_lock_tombstones)
+        )
+        for path in sorted(lock_tombstone_paths, key=lambda item: item.name):
+            if policy.dry_run or path not in leftover_lock_tombstones:
+                removed.append(
+                    CleanEntry(
+                        "lock",
+                        path.name,
+                        path,
+                        lock_tombstone_sizes.get(path, _scan_stats(path)[0]),
+                        "abandoned lock tombstone",
+                    )
+                )
+            else:
+                errors.append(f"Could not remove lock tombstone {path.name}.")
+                skipped.append(
+                    CleanEntry(
+                        "lock",
+                        path.name,
+                        path,
+                        lock_tombstone_sizes.get(path, _scan_stats(path)[0]),
+                        "removal failed",
                     )
                 )
     for entry in removed:
@@ -4178,8 +4333,29 @@ def _clean_locked(  # noqa: C901, PLR0912, PLR0915
                     )
                 )
                 continue
-            with store.try_lock(lock_key) as acquired:
+            with store.try_lock(lock_key) as acquired, contextlib.ExitStack() as stack:
                 if not acquired:
+                    remaining_total += candidate.size_bytes
+                    skipped.append(
+                        CleanEntry(
+                            candidate.kind,
+                            candidate.name,
+                            candidate.path,
+                            candidate.size_bytes,
+                            "locked",
+                        )
+                    )
+                    continue
+                maintenance_scope = (
+                    "cache"
+                    if candidate.kind == "cache"
+                    else "tmp"
+                    if candidate.kind == "temporary"
+                    else None
+                )
+                if maintenance_scope is not None and not stack.enter_context(
+                    store.try_maintenance_lock(maintenance_scope)
+                ):
                     remaining_total += candidate.size_bytes
                     skipped.append(
                         CleanEntry(

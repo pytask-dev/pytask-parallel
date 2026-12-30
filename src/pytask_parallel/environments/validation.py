@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pytask_parallel.environments.store import _is_link_like
+
 if TYPE_CHECKING:
     from pytask_parallel.environments.types import PreparedEnvironment
 
@@ -13,9 +15,10 @@ if TYPE_CHECKING:
 def resolve_store_path(value: object, root: Path) -> Path:
     """Resolve a configured store path against a project root.
 
-    The lookup rejects project-root stores and symlink components inside the project
-    before resolving the final path. This matches the policy used by both build-time
-    configuration and standalone environment management.
+    The lookup rejects project-root stores and symlink, junction or reparse-point
+    components inside the project before resolving the final path. This matches the
+    policy used by both build-time configuration and standalone environment
+    management.
     """
     if value is None:
         value = ".pytask/store"
@@ -26,6 +29,8 @@ def resolve_store_path(value: object, root: Path) -> Path:
     path = expanded if expanded.is_absolute() else root / expanded
     resolved_root = root.resolve()
     lexical = Path(os.path.normpath(path))
+    if not lexical.is_absolute():
+        lexical = Path(os.path.normpath(Path.cwd() / lexical))
     try:
         relative = lexical.relative_to(resolved_root)
     except ValueError:
@@ -37,7 +42,7 @@ def resolve_store_path(value: object, root: Path) -> Path:
                 current = current.parent
                 continue
             current = current / part
-            if current.is_symlink():
+            if _is_link_like(current):
                 msg = (
                     f"Environment store path {path} must not contain symlinks "
                     "inside the project."
@@ -107,6 +112,26 @@ def validate_prepared_environment(  # noqa: C901, PLR0912
         if prepared.provider == "image":
             if first not in {"apptainer", "singularity"}:
                 issues.append(f"invalid container runtime {first!r} in launch prefix")
+            if len(prepared.launch_prefix) != 4:  # noqa: PLR2004
+                issues.append(
+                    "image launch prefix must be '<runtime> exec <image> python'"
+                )
+            else:
+                _runtime, action, image, interpreter = prepared.launch_prefix
+                if action != "exec":
+                    issues.append("image launch prefix action must be 'exec'")
+                if interpreter != "python":
+                    issues.append("image launch prefix must invoke 'python'")
+                try:
+                    matches_root = (
+                        Path(image).resolve() == Path(prepared.root).resolve()
+                    )
+                except OSError:
+                    matches_root = False
+                if not matches_root:
+                    issues.append(
+                        "image launch prefix image must resolve to the prepared root"
+                    )
         elif prepared.executable is None:
             issues.append("launch prefix is set without an executable")
         else:

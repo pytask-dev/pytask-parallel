@@ -349,7 +349,20 @@ class RuntimeManager:
             future.set_result(prepared)
             return prepared
 
-    def _prepare_environment(  # noqa: PLR0913
+    @staticmethod
+    def _cleanup_environment(
+        store: LocalDirectoryStore, key: str, log_path: Path
+    ) -> str | None:
+        """Remove a failed/partial env without masking the original error."""
+        try:
+            store.remove_env(key)
+        except (OSError, ProvisioningError) as error:
+            detail = redact_text(f"{type(error).__name__}: {error}")
+            append_log(log_path, f"[cleanup failed: {detail}]")
+            return detail
+        return None
+
+    def _prepare_environment(  # noqa: C901, PLR0913, PLR0917
         self,
         provider: Any,  # noqa: ANN401
         spec: EnvironmentSpec,
@@ -386,31 +399,48 @@ class RuntimeManager:
                     prepared = replace(prepared, source_roots=spec.source_roots)
                     self._check_prepared(prepared, store, key, log_path)
                 except ProvisioningError:
-                    store.remove_env(key)
+                    cleanup_detail = self._cleanup_environment(store, key, log_path)
+                    if cleanup_detail is not None:
+                        raise
                 else:
                     return prepared
 
-            store.remove_env(key)
-            try:
-                prepared = provider.prepare(
-                    spec,
-                    target,
-                    key=key,
-                    store=store,
-                    project_root=spec.root,
-                    runner=runner,
-                    cancel=cancel or Event(),
-                    log=log_path,
+            cleanup_detail = self._cleanup_environment(store, key, log_path)
+            if cleanup_detail is not None:
+                code = "PYTASK-ENV-130"
+                msg = (
+                    f"Could not remove incomplete {spec.provider} environment "
+                    f"before preparation: {cleanup_detail}"
                 )
+                raise ProvisioningError(
+                    code,
+                    msg,
+                    phase="prepare",
+                    log_path=log_path,
+                    remediation="Inspect the preparation log and retry.",
+                )
+            try:
+                with store.maintenance_locks():
+                    store.ensure()
+                    prepared = provider.prepare(
+                        spec,
+                        target,
+                        key=key,
+                        store=store,
+                        project_root=spec.root,
+                        runner=runner,
+                        cancel=cancel or Event(),
+                        log=log_path,
+                    )
                 prepared = replace(prepared, source_roots=spec.source_roots)
                 self._check_prepared(prepared, store, key, log_path)
                 store.write_env_metadata(key, prepared.to_metadata())
                 store.mark_env_ready(key)
             except ProvisioningError:
-                store.remove_env(key)
+                self._cleanup_environment(store, key, log_path)
                 raise
             except Exception as error:
-                store.remove_env(key)
+                cleanup_detail = self._cleanup_environment(store, key, log_path)
                 safe_error = redact_text(str(error))
                 append_log(
                     log_path,
@@ -423,10 +453,15 @@ class RuntimeManager:
                     msg,
                     phase="prepare",
                     log_path=log_path,
+                    details=(
+                        f"cleanup failed: {cleanup_detail}"
+                        if cleanup_detail is not None
+                        else None
+                    ),
                     remediation="Inspect the preparation log and retry.",
                 ) from error
             except BaseException as error:
-                store.remove_env(key)
+                self._cleanup_environment(store, key, log_path)
                 append_log(log_path, f"[prepare aborted: {type(error).__name__}]")
                 raise
             return prepared
@@ -441,7 +476,10 @@ class RuntimeManager:
         env_dir = store.env_dir(key)
         issues = validate_prepared_environment(prepared, env_dir)
         if issues:
-            store.remove_env(key)
+            cleanup_detail = self._cleanup_environment(store, key, log_path)
+            details = list(issues)
+            if cleanup_detail is not None:
+                details.append(f"cleanup failed: {cleanup_detail}")
             msg = (
                 f"Prepared environment {prepared.key} is incomplete or points "
                 f"outside its store directory at {prepared.root}."
@@ -451,7 +489,7 @@ class RuntimeManager:
                 code,
                 msg,
                 phase="verify",
-                details="; ".join(issues),
+                details="; ".join(details),
                 log_path=log_path,
                 remediation=(
                     "Check the prepare log or ensure the environment path is shared."

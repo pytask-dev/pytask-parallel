@@ -21,6 +21,8 @@ from typing import Any
 from typing import Self
 
 from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.runner import redact_text
+from pytask_parallel.environments.types import SCHEMA_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,6 +49,9 @@ _ALLOWED_NAME_CHARS = frozenset(
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
 _GUARD_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_MAINTENANCE_READERS: dict[str, int] = {}
+_MAINTENANCE_WRITERS: set[str] = set()
+_MAINTENANCE_STATE_GUARD = threading.Lock()
 
 
 def _validate_name(value: str, *, kind: str) -> str:
@@ -303,6 +308,23 @@ def _atomic_write_text(path: Path, text: str, *, create_parents: bool = True) ->
         raise
 
 
+def _complete_marker_is_valid(path: Path, *, field: str, value: str) -> bool:
+    """Return whether a complete marker is an intact non-link schema-1 file."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if _stat_is_link(info) or not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(data, dict) and data.get("schema") == 1 and data.get(field) == value
+    )
+
+
 def _thread_lock_for(path: Path) -> threading.Lock:
     """Return the shared in-process lock guarding a directory lock path."""
     registry_key = os.path.normcase(str(path.resolve()))
@@ -436,50 +458,136 @@ def _process_start_token(pid: int) -> str | None:  # noqa: PLR0911
 
 
 def _pid_matches_start(pid: int, pid_start: object) -> bool:
-    """Return whether a PID is alive and matches its recorded start token."""
+    """Return whether a live PID can be tied to its recorded start token.
+
+    When the host cannot provide a start token, a live PID must not protect stale
+    state forever; callers fall back to heartbeat/TTL checks instead.
+    """
     if not _pid_is_alive(pid):
         return False
     if not isinstance(pid_start, str) or not pid_start:
-        return True
+        return False
     current = _process_start_token(pid)
     if current is None:
-        return True
+        return False
     return current == pid_start
 
 
+def _windows_lock_file(handle: Any, *, exclusive: bool) -> bool:  # noqa: ANN401
+    """Try to acquire a one-byte Windows file lock without blocking."""
+    import ctypes  # noqa: PLC0415
+    import msvcrt  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("internal", ctypes.c_void_p),
+            ("internal_high", ctypes.c_void_p),
+            ("offset", wintypes.DWORD),
+            ("offset_high", wintypes.DWORD),
+            ("event", wintypes.HANDLE),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(_Overlapped),
+    ]
+    kernel32.LockFileEx.restype = wintypes.BOOL
+    overlapped = _Overlapped()
+    flags = 0x1 | (0x2 if exclusive else 0)
+    file_handle = wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno()))
+    return bool(
+        kernel32.LockFileEx(
+            file_handle,
+            wintypes.DWORD(flags),
+            wintypes.DWORD(0),
+            wintypes.DWORD(1),
+            wintypes.DWORD(0),
+            ctypes.byref(overlapped),
+        )
+    )
+
+
+def _windows_unlock_file(handle: Any) -> None:  # noqa: ANN401
+    """Release a Windows one-byte file lock."""
+    import ctypes  # noqa: PLC0415
+    import msvcrt  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("internal", ctypes.c_void_p),
+            ("internal_high", ctypes.c_void_p),
+            ("offset", wintypes.DWORD),
+            ("offset_high", wintypes.DWORD),
+            ("event", wintypes.HANDLE),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.UnlockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(_Overlapped),
+    ]
+    kernel32.UnlockFileEx.restype = wintypes.BOOL
+    overlapped = _Overlapped()
+    file_handle = wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno()))
+    with suppress(OSError):
+        kernel32.UnlockFileEx(
+            file_handle,
+            wintypes.DWORD(0),
+            wintypes.DWORD(1),
+            wintypes.DWORD(0),
+            ctypes.byref(overlapped),
+        )
+
+
 @contextmanager
-def _store_guard(locks_dir: Path) -> Generator[None, None, None]:
+def _store_guard(
+    locks_dir: Path, *, create: bool = True
+) -> Generator[None, None, None]:
     """Serialize canonical lock-path mutations across threads and processes."""
-    locks_dir.mkdir(parents=True, exist_ok=True)
     guard_path = locks_dir / ".guard"
+    if create:
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        handle = guard_path.open("a+b")
+    else:
+        try:
+            handle = guard_path.open("r+b")
+        except OSError:
+            yield
+            return
     registry_key = os.path.normcase(str(guard_path.resolve()))
     with _THREAD_LOCKS_GUARD:
         thread_guard = _GUARD_THREAD_LOCKS.get(registry_key)
         if thread_guard is None:
             thread_guard = threading.RLock()
             _GUARD_THREAD_LOCKS[registry_key] = thread_guard
-    with thread_guard, guard_path.open("a+b") as handle:
+    with thread_guard, handle:
         if os.name == "nt":
-            import msvcrt  # noqa: PLC0415
-
             handle.seek(0, os.SEEK_END)
             if handle.tell() == 0:
+                if not create:
+                    yield
+                    return
                 handle.write(b"\0")
                 handle.flush()
             while True:
                 handle.seek(0)
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    time.sleep(0.005)
-                else:
+                if _windows_lock_file(handle, exclusive=True):
                     break
+                time.sleep(0.005)
             try:
                 yield
             finally:
-                handle.seek(0)
-                with suppress(OSError):
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                _windows_unlock_file(handle)
         else:
             import fcntl  # noqa: PLC0415
 
@@ -489,6 +597,38 @@ def _store_guard(locks_dir: Path) -> Generator[None, None, None]:
             finally:
                 with suppress(OSError):
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _try_file_lock(handle: Any, *, exclusive: bool) -> bool:  # noqa: ANN401
+    """Try to acquire a shared or exclusive advisory lock on an open file."""
+    if os.name == "nt":
+        return _windows_lock_file(handle, exclusive=exclusive)
+    import fcntl  # noqa: PLC0415
+
+    operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    try:
+        fcntl.flock(handle.fileno(), operation | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock_file(handle: Any) -> None:  # noqa: ANN401
+    """Release an advisory file lock held on an open file."""
+    if os.name == "nt":
+        _windows_unlock_file(handle)
+        return
+    import fcntl  # noqa: PLC0415
+
+    with suppress(OSError):
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _lock_tombstone_name(name: str) -> bool:
+    """Return whether a locks-dir entry is a stale or released lock tombstone."""
+    return name.startswith(".") and (
+        ".lock.stale-" in name or ".lock.released-" in name
+    )
 
 
 def _owner_token(lock_dir: Path) -> str | None:
@@ -561,7 +701,8 @@ def _release_disk_lock(lock_dir: Path, token: str, *, owner_written: bool) -> No
             lock_dir.rename(tombstone)
         except OSError:
             return
-        _remove_tree(tombstone)
+        with suppress(OSError):
+            _remove_tree(tombstone)
 
 
 @contextmanager
@@ -618,7 +759,7 @@ class LeaseInfo:
         return {
             "token": self.token,
             "kind": self.kind,
-            "label": self.label,
+            "label": redact_text(self.label),
             "pid": self.pid,
             "host": self.host,
             "created": self.created,
@@ -856,12 +997,23 @@ class LocalDirectoryStore:
         """Return the directory containing active lease records."""
         return self._leases_dir()
 
-    def ensure(self) -> None:
+    def ensure(self, *, include_caches: bool = True) -> None:
         """Create the store layout and verify that the root is private."""
         self._validate_root()
         _ensure_private_dir(self._root)
-        for name in ("envs", "sources", "locks", "logs", "tmp", "leases"):
+        names = ["envs", "sources", "locks", "logs", "tmp", "leases"]
+        if include_caches:
+            names.extend(
+                ("cache", "cache/uv", "cache/pixi", "pixi-home", "apptainer-cache")
+            )
+        for name in names:
             _ensure_private_dir(self._root / name)
+
+    def _ensure_locks_layout(self) -> None:
+        """Validate the root and create only the directories needed for locking."""
+        self._validate_root()
+        _ensure_private_dir(self._root)
+        _ensure_private_dir(self._locks_dir())
 
     def _validate_root(self) -> None:  # noqa: C901
         """Reject an existing store root that is unsafe."""
@@ -1091,10 +1243,23 @@ class LocalDirectoryStore:
             and float(raw_ttl) > 0
             else _LEASE_TTL
         )
-        raw_updated = record.get("updated", record.get("created"))
-        if isinstance(raw_updated, (int, float)) and not isinstance(raw_updated, bool):
-            updated = float(raw_updated)
+        host = record.get("host")
+        pid = record.get("pid")
+        same_host = host in (None, "", socket.gethostname())
+        if same_host:
+            raw_updated = record.get("updated", record.get("created"))
+            if isinstance(raw_updated, (int, float)) and not isinstance(
+                raw_updated, bool
+            ):
+                updated = float(raw_updated)
+            else:
+                try:
+                    updated = path.lstat().st_mtime
+                except OSError:
+                    return False
         else:
+            # Remote owners may have skewed wall clocks. The shared filesystem's
+            # modification time is the authoritative heartbeat observation.
             try:
                 updated = path.lstat().st_mtime
             except OSError:
@@ -1102,11 +1267,9 @@ class LocalDirectoryStore:
         age = now - updated
         if age < ttl:
             return False
-        host = record.get("host")
-        pid = record.get("pid")
-        same_host = host in (None, "", socket.gethostname())
         # A live local owner remains protected even if its heartbeat stalled,
-        # unless the PID now belongs to a different process (PID reuse).
+        # unless the PID now belongs to a different process (PID reuse) or the
+        # platform cannot provide a verifiable start token.
         return not (
             same_host
             and isinstance(pid, int)
@@ -1125,7 +1288,7 @@ class LocalDirectoryStore:
             return []
         current = self.now() if now is None else now
         result: list[LeaseInfo] = []
-        with _store_guard(self._locks_dir()):
+        with _store_guard(self._locks_dir(), create=False):
             try:
                 paths = sorted(leases_dir.iterdir(), key=lambda item: item.name)
             except OSError:
@@ -1160,14 +1323,14 @@ class LocalDirectoryStore:
             entry
             for entry in entries
             if entry.name.startswith(".")
-            and ".json.stale-" in entry.name
+            and (".json.stale-" in entry.name or ".json.released-" in entry.name)
             and not _is_link_like(entry)
             and entry.is_file()
         ]
 
     def lease_tombstones(self) -> list[Path]:
         """Return abandoned lease tombstone files sorted by name."""
-        with _store_guard(self._locks_dir()):
+        with _store_guard(self._locks_dir(), create=False):
             return self._lease_tombstones_unlocked()
 
     def remove_lease_tombstones(self) -> list[Path]:
@@ -1175,8 +1338,11 @@ class LocalDirectoryStore:
         removed: list[Path] = []
         with _store_guard(self._locks_dir()):
             for path in self._lease_tombstones_unlocked():
-                with suppress(OSError):
+                try:
                     path.unlink()
+                except OSError:
+                    continue
+                if not _lexists(path):
                     removed.append(path)
         return removed
 
@@ -1199,9 +1365,12 @@ class LocalDirectoryStore:
                     info.path.rename(tombstone)
                 except (FileNotFoundError, OSError):
                     continue
-                with suppress(OSError):
+                try:
                     tombstone.unlink()
-                reaped.append(info.token)
+                except OSError:
+                    continue
+                if not _lexists(tombstone):
+                    reaped.append(info.token)
         self.remove_lease_tombstones()
         return reaped
 
@@ -1230,7 +1399,7 @@ class LocalDirectoryStore:
             msg = "Lease ttl must be positive."
             code = "PYTASK-STORE-304"
             raise ProvisioningError(code, msg, phase="store")
-        self.ensure()
+        self.ensure(include_caches=False)
         for key in envs:
             _validate_name(key, kind="environment key")
         for digest in sources:
@@ -1276,13 +1445,23 @@ class LocalDirectoryStore:
         return path
 
     def env_ready(self, key: str) -> bool:
-        """Return whether an environment has a complete marker."""
+        """Return whether an environment has a valid complete marker."""
         env_dir = self.env_dir(key)
-        return env_dir.is_dir() and (env_dir / _COMPLETE_MARKER).is_file()
+        return env_dir.is_dir() and _complete_marker_is_valid(
+            env_dir / _COMPLETE_MARKER, field="key", value=key
+        )
 
     def read_env_metadata(self, key: str) -> dict[str, Any]:
         """Read and validate environment metadata, raising on missing or bad data."""
         metadata_path = self.env_dir(key) / _METADATA_FILE
+        if _is_link_like(metadata_path):
+            msg = "PYTASK-ENV-150"
+            raise ProvisioningError(
+                msg,
+                f"Environment metadata for {key!r} at {metadata_path} is a link.",
+                phase="verify",
+                remediation="Remove the linked metadata and prepare the environment.",
+            )
         try:
             raw = metadata_path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
@@ -1325,12 +1504,26 @@ class LocalDirectoryStore:
                 phase="verify",
                 remediation="Prepare the environment again to recreate its metadata.",
             )
+        raw_schema = data.get("schema_version")
+        if raw_schema is not None and (
+            isinstance(raw_schema, bool) or raw_schema != SCHEMA_VERSION
+        ):
+            msg = "PYTASK-ENV-150"
+            raise ProvisioningError(
+                msg,
+                (
+                    f"Environment metadata for {key!r} at {metadata_path} has "
+                    f"unsupported schema version {raw_schema!r}."
+                ),
+                phase="verify",
+                remediation="Prepare the environment again to recreate its metadata.",
+            )
         return data
 
     def write_env_metadata(self, key: str, metadata: Mapping[str, Any]) -> None:
         """Write environment metadata atomically."""
         env_dir = self.env_dir(key)
-        self.ensure()
+        self.ensure(include_caches=False)
         _ensure_private_dir(env_dir)
         text = json.dumps(
             dict(metadata),
@@ -1343,7 +1536,7 @@ class LocalDirectoryStore:
     def mark_env_ready(self, key: str) -> None:
         """Write the environment completion marker after its contents are ready."""
         env_dir = self.env_dir(key)
-        self.ensure()
+        self.ensure(include_caches=False)
         _ensure_private_dir(env_dir)
         _atomic_write_text(
             env_dir / _COMPLETE_MARKER,
@@ -1372,14 +1565,16 @@ class LocalDirectoryStore:
         return path
 
     def source_ready(self, digest: str) -> bool:
-        """Return whether a source snapshot has a complete marker."""
+        """Return whether a source snapshot has a valid complete marker."""
         source_dir = self.source_dir(digest)
-        return (source_dir / _COMPLETE_MARKER).is_file()
+        return source_dir.is_dir() and _complete_marker_is_valid(
+            source_dir / _COMPLETE_MARKER, field="digest", value=digest
+        )
 
     def mark_source_ready(self, digest: str) -> None:
         """Write the source completion marker after extraction has finished."""
         source_dir = self.source_dir(digest)
-        self.ensure()
+        self.ensure(include_caches=False)
         _ensure_private_dir(source_dir)
         _atomic_write_text(
             source_dir / _COMPLETE_MARKER,
@@ -1416,7 +1611,7 @@ class LocalDirectoryStore:
             return False
         return now - mtime >= stale_age
 
-    def _lock_is_stale(  # noqa: PLR0911
+    def _lock_is_stale(  # noqa: C901, PLR0911
         self, lock_dir: Path, *, timeout: float, now: float | None = None
     ) -> bool:
         stale_age = max(timeout, _LOCK_STALE_GRACE)
@@ -1445,28 +1640,35 @@ class LocalDirectoryStore:
         pid = owner.get("pid")
         same_host = host in (None, "", socket.gethostname())
         if same_host and isinstance(pid, int) and not isinstance(pid, bool):
-            return not _pid_matches_start(pid, owner.get("pid_start"))
+            if not _pid_is_alive(pid):
+                return True
+            if _pid_matches_start(pid, owner.get("pid_start")):
+                return False
+            current_token = _process_start_token(pid)
+            recorded_token = owner.get("pid_start")
+            if (
+                current_token is not None
+                and isinstance(recorded_token, str)
+                and recorded_token
+                and current_token != recorded_token
+            ):
+                return True
+            # A live PID without a verifiable start token falls back to
+            # heartbeat/TTL protection instead of being protected forever.
         heartbeat_path = lock_dir / _HEARTBEAT_FILE
         try:
             heartbeat_mtime = heartbeat_path.lstat().st_mtime
         except OSError:
             heartbeat_mtime = None
         if heartbeat_mtime is not None:
-            # Live remote owners refresh this file while holding the lock.
-            # Do not let a short waiter timeout steal a live remote owner.
+            # Live owners refresh this file while holding the lock.
+            # Do not let a short waiter timeout steal a live owner.
             return current - heartbeat_mtime >= _HEARTBEAT_STALE_GRACE
         no_heartbeat_grace = max(stale_age, _MAX_HEARTBEAT_INTERVAL)
-        if (
+        return bool(
             isinstance(created, (int, float))
             and not isinstance(created, bool)
             and current - float(created) >= no_heartbeat_grace
-        ):
-            return True
-        return bool(
-            same_host
-            and isinstance(pid, int)
-            and not isinstance(pid, bool)
-            and not _pid_matches_start(pid, owner.get("pid_start"))
         )
 
     def _reap_stale_lock_locked(self, lock_dir: Path) -> bool:
@@ -1480,9 +1682,11 @@ class LocalDirectoryStore:
             return True
         except OSError:
             return False
-        with suppress(OSError):
+        try:
             _remove_tree(stale_dir)
-        return True
+        except OSError:
+            return False
+        return not _lexists(stale_dir)
 
     def _try_reap_stale_lock(
         self,
@@ -1546,24 +1750,175 @@ class LocalDirectoryStore:
                 result.append(key)
         return result
 
+    def _lock_tombstones_unlocked(self) -> list[Path]:
+        """Return abandoned lock tombstone paths without taking the store guard."""
+        locks_dir = self._locks_dir()
+        if not locks_dir.is_dir():
+            return []
+        try:
+            entries = sorted(locks_dir.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return []
+        return [entry for entry in entries if _lock_tombstone_name(entry.name)]
+
+    def lock_tombstones(self) -> list[Path]:
+        """Return abandoned stale/released lock tombstones sorted by name."""
+        with _store_guard(self._locks_dir(), create=False):
+            return self._lock_tombstones_unlocked()
+
+    def remove_lock_tombstones(self) -> list[Path]:
+        """Remove abandoned lock tombstones and return their former paths."""
+        removed: list[Path] = []
+        with _store_guard(self._locks_dir()):
+            for path in self._lock_tombstones_unlocked():
+                try:
+                    _remove_tree(path)
+                except OSError:
+                    continue
+                if not _lexists(path):
+                    removed.append(path)
+        return removed
+
     def reap_stale_locks(self, *, now: float | None = None) -> list[str]:
         """Reap stale lock directories and abandoned lock tombstones."""
         reaped: list[str] = []
-        for key in self.stale_lock_keys(now=now):
+        keys = self.stale_lock_keys(now=now)
+        for key in keys:
             lock_dir = self.lock_path(key)
             if self._try_reap_stale_lock(lock_dir, timeout=_LOCK_STALE_GRACE, now=now):
                 reaped.append(key)
-        locks_dir = self._locks_dir()
-        if locks_dir.is_dir():
-            with suppress(OSError):
-                for entry in locks_dir.iterdir():
-                    if (
-                        entry.name.startswith(".")
-                        and ".lock.stale-" in entry.name
-                        and entry.is_dir()
-                    ):
-                        _remove_tree(entry)
+        self.remove_lock_tombstones()
+        remaining = self.lock_tombstones()
+        for key in keys:
+            if key in reaped:
+                continue
+            if not self.lock_path(key).exists() and not any(
+                f".{key}.lock." in path.name for path in remaining
+            ):
+                reaped.append(key)
         return reaped
+
+    def _try_local_maintenance(self, key: str, *, exclusive: bool) -> bool:
+        with _MAINTENANCE_STATE_GUARD:
+            if exclusive:
+                if key in _MAINTENANCE_WRITERS or key in _MAINTENANCE_READERS:
+                    return False
+                _MAINTENANCE_WRITERS.add(key)
+                return True
+            if key in _MAINTENANCE_WRITERS:
+                return False
+            _MAINTENANCE_READERS[key] = _MAINTENANCE_READERS.get(key, 0) + 1
+            return True
+
+    @staticmethod
+    def _release_local_maintenance(key: str, *, exclusive: bool) -> None:
+        with _MAINTENANCE_STATE_GUARD:
+            if exclusive:
+                _MAINTENANCE_WRITERS.discard(key)
+                return
+            count = _MAINTENANCE_READERS.get(key, 0) - 1
+            if count <= 0:
+                _MAINTENANCE_READERS.pop(key, None)
+            else:
+                _MAINTENANCE_READERS[key] = count
+
+    @contextmanager
+    def _maintenance_lock_attempt(
+        self, scope: str, *, exclusive: bool, timeout: float
+    ) -> Generator[bool, None, None]:
+        _validate_name(scope, kind="maintenance scope")
+        locks_dir = self._locks_dir()
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        path = locks_dir / f".maintenance-{scope}.lock"
+        key = os.path.normcase(str(path.resolve()))
+        deadline = time.monotonic() + max(0.0, timeout)
+        handle = path.open("a+b")
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        local_acquired = False
+        file_acquired = False
+        try:
+            while True:
+                if self._try_local_maintenance(key, exclusive=exclusive):
+                    local_acquired = True
+                    if _try_file_lock(handle, exclusive=exclusive):
+                        file_acquired = True
+                        break
+                    self._release_local_maintenance(key, exclusive=exclusive)
+                    local_acquired = False
+                if timeout <= 0 or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+            try:
+                yield local_acquired and file_acquired
+            finally:
+                if file_acquired:
+                    _unlock_file(handle)
+                if local_acquired:
+                    self._release_local_maintenance(key, exclusive=exclusive)
+        finally:
+            handle.close()
+
+    @contextmanager
+    def maintenance_lock(
+        self, scope: str, *, exclusive: bool = False, timeout: float = 300.0
+    ) -> Generator[None, None, None]:
+        """Acquire a shared writer or exclusive maintenance advisory lock."""
+        with self._maintenance_lock_attempt(
+            scope, exclusive=exclusive, timeout=timeout
+        ) as acquired:
+            if not acquired:
+                msg = f"maintenance-{scope}"
+                raise self._lock_timeout(
+                    msg,
+                    self._locks_dir() / f".maintenance-{scope}.lock",
+                    timeout,
+                )
+            yield
+
+    @contextmanager
+    def try_maintenance_lock(self, scope: str) -> Generator[bool, None, None]:
+        """Try to acquire an exclusive maintenance advisory lock without waiting."""
+        with self._maintenance_lock_attempt(
+            scope, exclusive=True, timeout=0.0
+        ) as acquired:
+            yield acquired
+
+    def maintenance_lock_active(self, scope: str) -> bool:
+        """Return whether a writer currently holds a maintenance lock."""
+        path = self._locks_dir() / f".maintenance-{scope}.lock"
+        if not path.is_file():
+            return False
+        key = os.path.normcase(str(path.resolve()))
+        if not self._try_local_maintenance(key, exclusive=True):
+            return True
+        try:
+            try:
+                handle = path.open("r+b")
+            except OSError:
+                return False
+            try:
+                acquired = _try_file_lock(handle, exclusive=True)
+                if acquired:
+                    _unlock_file(handle)
+                return not acquired
+            finally:
+                handle.close()
+        finally:
+            self._release_local_maintenance(key, exclusive=True)
+
+    @contextmanager
+    def maintenance_locks(
+        self, *, timeout: float = 300.0
+    ) -> Generator[None, None, None]:
+        """Hold shared cache and scratch maintenance locks for a writer."""
+        with (
+            self.maintenance_lock("cache", timeout=timeout),
+            self.maintenance_lock("tmp", timeout=timeout),
+        ):
+            yield
 
     @contextmanager
     def try_lock(self, key: str) -> Generator[bool, None, None]:
@@ -1589,7 +1944,7 @@ class LocalDirectoryStore:
     ) -> Generator[None, None, None]:
         """Acquire an in-process and cross-process lock for one key."""
         _validate_name(key, kind="lock key")
-        self.ensure()
+        self._ensure_locks_layout()
         lock_dir = self._locks_dir() / f"{key}.lock"
         deadline = time.monotonic() + max(0.0, timeout)
         thread_lock = _thread_lock_for(lock_dir)

@@ -12,6 +12,7 @@ import shutil
 import stat
 import tarfile
 import tempfile
+from contextlib import nullcontext
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -946,32 +947,40 @@ def snapshot_workspace(  # noqa: C901, PLR0912
         if lease is None and _artifacts_ready():
             return _prepared_workspace(root, store, digest)
         with store.lock(f"source-{digest}"):
-            if _artifacts_ready():
-                if lease is not None:
-                    lease.add_source(digest)
-                return _prepared_workspace(root, store, digest)
-            if store.source_ready(digest):
-                store.remove_source(digest)
-            try:
-                destination = Path(store.source_dir(digest))
-                _materialize_source(destination, build)
-                store.mark_source_ready(digest)
-                if lease is not None:
-                    lease.add_source(digest)
-            except ProvisioningError:
-                _cleanup_failed_source(store, digest)
-                raise
-            except Exception as exc:
-                _cleanup_failed_source(store, digest)
-                msg = "PYTASK-WORKSPACE-205"
-                raise _workspace_error(
-                    msg,
-                    "Failed to materialize the workspace snapshot in the store.",
-                    remediation=(
-                        "Check artifact store permissions and free space, then retry."
-                    ),
-                    details=f"{type(exc).__name__}: {exc}",
-                ) from exc
+            maintenance_factory = getattr(store, "maintenance_locks", None)
+            maintenance = (
+                maintenance_factory()
+                if callable(maintenance_factory)
+                else nullcontext()
+            )
+            with maintenance:
+                if _artifacts_ready():
+                    if lease is not None:
+                        lease.add_source(digest)
+                    return _prepared_workspace(root, store, digest)
+                if store.source_ready(digest):
+                    store.remove_source(digest)
+                try:
+                    destination = Path(store.source_dir(digest))
+                    _materialize_source(destination, build)
+                    store.mark_source_ready(digest)
+                    if lease is not None:
+                        lease.add_source(digest)
+                except ProvisioningError:
+                    _cleanup_failed_source(store, digest)
+                    raise
+                except Exception as exc:
+                    _cleanup_failed_source(store, digest)
+                    msg = "PYTASK-WORKSPACE-205"
+                    raise _workspace_error(
+                        msg,
+                        "Failed to materialize the workspace snapshot in the store.",
+                        remediation=(
+                            "Check artifact store permissions and free space, "
+                            "then retry."
+                        ),
+                        details=f"{type(exc).__name__}: {exc}",
+                    ) from exc
         return _prepared_workspace(root, store, digest)
 
 

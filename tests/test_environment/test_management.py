@@ -260,7 +260,7 @@ def test_inventory_reports_all_store_sections_and_sizes(tmp_path):
     make_env(store, "envkey")
     snapshot = make_snapshot(store, tmp_path / "project")
     store.env_log("envkey").write_text("prepared\n", encoding="utf-8")
-    (store.root / "cache" / "uv").mkdir(parents=True)
+    (store.root / "cache" / "uv").mkdir(parents=True, exist_ok=True)
     (store.root / "cache" / "uv" / "blob").write_text("cache-data", encoding="utf-8")
     (store.tmp_dir / "scratch.tmp").write_text("temp", encoding="utf-8")
     lease = store.acquire_lease(kind="job", envs=("envkey",), heartbeat=False)
@@ -739,7 +739,7 @@ def test_clean_category_filters_and_size_policy(tmp_path):
     backdate(store.sources_dir / snapshot.digest / "manifest.json", old)
     store.env_log("orphan").write_text("log", encoding="utf-8")
     backdate(store.env_log("orphan"), old)
-    (store.root / "cache" / "uv").mkdir(parents=True)
+    (store.root / "cache" / "uv").mkdir(parents=True, exist_ok=True)
     (store.root / "cache" / "uv" / "blob").write_text("cache", encoding="utf-8")
     backdate_tree(store.root / "cache" / "uv", old)
     (store.tmp_dir / "scratch").write_text("tmp", encoding="utf-8")
@@ -866,6 +866,7 @@ def test_clean_reaps_stale_leases_locks_and_respects_pid_liveness(tmp_path):
     edit(live, pid=os.getpid(), host=host, updated=now - 100)
     edit(recent_dead, pid=999_999_999, host=host, updated=now, ttl=60.0)
     edit(remote, pid=999_999_999, host="elsewhere.invalid", updated=now - 100)
+    os.utime(remote.path, (now - 100, now - 100))
 
     infos = {info.token: info for info in store.list_leases(now=now)}
     assert infos[stale.token].stale
@@ -1509,7 +1510,7 @@ def test_clean_protects_cache_from_active_prepare_and_uses_max_mtime(
     store = LocalDirectoryStore(store_root)
     store.ensure()
     cache_dir = store.root / "cache" / "uv"
-    cache_dir.mkdir(parents=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
     (cache_dir / "blob").write_text("cached", encoding="utf-8")
     old = time.time() - 7200
     (cache_dir / "blob").write_text("cached", encoding="utf-8")
@@ -1561,7 +1562,7 @@ def test_clean_protects_cache_from_active_prepare_and_uses_max_mtime(
     )
 
     recent_dir = store.root / "cache" / "pixi"
-    recent_dir.mkdir(parents=True)
+    recent_dir.mkdir(parents=True, exist_ok=True)
     nested = recent_dir / "nested-file"
     nested.write_text("fresh", encoding="utf-8")
     backdate(recent_dir, old)
@@ -2233,3 +2234,491 @@ def test_inventory_entry_metadata_redacts_secrets(tmp_path):
     assert entry.metadata["environment"]["API_TOKEN"] == "***"
     assert "super-secret" not in repr(entry)
     assert "super-secret" not in repr(entry.metadata)
+
+
+def test_store_path_rejects_simulated_reparse_component(tmp_path, monkeypatch):
+    from pytask_parallel.environments import validation as validation_module
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(
+        validation_module,
+        "_is_link_like",
+        lambda path: Path(path).name == "linked",
+    )
+    with pytest.raises(ValueError, match="must not contain symlinks"):
+        validation_module.resolve_store_path("linked/store", project)
+
+
+def test_snapshot_integrity_rejects_unsupported_schema_types_and_links(
+    tmp_path, monkeypatch
+):
+    store = make_store(tmp_path)
+    project = tmp_path / "project"
+    snapshot = make_snapshot(store, project)
+    source_dir = store.sources_dir / snapshot.digest
+    manifest_path = source_dir / "manifest.json"
+    original = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    bad_schema = json.loads(json.dumps(original))
+    bad_schema["schema_version"] = 999
+    manifest_path.write_text(json.dumps(bad_schema), encoding="utf-8")
+    issues, _count, _size = management_module._verify_source_snapshot(
+        source_dir, snapshot.digest, verify_hashes=False
+    )
+    assert any("schema version" in issue for issue in issues)
+
+    bad_type = json.loads(json.dumps(original))
+    bad_type["entries"][0]["type"] = "fifo"
+    manifest_path.write_text(json.dumps(bad_type), encoding="utf-8")
+    issues, _count, _size = management_module._verify_source_snapshot(
+        source_dir, snapshot.digest, verify_hashes=False
+    )
+    assert any("unsupported snapshot entry type" in issue for issue in issues)
+    manifest_path.write_text(json.dumps(original), encoding="utf-8")
+
+    original_is_link = management_module._is_link_like
+    for relative, expected in (
+        ("manifest.json", "manifest is a symlink"),
+        ("snapshot.tar.gz", "archive is a symlink"),
+        ("tree", "tree is a symlink"),
+    ):
+        target = source_dir / relative
+        monkeypatch.setattr(
+            management_module,
+            "_is_link_like",
+            lambda path, target=target: Path(path) == target or original_is_link(path),
+        )
+        issues, _count, _size = management_module._verify_source_snapshot(
+            source_dir, snapshot.digest, verify_hashes=False
+        )
+        assert any(expected in issue for issue in issues)
+        monkeypatch.setattr(management_module, "_is_link_like", original_is_link)
+
+    extra_dir = source_dir / "tree" / "linked-dir"
+    extra_dir.mkdir()
+    (extra_dir / "nested.txt").write_text("nested", encoding="utf-8")
+    monkeypatch.setattr(
+        management_module,
+        "_is_link_like",
+        lambda path: Path(path) == extra_dir or original_is_link(path),
+    )
+    issues, _count, _size = management_module._verify_source_snapshot(
+        source_dir, snapshot.digest, verify_hashes=False
+    )
+    joined = "; ".join(issues)
+    assert "linked-dir" in joined
+    assert "linked-dir/nested.txt" not in joined
+
+
+def test_environment_artifact_links_and_marker_schema_are_rejected(
+    tmp_path, monkeypatch
+):
+    from pytask_parallel.environments import store as store_module
+
+    store = make_store(tmp_path)
+    make_env(store, "linked")
+    env_dir = store.env_dir("linked")
+    marker = env_dir / "complete"
+    original_stat_is_link = store_module._stat_is_link
+    monkeypatch.setattr(
+        store_module,
+        "_stat_is_link",
+        lambda info: (
+            (info.st_mode & 0o170000) == 0o100000 or original_stat_is_link(info)
+        ),
+    )
+    assert not store.env_ready("linked")
+    with pytest.raises(ProvisioningError, match="is a link"):
+        store.read_env_metadata("linked")
+    monkeypatch.setattr(store_module, "_stat_is_link", original_stat_is_link)
+
+    entry = management_module._inspect_environment_entry(
+        store, "linked", lease_env_tokens={}
+    )
+    assert entry.status == "ready"
+    marker.write_text(json.dumps({"key": "linked", "schema": 99}), encoding="utf-8")
+    entry = management_module._inspect_environment_entry(
+        store, "linked", lease_env_tokens={}
+    )
+    assert not entry.ready
+    assert entry.status == "partial"
+
+
+def test_prepare_cleanup_failure_preserves_original_provisioning_error(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    store_root = tmp_path / "store"
+
+    class LockedFailureProvider(FakeProvider):
+        def prepare(self, spec, target, *, key, store, log, **kwargs):
+            del spec, target, kwargs
+            env_root = store.env_dir(key) / "env"
+            env_root.mkdir(parents=True, exist_ok=True)
+            locked = env_root / "locked.txt"
+            locked.write_text("locked", encoding="utf-8")
+            self.locked = locked
+            msg = "original failure"
+            raise ProvisioningError(
+                "PYTASK-ENV-130",
+                msg,
+                phase="prepare",
+                log_path=log,
+            )
+
+    provider = LockedFailureProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    original_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self == getattr(provider, "locked", None):
+            msg = "locked file"
+            raise PermissionError(msg)
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    spec = EnvironmentSpec(
+        name="locked",
+        provider="uv",
+        root=project,
+        store=store_root,
+        lock_digest="lock",
+        manifest_digest="manifest",
+    )
+    manager = RuntimeManager()
+    try:
+        with pytest.raises(ProvisioningError) as excinfo:
+            manager.ensure_runtime(spec, WorkspaceSpec(root=project))
+    finally:
+        manager.close()
+    assert excinfo.value.code == "PYTASK-ENV-130"
+    assert "original failure" in str(excinfo.value)
+    log_text = next((store_root / "logs").glob("*.log")).read_text(encoding="utf-8")
+    assert "cleanup failed" in log_text
+    assert "locked file" in log_text
+    assert provider.locked.exists()
+
+
+def test_prepare_cleanup_failure_in_check_preserves_validation_error(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    store_root = tmp_path / "store"
+
+    class InvalidProvider(FakeProvider):
+        def prepare(self, spec, target, *, key, store, log, **kwargs):
+            del spec, target, kwargs
+            env_root = store.env_dir(key) / "env"
+            bin_dir = env_root / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            locked = env_root / "locked.txt"
+            locked.write_text("locked", encoding="utf-8")
+            self.locked = locked
+            return PreparedEnvironment(
+                key=key,
+                provider="uv",
+                root=env_root,
+                executable=bin_dir / "python",
+                launch_prefix=(str(bin_dir / "python"),),
+                path_prefixes=(bin_dir,),
+                source_roots=(".",),
+            )
+
+    provider = InvalidProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    original_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self == getattr(provider, "locked", None):
+            msg = "locked file"
+            raise PermissionError(msg)
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    spec = EnvironmentSpec(
+        name="invalid",
+        provider="uv",
+        root=project,
+        store=store_root,
+        lock_digest="lock",
+        manifest_digest="manifest",
+    )
+    manager = RuntimeManager()
+    try:
+        with pytest.raises(ProvisioningError) as excinfo:
+            manager.ensure_runtime(spec, WorkspaceSpec(root=project))
+    finally:
+        manager.close()
+    assert excinfo.value.code == "PYTASK-ENV-140"
+    assert "cleanup failed" in str(excinfo.value)
+    assert "locked file" in str(excinfo.value)
+
+
+def test_prepare_environments_propagates_ambiguous_lockfiles(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        "[tool.pytask.ini_options]\n", encoding="utf-8"
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (project / "pixi.lock").write_text("version = 7\n", encoding="utf-8")
+    with pytest.raises(ProvisioningError) as excinfo:
+        prepare_environments(project, dry_run=True)
+    assert excinfo.value.code == "PYTASK-ENV-101"
+    assert "both uv.lock and pixi.lock" in str(excinfo.value)
+
+    empty_project = tmp_path / "empty"
+    empty_project.mkdir()
+    (empty_project / "pyproject.toml").write_text(
+        "[tool.pytask.ini_options]\n", encoding="utf-8"
+    )
+    report = prepare_environments(empty_project, dry_run=True)
+    assert report.ok
+    assert report.entries == ()
+
+
+def test_clean_skips_cache_and_tmp_while_writer_maintenance_lock_held(tmp_path):
+    store = make_store(tmp_path)
+    old = time.time() - 7200
+    cache_dir = store.root / "cache" / "uv"
+    cache_blob = cache_dir / "blob"
+    cache_blob.write_text("cached", encoding="utf-8")
+    backdate(cache_blob, old)
+    backdate(cache_dir, old)
+    scratch = store.tmp_dir / "scratch.bin"
+    scratch.write_text("scratch", encoding="utf-8")
+    backdate(scratch, old)
+
+    with store.maintenance_locks():
+        dry = clean_store(
+            store,
+            all=True,
+            include_cache=True,
+            include_tmp=True,
+            recent_grace=0,
+            dry_run=True,
+        )
+        assert cache_blob.exists()
+        assert scratch.exists()
+        assert any(
+            entry.kind == "cache"
+            and entry.name == "cache/uv"
+            and entry.reason == "locked"
+            for entry in dry.skipped
+        )
+        report = clean_store(
+            store,
+            all=True,
+            include_cache=True,
+            include_tmp=True,
+            recent_grace=0,
+        )
+    assert cache_blob.exists()
+    assert scratch.exists()
+    assert any(
+        entry.kind == "cache" and entry.name == "cache/uv" and entry.reason == "locked"
+        for entry in report.skipped
+    )
+    assert any(
+        entry.kind == "temporary"
+        and entry.name == "scratch.bin"
+        and entry.reason == "locked"
+        for entry in report.skipped
+    )
+
+    cleaned = clean_store(
+        store,
+        all=True,
+        include_cache=True,
+        include_tmp=True,
+        recent_grace=0,
+    )
+    assert not cache_blob.exists()
+    assert not scratch.exists()
+    assert cleaned.ok
+    shutil.rmtree(store.root / "cache")
+    store.ensure()
+    assert (store.root / "cache" / "uv").is_dir()
+    assert (store.root / "cache" / "pixi").is_dir()
+
+
+def test_public_redaction_covers_repr_to_dict_quoted_values_and_new_patterns(
+    tmp_path, monkeypatch
+):
+    store = make_store(tmp_path)
+    lease = store.acquire_lease(
+        kind="job",
+        label="--password 'two words' https://u:p@example.test/x?api_key=q",
+        heartbeat=False,
+    )
+    try:
+        info = store.list_leases()[0]
+        payload = json.dumps(info.to_dict())
+        for secret in ("two words", "u:p", "api_key=q"):
+            assert secret not in payload
+    finally:
+        lease.release()
+
+    report = management_module.CleanReport(
+        root=tmp_path,
+        dry_run=False,
+        removed=(),
+        skipped=(),
+        freed_bytes=0,
+        remaining_bytes=0,
+        generated_at=0.0,
+        errors=("failed --password 'two words' DB_PASSWORD=hidden",),
+    )
+    assert "two words" not in json.dumps(report.to_dict())
+    assert "hidden" not in json.dumps(report.to_dict())
+
+    text = redact_text(
+        "failed --password 'two words' DB_PASSWORD='secret value' "
+        "PGPASSWORD=pg-secret MYSQL_PWD=mysql-secret API_PASSPHRASE=pass-secret "
+        "DB_CREDENTIALS=cred-secret https://u:p@example.test/x?token='my token'"
+    )
+    for secret in (
+        "two words",
+        "secret value",
+        "pg-secret",
+        "mysql-secret",
+        "pass-secret",
+        "cred-secret",
+        "u:p",
+        "my token",
+    ):
+        assert secret not in text
+    environment = redact_environment(
+        {
+            "PGPASSWORD": "a",
+            "MYSQL_PWD": "b",
+            "API_PASSPHRASE": "c",
+            "DB_CREDENTIALS": "d",
+        }
+    )
+    assert set(environment.values()) == {"***"}
+
+    project = tmp_path / "project"
+    write_uv_project(project)
+    provider = FakeProvider(
+        environment={
+            "VIRTUAL_ENV": "env",
+            "PGPASSWORD": "pg-secret",
+            "MYSQL_PWD": "mysql-secret",
+            "API_PASSPHRASE": "pass-secret",
+            "DB_CREDENTIALS": "cred-secret",
+        }
+    )
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    monkeypatch.setattr(management_module, "provider_for", lambda name: provider)
+    prepared = prepare_environments(project, ["demo"])
+    entry = prepared.entries[0]
+    for secret in ("pg-secret", "mysql-secret", "pass-secret", "cred-secret"):
+        assert secret not in repr(entry)
+        assert secret not in repr(entry.metadata)
+        assert secret not in json.dumps(entry.to_dict())
+        assert secret not in json.dumps(prepared.to_dict())
+
+
+def test_activation_and_probe_argv_redaction_is_stateful(tmp_path):
+    prepared = PreparedEnvironment(
+        key="key",
+        provider="existing",
+        root=tmp_path,
+        launch_prefix=("/usr/bin/python", "--password", "top secret"),
+        source_roots=(".",),
+    )
+    workspace = PreparedWorkspace(
+        digest="",
+        root=tmp_path,
+        source_map={str(tmp_path): str(tmp_path)},
+    )
+    summary, issues = management_module._activation_summary(prepared, workspace)
+    assert not issues
+    assert summary is not None
+    assert "top secret" not in json.dumps(summary)
+    assert summary["argv_prefix"][-1] == "***"
+
+    class ProbeRunner:
+        def run(self, argv, **kwargs):
+            del argv, kwargs
+            return CommandResult(0, "pytask-parallel-probe-ok")
+
+    probe = probe_environment(prepared, workspace, runner=ProbeRunner())
+    assert probe.ok
+    assert "top secret" not in json.dumps(probe.to_dict())
+
+
+def test_read_only_inspection_and_dry_runs_do_not_mutate_store(tmp_path):
+    project = tmp_path / "project"
+    write_uv_project(project)
+    config = load_environment_config(project)
+    store = LocalDirectoryStore(config.environments["demo"].store)
+    store.ensure()
+    make_env(store, "existing-key")
+
+    def tree_state(root: Path):
+        return {
+            str(path.relative_to(root)): (path.is_dir(), path.stat().st_size)
+            for path in sorted(root.rglob("*"))
+        }
+
+    before = tree_state(store.root)
+    list_inventory(store)
+    inspect_environment("existing-key", config)
+    prepare_environments(config, ["demo"], dry_run=True)
+    clean_store(store, dry_run=True)
+    clean_store(store, all=True, include_cache=True, dry_run=True)
+    assert tree_state(store.root) == before
+    assert not (store.locks_dir / ".guard").exists()
+
+
+def test_validation_requires_fixed_image_launch_prefix_shape(tmp_path):
+    env_dir = tmp_path / "envs" / "key"
+    env_dir.mkdir(parents=True)
+    image = env_dir / "image.sif"
+    image.write_text("image", encoding="utf-8")
+    prepared = PreparedEnvironment(
+        key="key",
+        provider="image",
+        root=image,
+        launch_prefix=("apptainer", "exec", str(image), "python"),
+        source_roots=(),
+    )
+    assert (
+        management_module.validate_prepared_environment(prepared, env_dir.parent) == []
+    )
+    cases = [
+        (
+            ("apptainer", "exec", str(image)),
+            "must be '<runtime> exec <image> python'",
+        ),
+        (("apptainer", "run", str(image), "python"), "action must be 'exec'"),
+        (
+            ("apptainer", "exec", str(env_dir / "other.sif"), "python"),
+            "resolve to the prepared root",
+        ),
+        (("apptainer", "exec", str(image), "bash"), "invoke 'python'"),
+    ]
+    for prefix, expected in cases:
+        issues = management_module.validate_prepared_environment(
+            replace(prepared, launch_prefix=prefix), env_dir.parent
+        )
+        assert any(expected in issue for issue in issues)
+
+
+def test_replace_spec_store_is_exported_from_public_environments_package(tmp_path):
+    from pytask_parallel import environments
+    from pytask_parallel.environments.management import replace_spec_store
+
+    assert environments.replace_spec_store is replace_spec_store
+    assert "replace_spec_store" in environments.__all__
+    spec = EnvironmentSpec(name="demo", provider="uv", root=tmp_path)
+    override = tmp_path / "override"
+    replaced = environments.replace_spec_store(spec, override)
+    assert replaced.store == override
+    assert replaced.name == spec.name
+    assert replaced.provider == spec.provider

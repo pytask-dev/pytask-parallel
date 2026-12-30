@@ -201,6 +201,14 @@ def _combined_inventory(
         "tmp": [
             entry.to_dict() for inventory in inventories for entry in inventory.tmp
         ],
+        "lease_tombstones": [
+            str(path)
+            for inventory in inventories
+            for path in inventory.lease_tombstones
+        ],
+        "lock_tombstones": [
+            str(path) for inventory in inventories for path in inventory.lock_tombstones
+        ],
         "stores": [inventory.to_dict() for inventory in inventories],
     }
 

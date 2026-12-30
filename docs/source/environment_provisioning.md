@@ -234,14 +234,20 @@ pytask env clean [--dry-run] [--older-than 7d] [--max-size 10G] [--all] [--json]
   providers. `--store` restricts store checks and worker checks to the given store.
 - `clean` removes garbage and unreferenced cached data safely. With no policy flags it
   removes partial/corrupt environments and snapshots, temporary scratch entries, stale
-  locks/leases, abandoned lease tombstones and old orphaned logs, while keeping ready
-  environments and snapshots. `--older-than` selects old complete entries, `--all`
-  selects all unreferenced complete entries, and `--max-size`/`--target-size` evicts the
-  oldest eligible entries until the store fits the byte budget. Category flags
-  (`--envs`, `--sources`, `--logs`, `--cache`, `--tmp` and their `--no-*` forms)
-  individually enable or disable categories without changing other defaults. `--dry-run`
-  performs the exact same selection without deleting anything. `--recent-grace` adjusts
-  the age window that protects recently active entries.
+  locks/leases, abandoned lease/lock tombstones and old orphaned logs, while keeping
+  ready environments and snapshots. Partial/corrupt entries and temporary scratch
+  entries are removed whenever their category is enabled unless they are locked or
+  leased (or changed during cleanup); the recent-grace window does not protect them.
+  Complete environments, snapshots, caches and logs are only removed by
+  `--older-than`, `--all` or `--max-size`/`--target-size`, and are always grace-protected
+  within `--recent-grace`. `--older-than` selects old complete entries, `--all` selects
+  all unreferenced complete entries outside the grace window, and
+  `--max-size`/`--target-size` evicts the oldest eligible entries until the store fits
+  the byte budget. Category flags (`--envs`, `--sources`, `--logs`, `--cache`, `--tmp`
+  and their `--no-*` forms) individually enable or disable categories without changing
+  other defaults. `--dry-run` performs the exact same selection without deleting
+  anything. `--recent-grace` adjusts the age window that protects recently active
+  complete entries.
 
 `list`, `inspect` and `doctor` (and `prepare`/`clean`) support `--json` for scripting.
 Exit code `0` means success (including a successful dry run and a healthy doctor), `1`
@@ -254,21 +260,27 @@ Every process that prepares or uses a store holds a lease file in `leases/` with
 heartbeat and the protected environment keys and source digests; `RuntimeManager` renews
 the lease while a build is alive and releases it on `close()`. Queued jobs can pin the
 same resources through `RuntimeHandle.pin()` or `RuntimeManager.acquire_lease()`.
-Preparation and snapshot creation hold per-item `env-<key>` / `source-<digest>` locks.
-Lease reads, writes, ownership-checked updates, releases and stale reaping are
-serialized under the store guard so concurrent refreshes cannot resurrect or remove
-another owner's record. Cleanup takes an exclusive store cleanup lock, reaps leases only
-after their TTL expires (using same-host PID liveness plus process-start tokens to
-detect PID reuse), and then re-checks leases, locks and each candidate under a
-non-blocking per-item lock. A candidate whose status, size or modification time changed
-between scanning and locking is skipped as recently recreated; locked, leased, recently
-active or currently referenced entries are never removed. Stale lease/lock reaping
-failures are reported as still active rather than removed. Cleanup only deletes paths
-inside the store layout; direct symlinks under `envs/` or `sources/` and entries with
-invalid names are rejected or skipped. Temporary scratch cleanup and tool-cache cleanup
-are skipped while active leases or preparation locks exist; cache recency uses the
-newest modification time in the cache tree. Stale locks and leases are removed only
-after their age thresholds, and entries whose owner PID and start token match a live
+Preparation and snapshot creation hold per-item `env-<key>` / `source-<digest>` locks and
+shared cache/scratch maintenance locks; cache and temporary deletion takes the matching
+exclusive maintenance lock under the per-item lock. Lease reads, writes,
+ownership-checked updates, releases and stale reaping are serialized under the store
+guard so concurrent refreshes cannot resurrect or remove another owner's record.
+Remote lease staleness uses the lease file's filesystem modification time rather than
+the remote owner's wall clock. Cleanup takes an exclusive store cleanup lock, reaps
+leases only after their TTL expires (using same-host PID liveness plus process-start
+tokens to detect PID reuse when available, otherwise falling back to heartbeat/TTL),
+and then re-checks leases, locks and each candidate under a non-blocking per-item lock.
+A candidate whose status, size or modification time changed between scanning and
+locking is skipped as recently recreated; locked, leased, recently active or currently
+referenced entries are never removed. Stale lease/lock reaping failures are reported as
+still active or failed rather than removed, and abandoned `.stale-*` and `.released-*`
+tombstones are swept under the store guard. Cleanup only deletes paths inside the store
+layout; direct symlinks, junctions or reparse points under `envs/`, `sources/`, snapshot
+trees or lock/lease metadata are rejected or skipped, and entries with invalid names
+are rejected or skipped. Temporary scratch cleanup and tool-cache cleanup are skipped
+while active leases or maintenance locks exist; cache recency uses the newest
+modification time in the cache tree. Stale locks and leases are removed only after
+their age thresholds, and entries whose owner PID and start token match a live
 same-host process remain protected. Cleanup cannot make an environment or snapshot
 referenced by a future job safe after it has already been deleted, so jobs must acquire
 their lease before cleanup can run; the TTL/recent-activity window is not a substitute

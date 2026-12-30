@@ -133,10 +133,13 @@ def test_cancel(tmp_path):
 @pytest.mark.parametrize("state", [None, "COMPLETED"])
 def test_delayed_result(tmp_path, state, monkeypatch):
     job = SlurmJob(Mock(), 3, tmp_path)
-    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[1, 4, 7]))
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     job.update(state, 5)
+    clock[0] = 4.0
     job.update(state, 5)
     assert not job.done()
+    clock[0] = 7.0
     job.update(state, 5)
     error = RuntimeError if state else ExecutionStateUnknownError
     with pytest.raises(error, match="without a result"):

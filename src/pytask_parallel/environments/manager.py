@@ -362,7 +362,7 @@ class RuntimeManager:
             return detail
         return None
 
-    def _prepare_environment(  # noqa: C901, PLR0913, PLR0917
+    def _prepare_environment(  # noqa: C901, PLR0913
         self,
         provider: Any,  # noqa: ANN401
         spec: EnvironmentSpec,

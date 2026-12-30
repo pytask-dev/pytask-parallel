@@ -74,9 +74,6 @@ class FakeProvider:
             "target": target.to_dict(),
         }
 
-    def validate(self, spec, target, *, project_root, runner, log):
-        self.calls.append({"action": "validate"})
-
     def prepare(
         self,
         spec,
@@ -85,7 +82,6 @@ class FakeProvider:
         key,
         store,
         project_root,
-        source_root=None,
         runner,
         cancel,
         log,
@@ -141,7 +137,6 @@ class CancellingProvider(FakeProvider):
         key,
         store,
         project_root,
-        source_root=None,
         runner,
         cancel,
         log,

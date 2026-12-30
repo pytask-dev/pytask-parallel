@@ -213,10 +213,10 @@ pytask env clean [--dry-run] [--older-than 7d] [--max-size 10G] [--all] [--json]
 - `prepare` resolves configured environment names, targets, keys, stores and paths.
   `--dry-run` only computes the plan: it invokes no subprocess, package manager, network
   request or installation, and does not create the store. Real preparation reuses the
-  runtime manager, key locks and caching; failures remove partial
-  environment directories while retaining logs and error details. `--store` overrides
-  the store for every selected environment, including `auto`; JSON metadata and error
-  output are redacted like `inspect`.
+  runtime manager, key locks and caching; failures remove partial environment
+  directories while retaining logs and error details. `--store` overrides the store for
+  every selected environment, including `auto`; JSON metadata and error output are
+  redacted like `inspect`.
 - `inspect` accepts a configured environment name, a stored environment key or a source
   snapshot digest (optionally prefixed with `env:` or `source:`). It reports metadata,
   provider, selection, key inputs, paths, readiness/corruption issues, cache-hit state,

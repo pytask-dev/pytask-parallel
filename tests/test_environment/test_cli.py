@@ -85,9 +85,6 @@ class CliFakeProvider:
             "target": target.to_dict(),
         }
 
-    def validate(self, spec, target, *, project_root, runner, log):
-        del spec, target, project_root, runner, log
-
     def prepare(
         self,
         spec,
@@ -96,12 +93,11 @@ class CliFakeProvider:
         key,
         store,
         project_root,
-        source_root=None,
         runner,
         cancel,
         log,
     ):
-        del spec, target, source_root, runner, cancel
+        del spec, target, runner, cancel
         self.prepare_calls += 1
         if self.fail:
             from pytask_parallel.environments.errors import ProvisioningError

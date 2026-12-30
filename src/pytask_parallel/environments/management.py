@@ -182,7 +182,6 @@ def _resolve_auto_spec(
         store=store_root
         if store_root is not None
         else project_root / ".pytask" / "store",
-        lock_drift="error",
         target=None,
     )
     return resolve_environment(context, provider="auto")
@@ -1469,7 +1468,6 @@ def replace_spec_store(spec: EnvironmentSpec, store: Path) -> EnvironmentSpec:
         selection=spec.selection,
         python=spec.python,
         store=store,
-        lock_drift=spec.lock_drift,
         target=spec.target,
         source_roots=spec.source_roots,
         lock_digest=spec.lock_digest,

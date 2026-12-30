@@ -6,6 +6,9 @@ on:
     - '**'
     paths:
     - 'infrastructure/**'
+    - 'src/pytask_parallel/environments/**'
+    - 'tests/test_environment/test_image_live.py'
+    - 'tests/fixtures/apptainer/**'
     - 'tests/test_infrastructure/**'
     - 'tests/test_slurm_live.py'
     - 'tests/test_slurm_basic_live.py'
@@ -16,6 +19,9 @@ on:
     - main
     paths:
     - 'infrastructure/**'
+    - 'src/pytask_parallel/environments/**'
+    - 'tests/test_environment/test_image_live.py'
+    - 'tests/fixtures/apptainer/**'
     - 'tests/test_infrastructure/**'
     - 'tests/test_slurm_live.py'
     - 'tests/test_slurm_basic_live.py'
@@ -133,3 +139,70 @@ jobs:
         timeout-minutes: 5
         run: >-
           uv run --no-project python infrastructure/slurm/manage.py cleanup
+
+  apptainer-live:
+    name: Apptainer image live tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for Apptainer live tests
+        id: check
+        run: |
+          if [ -f tests/test_environment/test_image_live.py ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "No Apptainer live tests on this branch; skipping."
+          fi
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: steps.check.outputs.available == 'true'
+        with:
+          enable-cache: true
+          python-version: '3.12'
+
+      - uses: eWaterCycle/setup-apptainer@95b5c781df5f72fd2271cc3cff06904a09d2a087 # v3.0.0
+        if: steps.check.outputs.available == 'true'
+        with:
+          apptainer-version: '1.5.4'
+          cache: true
+
+      - name: Verify Apptainer
+        if: steps.check.outputs.available == 'true'
+        run: apptainer --version
+
+      - name: Build test image
+        if: steps.check.outputs.available == 'true'
+        timeout-minutes: 10
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: '0.0.0'
+        run: |
+          set -euo pipefail
+          rm -rf tests/fixtures/apptainer/dist
+          uv build --wheel --out-dir tests/fixtures/apptainer/dist
+          docker build \
+            --file tests/fixtures/apptainer/Dockerfile \
+            --tag pytask-apptainer-test:local \
+            tests/fixtures/apptainer
+          docker save pytask-apptainer-test:local \
+            --output "$RUNNER_TEMP/pytask-apptainer-test.tar"
+          apptainer build --force \
+            "$RUNNER_TEMP/pytask-apptainer-test.sif" \
+            "docker-archive:$RUNNER_TEMP/pytask-apptainer-test.tar"
+
+      - name: Run Apptainer live tests
+        if: steps.check.outputs.available == 'true'
+        timeout-minutes: 8
+        env:
+          PYTASK_LIVE_APPTAINER: '1'
+          PYTASK_LIVE_APPTAINER_IMAGE: ${{ runner.temp }}/pytask-apptainer-test.sif
+        run: >-
+          uv run --group test pytest -q tests/test_environment/test_image_live.py
+          -m live -p no:cacheprovider

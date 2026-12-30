@@ -286,5 +286,13 @@ Feature-specific live tests in owning PRs should:
   artifact. The job has a 30-minute overall timeout; no global Docker prune is
   performed.
 
+The workflow also defines a separate `apptainer-live` job on `ubuntu-24.04`. It installs
+a pinned Apptainer release with `eWaterCycle/setup-apptainer` (pinned by commit), builds
+a small Python test image containing `pytask` and `pytask-parallel`, converts it to a
+local SIF archive, and runs `tests/test_environment/test_image_live.py` with
+`PYTASK_LIVE_APPTAINER=1`. The job skips cleanly on branches without the Apptainer live
+test file. It stays separate from the Slurm Compose fixture because Apptainer requires
+user namespaces in the runner rather than a container-in-container setup.
+
 The workflow runs the default unit suite separately; existing feature test suites remain
 unchanged when live environment variables are absent.

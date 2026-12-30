@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -19,6 +19,9 @@ from pytask_parallel.environments.types import ResolveContext
 from pytask_parallel.environments.types import Selection
 from pytask_parallel.environments.types import WorkspaceSpec
 from pytask_parallel.environments.types import local_target_platform
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _enabled(variable: str, tool: str) -> None:

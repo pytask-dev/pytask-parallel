@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -454,6 +455,21 @@ def _process_start_token(pid: int) -> str | None:  # noqa: PLR0911
         if len(fields) <= 19:  # noqa: PLR2004
             return None
         return f"linux:{fields[19]}"
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(  # noqa: S603
+                ["/bin/ps", "-p", str(pid), "-o", "lstart="],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        token = result.stdout.strip()
+        return f"darwin:{token}" if token else None
     return None
 
 

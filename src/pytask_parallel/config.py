@@ -93,7 +93,8 @@ N_WORKERS_KEY = Option[int | str | None](
     commands=("build",),
     aliases=("n_workers",),
     cli=CliOption(
-        ("-n", "--n-workers"),
+        "-n",
+        "--n-workers",
         metavar="[INTEGER|auto]",
         type=click.STRING,
     ),
@@ -106,7 +107,7 @@ BACKEND_KEY = Option[ParallelBackend | str | None](
     help="Parallel backend. Enable experimental execution for asyncio.",
     commands=("build",),
     aliases=("parallel_backend",),
-    cli=CliOption(("--parallel-backend",), type=_BackendChoice(ParallelBackend)),
+    cli=CliOption("--parallel-backend", type=_BackendChoice(ParallelBackend)),
 )
 
 

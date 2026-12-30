@@ -9,6 +9,7 @@ from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.runner import redact_text
 from pytask_parallel.environments.types import EnvironmentSpec
 from pytask_parallel.environments.types import ProviderName
+from pytask_parallel.environments.types import local_target_platform
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Provider",
-    "append_log",
+    "ensure_host_target",
     "failure_details",
     "is_missing_tool_result",
     "missing_tool_error",
@@ -75,17 +76,40 @@ def spec_from_context(
     )
 
 
-def append_log(log: Path, text: str) -> None:
-    """Append a redacted diagnostic note to a provisioning log."""
-    safe_text = redact_text(text)
-    try:
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as stream:
-            stream.write(safe_text)
-            if safe_text and not safe_text.endswith("\n"):
-                stream.write("\n")
-    except OSError:
-        return
+def ensure_host_target(spec: EnvironmentSpec, target: TargetPlatform) -> None:
+    """Reject a target that cannot be prepared on the current host."""
+    local = local_target_platform(spec.python)
+    mismatches = []
+    if target.os.lower() != local.os.lower():
+        mismatches.append(f"os {target.os!r} != {local.os!r}")
+    if target.arch.lower() != local.arch.lower():
+        mismatches.append(f"arch {target.arch!r} != {local.arch!r}")
+    if target.libc and local.libc and target.libc != local.libc:
+        mismatches.append(f"libc {target.libc!r} != {local.libc!r}")
+    if (
+        target.python_implementation
+        and target.python_implementation.lower() != local.python_implementation.lower()
+    ):
+        mismatches.append(
+            f"python_implementation {target.python_implementation!r} "
+            f"!= {local.python_implementation!r}"
+        )
+    if mismatches:
+        msg = (
+            "The configured target platform differs from the prepare host ("
+            + ", ".join(mismatches)
+            + "). Environment preparation currently runs on the prepare host."
+        )
+        msg_0 = "PYTASK-ENV-120"
+        raise ProvisioningError(
+            msg_0,
+            msg,
+            phase="detect",
+            remediation=(
+                "Prepare on a host matching the target, use a prebuilt image, or "
+                "set target = 'auto'."
+            ),
+        )
 
 
 def failure_details(result: CommandResult, lines: int = 20) -> str:

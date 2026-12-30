@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from pytask_parallel.environments.activation import environment_python
 from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.providers.base import ensure_host_target
 from pytask_parallel.environments.providers.base import failure_details
 from pytask_parallel.environments.providers.base import is_missing_tool_result
 from pytask_parallel.environments.providers.base import missing_tool_error
@@ -112,6 +113,7 @@ class UvProvider:
         cancel: Event,
     ) -> PreparedEnvironment:
         """Sync a locked uv environment into the build directory."""
+        ensure_host_target(spec, target)
         env_root = build_dir / "env"
         env_root.parent.mkdir(parents=True, exist_ok=True)
         argv = [
@@ -119,8 +121,6 @@ class UvProvider:
             "sync",
             "--locked",
             "--no-install-project",
-            "--no-install-workspace",
-            "--no-install-local",
             *_selection_args(spec.selection),
         ]
         python = spec.python or (target.python_version or None)

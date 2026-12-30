@@ -31,7 +31,6 @@ class FakeStore:
         self.root = root
         self.ready_calls = 0
         self.lock_keys: list[str] = []
-        self.mark_calls: list[str] = []
         self.removed: list[str] = []
         self._lock = threading.Lock()
 
@@ -137,7 +136,6 @@ def test_sync_off_returns_empty_without_touching_store(tmp_path):
     assert dict(result.source_map) == {}
     assert store.ready_calls == 0
     assert store.lock_keys == []
-    assert store.mark_calls == []
     assert not (tmp_path / "store").exists()
 
 
@@ -506,6 +504,25 @@ def test_failed_materialization_cleans_up_source(tmp_path, monkeypatch):
     assert not (store.root / "sources" / digest).exists()
 
 
+def test_failed_archive_copy_leaves_no_ready_snapshot(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    write(root / "a.txt", "hello")
+    store = FakeStore(tmp_path / "store")
+
+    def fail_copy(*args, **kwargs):
+        del args, kwargs
+        msg = "disk full"
+        raise OSError(msg)
+
+    monkeypatch.setattr(workspace.shutil, "copyfile", fail_copy)
+    with pytest.raises(ProvisioningError) as exc_info:
+        snapshot_workspace(make_spec(root), store)
+    assert exc_info.value.code == "PYTASK-WORKSPACE-205"
+    assert store.ready == set()
+    sources = store.root / "sources"
+    assert not sources.exists() or not any(sources.iterdir())
+
+
 def test_changed_during_read_retries_once_then_errors(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     write(root / "a.txt", "hello")
@@ -534,7 +551,6 @@ def test_changed_during_read_retries_once_then_errors(tmp_path, monkeypatch):
     assert "a.txt" in (error.details or "")
     assert calls == ["a.txt", "a.txt"]
     assert store.ready == set()
-    assert store.mark_calls == []
 
 
 def test_changed_during_read_succeeds_on_retry(tmp_path, monkeypatch):

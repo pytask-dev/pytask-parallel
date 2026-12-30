@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
-import sys
 import tempfile
 import threading
 import time
@@ -301,8 +301,11 @@ def _try_lock_file(handle: Any) -> bool:  # noqa: ANN401
             import fcntl  # noqa: PLC0415
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
+    except OSError as error:
+        contention = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
+        if error.errno in contention:
+            return False
+        raise
     return True
 
 
@@ -450,11 +453,18 @@ class LocalDirectoryStore:
         """Remove an extracted source snapshot if it exists."""
         remove_tree(self.source_dir(digest))
 
-    def new_build_dir(self, *, prefix: str = "build-") -> Path:
+    def new_build_dir(self, *, prefix: str = "build-", name: str | None = None) -> Path:
         """Create a fresh private build directory owned by one build."""
         self.ensure()
         builds = self._builds_dir()
-        path = Path(tempfile.mkdtemp(prefix=prefix, dir=builds))
+        if name is not None:
+            _validate_name(name, kind="build directory")
+            path = builds / name
+            raise_if_link(path, kind="build directory")
+            remove_tree(path)
+            path.mkdir(mode=0o700)
+        else:
+            path = Path(tempfile.mkdtemp(prefix=prefix, dir=builds))
         if os.name == "posix":
             with suppress(OSError):
                 path.chmod(0o700)
@@ -482,13 +492,23 @@ class LocalDirectoryStore:
         if not acquired:
             self._lock_timeout(key, lock_path, timeout)
         try:
-            with lock_path.open("a+b") as handle:
+            try:
+                handle = lock_path.open("a+b")
+            except OSError as error:
+                self._lock_error(key, lock_path, error)
+            with handle:
                 if os.name == "nt":
                     handle.seek(0, os.SEEK_END)
                     if handle.tell() == 0:
                         handle.write(b"\0")
                         handle.flush()
-                while not _try_lock_file(handle):
+                while True:
+                    try:
+                        acquired = _try_lock_file(handle)
+                    except OSError as error:
+                        self._lock_error(key, lock_path, error)
+                    if acquired:
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         self._lock_timeout(key, lock_path, timeout)
@@ -499,6 +519,19 @@ class LocalDirectoryStore:
                     _unlock_file(handle)
         finally:
             thread_lock.release()
+
+    @staticmethod
+    def _lock_error(key: str, lock_path: Path, error: OSError) -> None:
+        msg = "PYTASK-STORE-303"
+        raise ProvisioningError(
+            msg,
+            f"Cannot lock {key!r} at {lock_path}: {error}",
+            phase="store",
+            remediation=(
+                "Use a store on a filesystem that supports advisory file locks "
+                "and check permissions."
+            ),
+        ) from error
 
     @staticmethod
     def _lock_timeout(key: str, lock_path: Path, timeout: float) -> None:
@@ -535,51 +568,3 @@ def raise_if_link(path: Path, *, kind: str) -> None:
             phase="store",
             remediation="Remove the link and let pytask recreate the store entry.",
         )
-
-
-def process_is_alive(pid: int) -> bool:  # noqa: PLR0911
-    """Return whether a process id is alive on the current host."""
-    if pid <= 0:
-        return False
-    if sys.platform == "win32":
-        import ctypes  # noqa: PLC0415
-        from ctypes import wintypes  # noqa: PLC0415
-
-        process_query_limited_information = 0x1000
-        error_access_denied = 5
-        still_active = 259
-        win_dll = getattr(ctypes, "WinDLL", None)
-        if win_dll is None:
-            return False
-        kernel32 = win_dll("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.GetExitCodeProcess.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        inherit_handle = False
-        handle = kernel32.OpenProcess(
-            process_query_limited_information, inherit_handle, pid
-        )
-        if not handle:
-            return ctypes.get_last_error() == error_access_denied
-        try:
-            exit_code = wintypes.DWORD()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return True
-            return exit_code.value == still_active
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except (OSError, OverflowError):
-        return False
-    return True

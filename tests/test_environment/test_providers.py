@@ -145,7 +145,9 @@ def write_pixi_project(
         (root / "pixi.lock").write_text(lock, encoding="utf-8")
 
 
-def _shell_hook_output(env_root: Path) -> str:
+def _shell_hook_output(
+    env_root: Path, *, activation_scripts: tuple[str, ...] = ()
+) -> str:
     bin_dir = env_root / ("Scripts" if IS_WINDOWS else "bin")
     path_value = os.pathsep.join(
         [str(env_root), str(bin_dir), str(Path("/outside/bin"))]
@@ -158,7 +160,7 @@ def _shell_hook_output(env_root: Path) -> str:
                 "CUSTOM_FLAG": "enabled",
                 "PIXI_PROJECT_ROOT": "/host/project",
             },
-            "activation_scripts": ["ignored.sh"],
+            "activation_scripts": list(activation_scripts),
         }
     )
 
@@ -468,8 +470,6 @@ def test_uv_prepare_runs_locked_sync_in_isolated_build_dir(tmp_path: Path) -> No
         "sync",
         "--locked",
         "--no-install-project",
-        "--no-install-workspace",
-        "--no-install-local",
         "--group",
         "test",
         "--extra",
@@ -524,7 +524,7 @@ def test_uv_selection_flags(
         cancel=threading.Event(),
     )
     argv = runner.calls[0]["argv"]
-    start = argv.index("--no-install-local") + 1
+    start = argv.index("--no-install-project") + 1
     assert argv[start:] == expected_flags
 
 
@@ -695,6 +695,65 @@ def test_pixi_prepare_copies_context_and_reads_shell_hook(tmp_path: Path) -> Non
         "CUSTOM_FLAG": "enabled",
     }
     assert prepared.source_roots == spec.source_roots
+
+
+def test_pixi_prepare_rejects_activation_scripts(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write_pixi_project(project, manifest=MINIMAL_PIXI_MANIFEST)
+    build_dir = tmp_path / "build"
+    env_root = build_dir / "project" / ".pixi" / "envs" / "default"
+    runner = FakeRunner(
+        results=[
+            CommandResult(0, ""),
+            CommandResult(
+                0, _shell_hook_output(env_root, activation_scripts=("setup.sh",))
+            ),
+        ]
+    )
+    spec = EnvironmentSpec(
+        name="demo", provider="pixi", root=project, store=tmp_path / "store"
+    )
+    with pytest.raises(ProvisioningError) as exc_info:
+        PixiProvider().prepare(
+            spec,
+            local_target_platform(),
+            key="key",
+            build_dir=build_dir,
+            project_root=project,
+            runner=runner,
+            cancel=threading.Event(),
+        )
+    assert exc_info.value.code == "PYTASK-ENV-104"
+    assert "activation scripts" in exc_info.value.message.casefold()
+
+
+def test_uv_and_pixi_reject_non_host_target(tmp_path: Path) -> None:
+    uv_project = tmp_path / "uv-project"
+    write_uv_project(uv_project, pyproject=MINIMAL_UV_PROJECT, lock=MINIMAL_UV_LOCK)
+    uv_spec = EnvironmentSpec(
+        name="uv", provider="uv", root=uv_project, store=tmp_path / "store"
+    )
+    pixi_project = tmp_path / "pixi-project"
+    write_pixi_project(pixi_project, manifest=MINIMAL_PIXI_MANIFEST)
+    pixi_spec = EnvironmentSpec(
+        name="pixi", provider="pixi", root=pixi_project, store=tmp_path / "store"
+    )
+    local = local_target_platform()
+    remote = replace(local, os="plan9" if local.os != "plan9" else "linux")
+    for provider, spec in ((UvProvider(), uv_spec), (PixiProvider(), pixi_spec)):
+        runner = FakeRunner()
+        with pytest.raises(ProvisioningError) as exc_info:
+            provider.prepare(
+                spec,
+                remote,
+                key="key",
+                build_dir=tmp_path / f"{spec.provider}-build",
+                project_root=spec.root,
+                runner=runner,
+                cancel=threading.Event(),
+            )
+        assert exc_info.value.code == "PYTASK-ENV-120"
+        assert runner.calls == []
 
 
 def test_pixi_prepare_pyproject_manifest_and_fallback_prefix(

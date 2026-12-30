@@ -25,7 +25,6 @@ class FakeProvider:
         *,
         fail: Exception | None = None,
         delay: float = 0.0,
-        fail_on_remove: bool = False,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.fail = fail
@@ -341,6 +340,140 @@ def test_close_waits_for_in_flight_prepare(
     assert errors == []
     assert not closer.is_alive()
     assert not provider.calls[0]["build_dir"].exists()
+
+
+def test_close_cancels_in_flight_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    store_root = tmp_path / "store"
+    started = threading.Event()
+
+    class CancellingProvider(FakeProvider):
+        def prepare(self, spec, target, *, cancel, **kwargs):
+            del spec, target, kwargs
+            started.set()
+            while not cancel.is_set():
+                time.sleep(0.01)
+            msg = "PYTASK-ENV-131"
+            raise ProvisioningError(msg, "cancelled", phase="prepare")
+
+    provider = CancellingProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    errors: list[BaseException] = []
+
+    def prepare() -> None:
+        try:
+            manager.ensure_runtime(
+                make_spec(project, store_root), WorkspaceSpec(root=project)
+            )
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    thread = threading.Thread(target=prepare)
+    thread.start()
+    assert started.wait(timeout=5)
+    begin = time.monotonic()
+    manager.close()
+    elapsed = time.monotonic() - begin
+    thread.join(timeout=5)
+    assert elapsed < 3
+    assert len(errors) == 1
+    assert isinstance(errors[0], ProvisioningError)
+    assert not list((store_root / "builds").iterdir())
+
+
+def test_close_times_out_and_retains_build_dir_for_stuck_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    store_root = tmp_path / "store"
+    started = threading.Event()
+    release = threading.Event()
+
+    class StuckProvider(FakeProvider):
+        def prepare(self, spec, target, **kwargs):
+            del spec, target, kwargs
+            started.set()
+            release.wait(timeout=30)
+            msg = "PYTASK-ENV-131"
+            raise ProvisioningError(msg, "cancelled", phase="prepare")
+
+    provider = StuckProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    errors: list[BaseException] = []
+
+    def prepare() -> None:
+        try:
+            manager.ensure_runtime(
+                make_spec(project, store_root), WorkspaceSpec(root=project)
+            )
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    thread = threading.Thread(target=prepare)
+    thread.start()
+    try:
+        assert started.wait(timeout=5)
+        begin = time.monotonic()
+        with pytest.raises(ProvisioningError) as exc_info:
+            manager.close(timeout=0.2)
+        assert time.monotonic() - begin < 3
+        assert exc_info.value.code == "PYTASK-STORE-304"
+        assert list((store_root / "builds").iterdir())
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert len(errors) == 1
+
+
+def test_build_directory_creation_failure_is_structured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: FakeProvider())
+
+    def fail_build_dir(*_args, **_kwargs):
+        msg = "disk full"
+        raise OSError(msg)
+
+    monkeypatch.setattr(
+        manager_module.LocalDirectoryStore, "new_build_dir", fail_build_dir
+    )
+    manager = RuntimeManager()
+    with pytest.raises(ProvisioningError) as exc_info:
+        manager.ensure_runtime(
+            make_spec(project, tmp_path / "store"), WorkspaceSpec(root=project)
+        )
+    assert exc_info.value.code == "PYTASK-STORE-300"
+    assert "disk full" in exc_info.value.message
+    manager.close()
+
+
+def test_close_reports_cleanup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    manager.ensure_runtime(
+        make_spec(project, tmp_path / "store"), WorkspaceSpec(root=project)
+    )
+
+    def fail_remove(*_args, **_kwargs):
+        msg = "locked directory"
+        raise OSError(msg)
+
+    monkeypatch.setattr(
+        manager_module.LocalDirectoryStore, "remove_build_dir", fail_remove
+    )
+    with pytest.raises(ProvisioningError) as exc_info:
+        manager.close()
+    assert exc_info.value.code == "PYTASK-STORE-305"
+    assert "locked directory" in (exc_info.value.details or "")
 
 
 def test_closed_manager_rejects_new_work(tmp_path: Path) -> None:

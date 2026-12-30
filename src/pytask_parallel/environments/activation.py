@@ -12,6 +12,7 @@ from pytask_parallel.environments.types import Activation
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from pytask_parallel.environments.types import PreparedEnvironment
     from pytask_parallel.environments.types import PreparedWorkspace
@@ -102,19 +103,22 @@ def _source_paths(
 
 
 def _image_command(
-    prepared: PreparedEnvironment, source: Path, project: Path
+    prepared: PreparedEnvironment,
+    source: Path,
+    project: Path,
+    extra_binds: Sequence[Path] = (),
 ) -> tuple[str, ...]:
-    """Bind the current workspace even when reusing an older cached image."""
+    """Bind the workspace, project and any extra paths into a container."""
     if not prepared.launch_prefix or prepared.launch_prefix[0] not in {
         "apptainer",
         "singularity",
     }:
         code = "PYTASK-ENV-191"
-        msg = "Invalid container runtime in cached image."
+        msg = "Invalid container runtime in prepared image."
         raise ProvisioningError(code, msg, phase="activate")
     runtime = prepared.launch_prefix[0]
     prefix = [runtime, "exec"]
-    for path in dict.fromkeys((source, project)):
+    for path in dict.fromkeys((source, project, *extra_binds)):
         mount = str(path)
         if os.name != "nt" and (":" in mount or "," in mount):
             msg = f"Cannot bind path containing ':' or ',': {mount}"
@@ -135,6 +139,7 @@ def build_activation(
     *,
     base_env: Mapping[str, str] | None = None,
     fallback_python: Path | str | None = None,
+    extra_binds: Sequence[Path] = (),
 ) -> Activation:
     """Combine a prepared environment and source snapshot into launch data."""
     base = os.environ if base_env is None else base_env
@@ -178,7 +183,9 @@ def build_activation(
     working_directory = Path(original_root)
 
     if prepared.provider == "image":
-        argv_prefix = _image_command(prepared, workspace.root, working_directory)
+        argv_prefix = _image_command(
+            prepared, workspace.root, working_directory, extra_binds
+        )
 
     return Activation(
         argv_prefix=argv_prefix,

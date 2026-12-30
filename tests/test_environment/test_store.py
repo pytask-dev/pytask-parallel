@@ -1,18 +1,19 @@
 from __future__ import annotations
 
+import errno
 import os
 import stat
+import subprocess
+import sys
 import threading
 import time
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
+from pytask_parallel.environments import store as store_module
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.store import LocalDirectoryStore
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_ensure_creates_private_layout(tmp_path: Path) -> None:
@@ -159,6 +160,68 @@ def test_lock_released_after_exception(tmp_path: Path) -> None:
         fail_while_locked()
     with store.lock("key", timeout=1):
         pass
+
+
+def test_lock_blocks_another_process(tmp_path: Path) -> None:
+    store = LocalDirectoryStore(tmp_path / "store")
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from pytask_parallel.environments.store import LocalDirectoryStore\n"
+        "store = LocalDirectoryStore(Path(sys.argv[1]))\n"
+        "with store.lock('cross-process'):\n"
+        "    Path(sys.argv[2]).write_text('ready')\n"
+        "    while not Path(sys.argv[3]).exists():\n"
+        "        time.sleep(0.01)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(src_root), env.get("PYTHONPATH", "")]
+    ).rstrip(os.pathsep)
+    child = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", code, str(store.root), str(ready), str(release)],
+        env=env,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+
+        def acquire_foreign() -> None:
+            with store.lock("cross-process", timeout=0.2):
+                pass
+
+        with pytest.raises(ProvisioningError) as exc_info:
+            acquire_foreign()
+        assert exc_info.value.code == "PYTASK-STORE-301"
+    finally:
+        release.write_text("release", encoding="utf-8")
+        child.wait(timeout=10)
+    with store.lock("cross-process", timeout=2):
+        pass
+
+
+def test_lock_backend_error_is_actionable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = LocalDirectoryStore(tmp_path / "store")
+
+    def unsupported(handle):
+        del handle
+        msg = "locking unsupported"
+        raise OSError(errno.ENOSYS, msg)
+
+    monkeypatch.setattr(store_module, "_try_lock_file", unsupported)
+    begin = time.monotonic()
+    with pytest.raises(ProvisioningError) as exc_info, store.lock("key", timeout=5):
+        pass
+    assert time.monotonic() - begin < 1
+    assert exc_info.value.code == "PYTASK-STORE-303"
+    assert "locking unsupported" in exc_info.value.message
 
 
 def test_lock_waits_for_release_and_is_reentrant_across_keys(tmp_path: Path) -> None:

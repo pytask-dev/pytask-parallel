@@ -63,9 +63,14 @@ Local pools and threads keep using the current interpreter. `uv` selection passe
 listed `groups` and `extras` to uv. For pixi, the `default` environment is selected when
 `pixi_environment` is omitted; select another declared environment explicitly. The
 prepared environment is exactly the locked project environment; no additional packages
-are installed afterward. Project-manifest validation, workspace support, local path
-dependencies and activation scripts are handled by `uv` or `pixi` themselves; failures
-are reported with the tool output.
+are installed afterward. Project-manifest validation is delegated to `uv` and `pixi`;
+failures are reported with the tool output. uv sync runs against the project root. The
+pixi adapter copies only the manifest and lockfile into its isolated build context, so
+projects that require additional files, workspace members or local path dependencies are
+validated by pixi against that context and may fail rather than silently producing an
+incomplete environment. Pixi activation scripts are not replayed on workers; if pixi
+reports activation scripts in its frozen shell hook, preparation fails with
+`PYTASK-ENV-104`.
 
 ## Prepare once per build, activate offline
 
@@ -84,10 +89,9 @@ are reported with the tool output.
    environment and target, in a private build directory under `<store>/builds/` owned by
    that build:
 
-   - uv runs
-     `uv sync --locked --no-install-project --no-install-workspace --no-install-local`
-     into the build directory's isolated environment, passing selected groups, extras
-     and an explicit `--python` request when configured;
+   - uv runs `uv sync --locked --no-install-project` into the build directory's isolated
+     environment, passing selected groups, extras and an explicit `--python` request
+     when configured;
    - pixi copies the manifest and `pixi.lock` into a private context directory inside
      the build directory, runs `pixi install --locked -e <environment>`, and obtains the
      environment variables and PATH prefixes from
@@ -97,9 +101,12 @@ are reported with the tool output.
 
    The native tools use their normal user package caches. Their locked modes validate
    lock freshness and package/platform compatibility; failures are wrapped with the tool
-   output. When the build shuts down, build directories owned by that build are removed.
-   Environments are not reused across builds; a new build invokes the native locked
-   command again. Source snapshots remain content-addressed artifacts.
+   output. A requested target must match the preparation host (`PYTASK-ENV-120`). When
+   the build shuts down, build directories owned by that build are removed unless the
+   owning executor must retain them because queued or uncertain jobs still reference
+   them. Environments are not reused across builds; a new build invokes the native
+   locked command again. Source snapshots remain content-addressed artifacts; they are
+   published atomically only after their tree, manifest and archive are complete.
 
 1. **Activation** is pure data: interpreter/container command prefix, environment
    variable delta, `PYTHONPATH` and `source_map`. It never invokes `uv`, `pixi`,
@@ -108,10 +115,12 @@ are reported with the tool output.
 The configured `store` (default `.pytask/store`, relative to the project root) holds
 source snapshots and short-lived per-build directories (`builds/`) and locks. It does
 not hold pytask-managed package caches, environment metadata, leases or garbage
-collection. On a shared filesystem, the store must be visible at the same absolute path
-on the coordinator/submission host and compute nodes. On Unix, uv environments link to a
-base Python interpreter that must also be accessible at the same path on compute nodes.
-Local image files configured inside the project are excluded from source snapshots.
+collection. Short source-snapshot publication locks use OS advisory file locks; on a
+shared filesystem the store must be visible at the same absolute path on the
+coordinator/submission host and compute nodes and the filesystem must support those
+locks. On Unix, uv environments link to a base Python interpreter that must also be
+accessible at the same path on compute nodes. Local image files configured inside the
+project are excluded from source snapshots.
 
 ## Project code
 
@@ -122,11 +131,12 @@ root, so relative undeclared file I/O and declared task paths keep their normal 
 on shared storage. Source-only changes create a new snapshot without changing the
 prepared dependency environment within the same build.
 
-The snapshot does not install the project or workspace/local packages into the
-environment; the project root and optional `src/` directory are added to `PYTHONPATH`
-instead. Distribution metadata, console entry points, compiled assets and local path
-package discovery are therefore not provided by pytask. Prepare such projects outside
-pytask or use an environment layout supported by uv or pixi directly.
+The snapshot does not install the top-level project itself into the environment; the
+project root and optional `src/` directory are added to `PYTHONPATH` instead.
+Distribution metadata, console entry points and compiled assets of the top-level project
+are therefore not provided by pytask. Dependency layouts such as workspaces and local
+path dependencies follow the behavior of the native tool in the preparation context
+described above.
 
 ## Prebuilt container images
 

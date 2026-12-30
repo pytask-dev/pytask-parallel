@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import sys
 import threading
+import time
 from concurrent.futures import Future
+from concurrent.futures import wait
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -14,6 +16,7 @@ from threading import Event
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Self
+from typing import cast
 
 from pytask_parallel.environments.activation import build_activation
 from pytask_parallel.environments.errors import ProvisioningError
@@ -35,6 +38,16 @@ if TYPE_CHECKING:
 
     from pytask_parallel.environments.types import Activation
     from pytask_parallel.environments.types import EnvironmentSpec
+
+
+class _CombinedCancel:
+    """Report cancellation from a caller event or manager shutdown."""
+
+    def __init__(self, *events: Event) -> None:
+        self._events = events
+
+    def is_set(self) -> bool:
+        return any(event.is_set() for event in self._events)
 
 
 @dataclass(frozen=True)
@@ -78,7 +91,8 @@ class RuntimeHandle:
 class RuntimeManager:
     """Prepare environments and snapshots lazily for one build."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, build_name: str | None = None) -> None:
+        self._build_name = build_name
         self._stores: dict[Path, LocalDirectoryStore] = {}
         self._workspace_futures: dict[
             tuple[object, ...], Future[PreparedWorkspace]
@@ -89,6 +103,7 @@ class RuntimeManager:
         self._environments: dict[EnvironmentSpec, PreparedEnvironment] = {}
         self._owned_builds: list[tuple[LocalDirectoryStore, Path]] = []
         self._runner = LocalRunner()
+        self._shutdown = Event()
         self._closed = False
         self._lock = threading.Lock()
 
@@ -187,11 +202,31 @@ class RuntimeManager:
         *,
         cancel: Event | None,
     ) -> PreparedEnvironment:
-        with self._lock:
-            self._ensure_open()
-            store.ensure()
-            build_dir = store.new_build_dir(prefix=f"env-{spec.name}-")
-            self._owned_builds.append((store, build_dir))
+        try:
+            with self._lock:
+                self._ensure_open()
+                store.ensure()
+                build_dir = store.new_build_dir(prefix="env-", name=self._build_name)
+                self._owned_builds.append((store, build_dir))
+        except ProvisioningError:
+            raise
+        except (OSError, ValueError) as error:
+            detail = redact_text(f"{type(error).__name__}: {error}")
+            msg = "PYTASK-STORE-300"
+            raise ProvisioningError(
+                msg,
+                f"Could not create an isolated environment build directory: {detail}",
+                phase="store",
+                remediation=(
+                    "Check store permissions and free space, or configure another "
+                    "store path."
+                ),
+            ) from error
+        cancel_token = (
+            self._shutdown
+            if cancel is None
+            else _CombinedCancel(cancel, self._shutdown)
+        )
         try:
             return provider.prepare(
                 spec,
@@ -200,7 +235,7 @@ class RuntimeManager:
                 build_dir=build_dir,
                 project_root=spec.root,
                 runner=self._runner,
-                cancel=cancel or Event(),
+                cancel=cast("Event", cancel_token),
             )
         except ProvisioningError:
             self._discard_build_dir(store, build_dir)
@@ -374,20 +409,37 @@ class RuntimeManager:
             fallback_python=Path(sys.executable),
         )
 
-    def close(self, *, cleanup: bool = True) -> None:
-        """Wait for in-flight preparation and optionally remove owned build dirs."""
+    def close(self, *, cleanup: bool = True, timeout: float = 30.0) -> None:
+        """Cancel in-flight preparation and optionally remove owned build dirs."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+            self._shutdown.set()
             futures = [
                 *self._workspace_futures.values(),
                 *self._environment_futures.values(),
             ]
+        deadline = time.monotonic() + max(0.0, timeout)
         for future in futures:
-            if not future.done():
-                with contextlib.suppress(BaseException):
-                    future.result()
+            if future.done():
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            _, pending = wait([future], timeout=remaining)
+            if pending:
+                msg = "PYTASK-STORE-304"
+                raise ProvisioningError(
+                    msg,
+                    "Timed out waiting for environment preparation to stop; "
+                    "owned build directories were retained.",
+                    phase="store",
+                    remediation=(
+                        "Wait for the preparation command to finish or terminate it, "
+                        "then remove retained build directories manually."
+                    ),
+                )
+            with contextlib.suppress(BaseException):
+                future.result()
         with self._lock:
             owned = list(self._owned_builds)
             self._owned_builds.clear()

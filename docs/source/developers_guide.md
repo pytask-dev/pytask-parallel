@@ -63,5 +63,6 @@ contract; there are no core worker lifecycle hooks or shared session cache.
 
 Snapshots also exclude every configured in-project scratch store and local image path,
 not only the store of the environment currently being prepared. Environment build
-directories are owned by one build and removed when that build shuts down; source
-snapshots remain content-addressed dependency-free artifacts.
+directories are owned by one build and removed when that build shuts down unless the
+executor retains them for queued or uncertain jobs; source snapshots remain
+content-addressed dependency-free artifacts.

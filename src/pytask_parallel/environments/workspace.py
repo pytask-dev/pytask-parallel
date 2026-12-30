@@ -12,6 +12,7 @@ import shutil
 import stat
 import tarfile
 import tempfile
+import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -816,16 +817,20 @@ def _materialize_source(
     destination: Path,
     build: _SnapshotBuild,
 ) -> None:
-    """Extract and publish a snapshot inside its final source directory."""
-    destination.mkdir(parents=True, exist_ok=True)
-    tree = destination / _TREE_NAME
-    staging = destination / _TREE_TMP_NAME
-    _remove_tree(staging)
-    _remove_tree(tree)
-    extract_workspace_archive(build.archive_path, staging)
-    staging.replace(tree)
-    (destination / _MANIFEST_NAME).write_bytes(build.manifest_bytes)
-    shutil.copyfile(build.archive_path, destination / _ARCHIVE_NAME)
+    """Extract a snapshot in a temporary sibling and publish it atomically."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        staging.mkdir()
+        tree = staging / _TREE_NAME
+        extract_workspace_archive(build.archive_path, tree)
+        (staging / _MANIFEST_NAME).write_bytes(build.manifest_bytes)
+        shutil.copyfile(build.archive_path, staging / _ARCHIVE_NAME)
+        _remove_tree(destination)
+        staging.replace(destination)
+    except BaseException:
+        _remove_tree(staging)
+        raise
 
 
 def _cleanup_failed_source(store: ArtifactStoreLike, digest: str) -> None:

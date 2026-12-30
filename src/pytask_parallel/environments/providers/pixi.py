@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from pytask_parallel.environments.activation import environment_python
 from pytask_parallel.environments.activation import path_prefixes_within
 from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.providers.base import ensure_host_target
 from pytask_parallel.environments.providers.base import failure_details
 from pytask_parallel.environments.providers.base import is_missing_tool_result
 from pytask_parallel.environments.providers.base import missing_tool_error
@@ -111,6 +112,18 @@ def _parse_shell_hook(output: str) -> dict[str, str]:
             details="\n".join(text.splitlines()[-20:]) or None,
             remediation="Run `pixi shell-hook --json` manually to inspect activation.",
         )
+    activation_scripts = data.get("activation_scripts")
+    if activation_scripts:
+        msg = "Pixi activation scripts are not supported on workers."
+        raise ProvisioningError(
+            "PYTASK-ENV-104",
+            msg,
+            phase="prepare",
+            remediation=(
+                "Remove [activation] scripts from the Pixi manifest or prepare "
+                "the environment outside pytask."
+            ),
+        )
     return {str(key): str(value) for key, value in raw.items() if value is not None}
 
 
@@ -183,7 +196,7 @@ class PixiProvider:
         cancel: Event,
     ) -> PreparedEnvironment:
         """Install a locked pixi environment in an isolated project context."""
-        del target
+        ensure_host_target(spec, target)
         _check_selection(spec.selection)
         manifest_path = _manifest_path(project_root)
         lock_source = project_root / "pixi.lock"

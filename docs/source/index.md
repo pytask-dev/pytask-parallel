@@ -26,6 +26,7 @@ quickstart
 experimental_execution
 coiled
 dask
+slurm
 environment_provisioning
 custom_executors
 remote_backends

@@ -256,7 +256,8 @@ the same machine.
 The scheduler holds reservations from dispatch through staging, remote execution and
 result handling. An external Dask cluster or adaptive Coiled route can have unlimited
 worker slots and still use a finite license budget. Neither backend receives these names
-as Dask worker restrictions.
+as Dask worker restrictions. See the Slurm guide for the mapping of CPU, memory and GPU
+requests to native job options.
 
 These budgets control admission. They cannot pin CPU threads, restrict memory usage or
 select GPU devices. Tasks at the highest ready priority can pass peers that do not fit.

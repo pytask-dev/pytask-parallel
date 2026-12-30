@@ -56,13 +56,12 @@ def test_process_runs_with_bootstrap_source_paths(tmp_path):
     )
     directory = tmp_path / "job"
     directory.mkdir()
-    module = "pytask_parallel.workers.process"
     bootstrap = WorkerBootstrap(
         "test", (str(source),), {str(original): str(source)}, str(original)
     )
     write_invocation(directory, bootstrap, TaskWorker(), task)
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-m", module, str(directory)],
+        [sys.executable, "-m", "pytask_parallel.workers.process", str(directory)],
         cwd=original,
         env={**os.environ, "PYTHONPATH": str(source)},
         capture_output=True,

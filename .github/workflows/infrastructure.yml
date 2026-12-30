@@ -38,7 +38,7 @@ jobs:
     permissions:
       contents: read
     env:
-      PYTASK_INFRA_STATE_DIR: ${{ runner.temp }}/pytask-infrastructure
+      PYTASK_INFRA_STATE_DIR: ${{ github.workspace }}/../pytask-infrastructure
       PYTASK_LIVE_SLURM_EXTENDED: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
     steps:

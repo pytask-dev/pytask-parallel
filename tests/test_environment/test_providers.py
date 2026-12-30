@@ -1506,6 +1506,50 @@ def test_image_remote_failure_redacts_uri(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX symlinks")
+def test_uv_source_roots_ignore_src_symlinks_escaping_project(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    pyproject = (
+        MINIMAL_UV_PROJECT
+        + """
+[tool.uv.workspace]
+members = ["packages/*"]
+"""
+    )
+    lock = """\
+version = 1
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+
+[[package]]
+name = "local"
+version = "0.1.0"
+source = { editable = "vendor/local" }
+"""
+    write_uv_project(project, pyproject=pyproject, lock=lock)
+    for directory in (project / "packages" / "foo", project / "vendor" / "local"):
+        directory.mkdir(parents=True)
+    for link in (
+        project / "src",
+        project / "packages" / "foo" / "src",
+        project / "vendor" / "local" / "src",
+    ):
+        link.symlink_to(outside, target_is_directory=True)
+
+    spec = UvProvider().resolve(make_context(project, tmp_path / "store"))
+
+    assert "src" not in spec.source_roots
+    assert "packages/foo" in spec.source_roots
+    assert "packages/foo/src" not in spec.source_roots
+    assert "vendor/local" in spec.source_roots
+    assert "vendor/local/src" not in spec.source_roots
+
+
 def test_uv_source_roots_include_src_for_local_path_dependency(tmp_path: Path) -> None:
     project = tmp_path / "project"
     lock = """\

@@ -116,6 +116,36 @@ def test_configure_environments_ignores_project_store_paths(tmp_path):
     assert glob.escape(str(outside.resolve())) not in config["ignore"]
 
 
+def test_all_in_project_stores_and_local_images_are_excluded(tmp_path):
+    write_uv(tmp_path)
+    (tmp_path / "store-a").mkdir()
+    (tmp_path / "store-b").mkdir()
+    (tmp_path / "base.sif").write_bytes(b"image")
+    config = config_for(
+        tmp_path,
+        environments={
+            "first": {"type": "uv", "store": "store-a"},
+            "second": {"type": "uv", "store": "store-b"},
+            "container": {
+                "type": "image",
+                "image": {"uri": "base.sif", "runtime": "apptainer"},
+            },
+        },
+    )
+    configure_environments(config)
+
+    exclude = config["_workspace_spec"].exclude
+    for pattern in (
+        "store-a",
+        "store-a/**",
+        "store-b",
+        "store-b/**",
+        "base.sif",
+    ):
+        assert pattern in exclude
+        assert exclude.count(pattern) == 1
+
+
 def test_internal_store_contents_are_not_collected(tmp_path):
     write_uv(tmp_path)
     (tmp_path / "pyproject.toml").write_text(

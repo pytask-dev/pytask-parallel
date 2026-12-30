@@ -14,7 +14,9 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import fields
+from threading import Condition
 from threading import RLock
+from threading import get_ident
 from typing import TYPE_CHECKING
 
 from pytask_parallel.environments.types import digest_json
@@ -36,12 +38,41 @@ class PersistentSessions:
     def __init__(self) -> None:
         self._sessions: dict[tuple[str, str], WorkerSession] = {}
         self._lock = RLock()
+        self._condition = Condition(self._lock)
+        self._close_scopes: list[tuple[str | None, str | None, int]] = []
+        self._tearing_down: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def _matches(
+        key: tuple[str, str], runtime_id: str | None, policy: str | None
+    ) -> bool:
+        return (runtime_id is None or key[0] == runtime_id) and (
+            policy is None or key[1] == policy
+        )
+
+    def _close_active_for(self, key: tuple[str, str]) -> bool:
+        return any(
+            self._matches(key, runtime_id, policy)
+            for runtime_id, policy, _owner in self._close_scopes
+        )
 
     def get_session(self, worker: TaskWorker, runtime_id: str) -> WorkerSession:
         """Return a live session, replacing closing or failed-setup sessions."""
         key = worker_session_key(worker, runtime_id)
         while True:
-            with self._lock:
+            session_to_close = None
+            with self._condition:
+                owner = get_ident()
+                if any(
+                    owner == close_owner and self._matches(key, close_runtime, policy)
+                    for close_runtime, policy, close_owner in self._close_scopes
+                ):
+                    msg = (
+                        "Cannot create a worker session while its registry is closing."
+                    )
+                    raise RuntimeError(msg)
+                while key in self._tearing_down or self._close_active_for(key):
+                    self._condition.wait()
                 session = self._sessions.get(key)
                 if session is None:
                     session = worker.session()
@@ -50,10 +81,16 @@ class PersistentSessions:
                 if not session.closing and session.setup_error is None:
                     return session
                 self._sessions.pop(key, None)
+                self._tearing_down.add(key)
+                session_to_close = session
             try:
-                session.close()
+                session_to_close.close()
             except BaseException:
                 logger.exception("Failed to close a pytask worker session.")
+            finally:
+                with self._condition:
+                    self._tearing_down.discard(key)
+                    self._condition.notify_all()
 
     def discard(self, key: tuple[str, str], session: WorkerSession) -> None:
         """Forget the session only when it is still the cached value for the key."""
@@ -101,21 +138,44 @@ class PersistentSessions:
     ) -> list[BaseException]:
         """Close matching sessions and return every teardown failure."""
         policy = worker_policy_key(worker) if worker is not None else None
-        with self._lock:
-            keys = [
-                key
-                for key in self._sessions
-                if (runtime_id is None or key[0] == runtime_id)
-                and (policy is None or key[1] == policy)
-            ]
-            sessions = [self._sessions.pop(key) for key in keys]
+        scope = (runtime_id, policy, get_ident())
         errors: list[BaseException] = []
-        for session in sessions:
-            try:
-                session.close()
-            except BaseException as error:
-                errors.append(error)
-                logger.exception("Failed to close a pytask worker session.")
+        with self._condition:
+            self._close_scopes.append(scope)
+        try:
+            while True:
+                with self._condition:
+                    while any(
+                        self._matches(key, runtime_id, policy)
+                        for key in self._tearing_down
+                    ):
+                        self._condition.wait()
+                    sessions = [
+                        (key, session)
+                        for key, session in self._sessions.items()
+                        if self._matches(key, runtime_id, policy)
+                    ]
+                    if not sessions:
+                        break
+                    for key, _session in sessions:
+                        self._sessions.pop(key, None)
+                        self._tearing_down.add(key)
+                try:
+                    for _key, session in sessions:
+                        try:
+                            session.close()
+                        except BaseException as error:
+                            errors.append(error)
+                            logger.exception("Failed to close a pytask worker session.")
+                finally:
+                    with self._condition:
+                        for key, _session in sessions:
+                            self._tearing_down.discard(key)
+                        self._condition.notify_all()
+        finally:
+            with self._condition:
+                self._close_scopes.remove(scope)
+                self._condition.notify_all()
         return errors
 
 

@@ -61,6 +61,17 @@ branch-specific caches. Core `pytask.WorkerSession` owns synchronization, cached
 failures and teardown; the adapter only maps a deserialized callable's runtime identity
 and worker policy to a session. Owned workers create an explicit `PersistentSessions`
 registry with `owned_sessions()` and close it themselves, while deserialized distributed
-callables use the worker-side fallback registry. `WorkerInvocation(persistent=True)`
-reuses the same session for direct and staged tasks; a setup failure requests a fresh
-worker session/process, and incompatible runtimes fail before decoding task data.
+callables use the worker-side fallback registry. Closing a registry blocks new sessions
+and retries for the matching runtime/worker filter until teardown finishes, and failed
+or closing sessions are replaced one key at a time without concurrent teardown races.
+`WorkerInvocation(persistent=True)` reuses the same session for direct and staged tasks;
+a setup failure requests a fresh worker session/process, and incompatible runtimes fail
+before decoding task data.
+
+`owned_sessions()` is a context variable rather than a process-global singleton. The
+built-in thread pool and event-loop threads capture `contextvars.copy_context()` so tasks
+submitted from inside `owned_sessions()` reuse the owner's registry. Custom thread
+executors should similarly run their worker entry points inside a copied context, while
+separate worker processes must enter and close their own registry independently.
+Snapshots also exclude every configured in-project environment store and local image
+path, not only the store of the environment currently being prepared.

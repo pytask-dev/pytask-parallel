@@ -2,24 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from typing import TYPE_CHECKING
 from typing import Any
 
 import cloudpickle
 import pytest
 from _pytask import pluginmanager
+from pytask import ExitCode
 from pytask import PathNode
 from pytask import TaskWithoutPath
 from pytask import TaskWorker
+from pytask import build
 from pytask import hookimpl
 
+from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import stage_task
 from pytask_parallel.workers import bootstrap as bootstrap_module
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
 from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.serialization import serialize_argument
+from pytask_parallel.workers.session import PersistentSessions
 from pytask_parallel.workers.session import close_worker_sessions
+from pytask_parallel.workers.session import current_sessions
 from pytask_parallel.workers.session import get_worker_session
 from pytask_parallel.workers.session import owned_sessions
 from pytask_parallel.workers.session import persistent_session_needs_restart
@@ -47,9 +53,18 @@ def install_plugin(monkeypatch: pytest.MonkeyPatch, plugin: object) -> None:
 
 
 class RecordingPlugin:
-    def __init__(self, *, fail_setup: bool = False, fail_teardown: bool = False):
+    def __init__(
+        self,
+        *,
+        fail_setup: bool = False,
+        fail_teardown: bool = False,
+        teardown_started: threading.Event | None = None,
+        teardown_release: threading.Event | None = None,
+    ):
         self.fail_setup = fail_setup
         self.fail_teardown = fail_teardown
+        self.teardown_started = teardown_started
+        self.teardown_release = teardown_release
         self.events: list[tuple[Any, ...]] = []
         self.sessions: list[Any] = []
 
@@ -83,6 +98,13 @@ class RecordingPlugin:
 
     @hookimpl
     def pytask_worker_teardown(self, session: Any) -> None:
+        if self.teardown_started is not None:
+            self.teardown_started.set()
+        if self.teardown_release is not None and not self.teardown_release.wait(
+            timeout=5
+        ):
+            msg = "teardown release timed out"
+            raise RuntimeError(msg)
         self.events.append(("teardown", id(session), session.state["counter"]))
         if self.fail_teardown:
             msg = "teardown boom"
@@ -204,6 +226,256 @@ def test_persistent_teardown_failure_is_returned_logged_and_removed(
     assert "Failed to close a pytask worker session" in caplog.text
     assert run_persistent_task(worker, "runtime", make_task()).exc_info is None
     assert len(plugin.sessions) == 2
+
+
+@pytest.mark.parametrize("fail_teardown", [False, True])
+def test_close_blocks_concurrent_get_and_run_until_teardown(  # noqa: PLR0915
+    monkeypatch, fail_teardown
+):
+    started = threading.Event()
+    release = threading.Event()
+    plugin = RecordingPlugin(
+        fail_teardown=fail_teardown,
+        teardown_started=started,
+        teardown_release=release,
+    )
+    install_plugin(monkeypatch, plugin)
+    worker = TaskWorker()
+    sessions = PersistentSessions()
+    try:
+        before = sessions.run_task(worker, "runtime", make_task("before"))
+        assert before.exc_info is None
+        original = plugin.sessions[0]
+        close_errors: list[BaseException] = []
+        close_thread = threading.Thread(
+            target=lambda: close_errors.extend(sessions.close())
+        )
+        close_thread.start()
+        get_result: list[Any] = []
+        get_done = threading.Event()
+        run_result: list[Any] = []
+        run_done = threading.Event()
+
+        def get() -> None:
+            try:
+                get_result.append(sessions.get_session(worker, "runtime"))
+            finally:
+                get_done.set()
+
+        def run() -> None:
+            try:
+                run_result.append(
+                    sessions.run_task(worker, "runtime", make_task("after"))
+                )
+            finally:
+                run_done.set()
+
+        get_thread = threading.Thread(target=get)
+        run_thread = threading.Thread(target=run)
+        try:
+            assert started.wait(timeout=5)
+            get_thread.start()
+            run_thread.start()
+            assert not get_done.wait(timeout=0.2)
+            assert not run_done.wait(timeout=0.2)
+            assert len(plugin.sessions) == 1
+        finally:
+            release.set()
+        for thread in (close_thread, get_thread, run_thread):
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert original.closed
+        if fail_teardown:
+            assert len(close_errors) == 1
+            assert isinstance(close_errors[0], RuntimeError)
+        else:
+            assert close_errors == []
+        assert run_result[0].exc_info is None
+        assert get_result[0] is not original
+        assert sessions.get_session(worker, "runtime") is get_result[0]
+        assert len(plugin.sessions) == 2
+    finally:
+        plugin.teardown_started = None
+        plugin.teardown_release = None
+        plugin.fail_teardown = False
+        release.set()
+        sessions.close()
+
+
+def test_close_gates_only_matching_runtime_keys(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    plugin = RecordingPlugin(
+        teardown_started=started,
+        teardown_release=release,
+    )
+    install_plugin(monkeypatch, plugin)
+    worker = TaskWorker()
+    sessions = PersistentSessions()
+    try:
+        assert sessions.run_task(worker, "closing", make_task()).exc_info is None
+        assert sessions.run_task(worker, "other", make_task()).exc_info is None
+        close_errors: list[BaseException] = []
+        close_thread = threading.Thread(
+            target=lambda: close_errors.extend(sessions.close(runtime_id="closing"))
+        )
+        close_thread.start()
+
+        other_result: list[Any] = []
+        other_done = threading.Event()
+
+        def get_other() -> None:
+            try:
+                other_result.append(sessions.get_session(worker, "other"))
+            finally:
+                other_done.set()
+
+        other_thread = threading.Thread(target=get_other)
+        blocked_result: list[Any] = []
+        blocked_done = threading.Event()
+
+        def get_closing() -> None:
+            try:
+                blocked_result.append(sessions.get_session(worker, "closing"))
+            finally:
+                blocked_done.set()
+
+        blocked_thread = threading.Thread(target=get_closing)
+        try:
+            assert started.wait(timeout=5)
+            other_thread.start()
+            blocked_thread.start()
+            assert other_done.wait(timeout=5)
+            assert other_result[0].closing is False
+            assert not blocked_done.wait(timeout=0.2)
+        finally:
+            release.set()
+        for thread in (close_thread, other_thread, blocked_thread):
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert close_errors == []
+        assert blocked_result[0] is not other_result[0]
+    finally:
+        plugin.teardown_started = None
+        plugin.teardown_release = None
+        release.set()
+        sessions.close()
+
+
+@pytest.mark.parametrize("fail_teardown", [False, True])
+def test_replacement_serializes_concurrent_get_session(  # noqa: PLR0915
+    monkeypatch, caplog, fail_teardown
+):
+    started = threading.Event()
+    release = threading.Event()
+    plugin = RecordingPlugin(
+        fail_setup=True,
+        fail_teardown=fail_teardown,
+        teardown_started=started,
+        teardown_release=release,
+    )
+    install_plugin(monkeypatch, plugin)
+    worker = TaskWorker()
+    sessions = PersistentSessions()
+    try:
+        failed = sessions.run_task(worker, "runtime", make_task("failed"))
+        assert failed.exc_info is not None
+        old = plugin.sessions[0]
+        plugin.fail_setup = False
+        replacement: list[Any] = []
+        peer: list[Any] = []
+        peer_done = threading.Event()
+
+        def replace() -> None:
+            replacement.append(sessions.get_session(worker, "runtime"))
+
+        def get_peer() -> None:
+            try:
+                peer.append(sessions.get_session(worker, "runtime"))
+            finally:
+                peer_done.set()
+
+        replace_thread = threading.Thread(target=replace)
+        peer_thread = threading.Thread(target=get_peer)
+        try:
+            with caplog.at_level(logging.ERROR):
+                replace_thread.start()
+                assert started.wait(timeout=5)
+                peer_thread.start()
+                assert not peer_done.wait(timeout=0.2)
+                release.set()
+        finally:
+            release.set()
+        for thread in (replace_thread, peer_thread):
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert replacement[0] is peer[0]
+        fresh = replacement[0]
+        assert fresh is not old
+        assert fresh.closing is False
+        assert fresh.setup_error is None
+        assert sessions.get_session(worker, "runtime") is fresh
+        assert old.closed
+        if fail_teardown:
+            assert "Failed to close a pytask worker session" in caplog.text
+        assert sessions.run_task(worker, "runtime", make_task("ok")).exc_info is None
+        assert len(plugin.sessions) == 2
+    finally:
+        plugin.teardown_started = None
+        plugin.teardown_release = None
+        plugin.fail_teardown = False
+        release.set()
+        sessions.close()
+
+
+def test_owned_session_context_propagates_to_event_loop_runner():
+    runner = EventLoopRunner("test-owned-context")
+    worker = TaskWorker()
+    seen: list[Any] = []
+
+    async def probe_task() -> None:
+        seen.append(current_sessions())
+
+    async def probe():
+        return await run_persistent_task_async(
+            worker,
+            "runtime",
+            TaskWithoutPath(name="probe", function=probe_task),
+        )
+
+    try:
+        baseline = runner.submit(probe()).result(timeout=5)
+        assert baseline.exc_info is None
+        assert seen[0] is not None
+        with owned_sessions() as sessions:
+            result = runner.submit(probe()).result(timeout=5)
+            assert result.exc_info is None
+            assert seen[1] is sessions
+            assert sessions.close() == []
+    finally:
+        runner.shutdown()
+
+
+def test_owned_session_context_propagates_to_thread_pool(tmp_path):
+    (tmp_path / "task_context.py").write_text(
+        """\
+from pathlib import Path
+
+from pytask import task
+
+from pytask_parallel.workers.session import current_sessions
+
+
+@task
+def task_context(produces=Path("seen.txt")):
+    produces.write_text(str(id(current_sessions())))
+""",
+        encoding="utf-8",
+    )
+    with owned_sessions() as sessions:
+        session = build(paths=tmp_path, parallel_backend="threads", n_workers=1)
+        assert session.exit_code == ExitCode.OK
+        assert (tmp_path / "seen.txt").read_text(encoding="utf-8") == str(id(sessions))
 
 
 @pytest.mark.parametrize("persistent", [False, True])

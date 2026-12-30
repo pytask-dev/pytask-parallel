@@ -286,9 +286,57 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
                     executor_name, raw, policy, resolved, default_context
                 )
 
+    workspace = _workspace_with_environment_excludes(workspace, root, resolved)
     config["_environments"] = resolved
     config["_workspace_spec"] = workspace
     _ignore_internal_paths(config, root, resolved)
+
+
+def _workspace_with_environment_excludes(  # noqa: C901
+    workspace: WorkspaceSpec,
+    root: Path,
+    resolved: dict[str, Any],
+) -> WorkspaceSpec:
+    """Exclude configured stores and local images from every snapshot."""
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        return workspace
+    exclude = list(workspace.exclude)
+    seen = set(exclude)
+
+    def add(pattern: str) -> None:
+        if pattern and pattern != "." and pattern not in seen:
+            seen.add(pattern)
+            exclude.append(pattern)
+
+    for spec in resolved.values():
+        try:
+            store = Path(spec.store).resolve().relative_to(resolved_root)
+        except (OSError, ValueError):
+            pass
+        else:
+            relative = store.as_posix()
+            # The default store lives under the built-in .pytask exclusion.
+            if (
+                relative
+                and relative != ".pytask"
+                and not relative.startswith(".pytask/")
+            ):
+                add(relative)
+                add(f"{relative}/**")
+        image_uri = getattr(spec, "image_uri", None)
+        if spec.provider != "image" or not image_uri or "://" in image_uri:
+            continue
+        try:
+            image = Path(image_uri)
+            if not image.is_absolute():
+                image = spec.root / image
+            relative_image = image.resolve().relative_to(resolved_root).as_posix()
+        except (OSError, ValueError):
+            continue
+        add(relative_image)
+    return replace(workspace, exclude=tuple(exclude))
 
 
 def _ignore_internal_paths(

@@ -61,8 +61,16 @@ def _source_roots(  # noqa: C901, PLR0912, PLR0915
     data: Mapping[str, Any],
     lock_data: Mapping[str, Any],
 ) -> tuple[str, ...]:
-    roots: list[str] = [".", "src"] if (root / "src").is_dir() else ["."]
     root_resolved = root.resolve()
+    roots: list[str] = ["."]
+    src_dir = root / "src"
+    if src_dir.is_dir():
+        try:
+            inside_root = src_dir.resolve().is_relative_to(root_resolved)
+        except (OSError, ValueError):
+            inside_root = False
+        if inside_root:
+            roots.append("src")
 
     uv_tool = mapping(mapping(data.get("tool")).get("uv"))
     workspace = mapping(uv_tool.get("workspace"))
@@ -101,7 +109,14 @@ def _source_roots(  # noqa: C901, PLR0912, PLR0915
                 roots.append(relative)
                 src_dir = resolved / "src"
                 if src_dir.is_dir():
-                    roots.append(src_dir.relative_to(root_resolved).as_posix())
+                    try:
+                        src_relative = (
+                            src_dir.resolve().relative_to(root_resolved).as_posix()
+                        )
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        roots.append(src_relative)
 
     packages = lock_data.get("package", [])
     if isinstance(packages, list):
@@ -127,7 +142,14 @@ def _source_roots(  # noqa: C901, PLR0912, PLR0915
             roots.append(relative)
             src_dir = candidate / "src"
             if src_dir.is_dir():
-                roots.append(src_dir.resolve().relative_to(root_resolved).as_posix())
+                try:
+                    src_relative = (
+                        src_dir.resolve().relative_to(root_resolved).as_posix()
+                    )
+                except (OSError, ValueError):
+                    pass
+                else:
+                    roots.append(src_relative)
 
     return tuple(unique(roots))
 

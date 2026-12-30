@@ -16,6 +16,7 @@ import pytest
 
 from pytask_parallel.environments import manager as manager_module
 from pytask_parallel.environments.activation import build_activation
+from pytask_parallel.environments.config import configure_environments
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.manager import RuntimeManager
 from pytask_parallel.environments.providers import UvProvider
@@ -271,6 +272,57 @@ def test_store_inside_workspace_is_excluded_from_snapshot(tmp_path, monkeypatch)
     paths = [entry["path"] for entry in manifest["entries"]]
     assert all(not path.startswith("store") for path in paths)
     assert not (runtime.workspace.root / "store").exists()
+
+
+def test_snapshot_with_one_environment_excludes_sibling_store(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        """\
+[project]
+name = "demo"
+version = "0.1.0"
+requires-python = ">=3.11"
+""",
+        encoding="utf-8",
+    )
+    (project / "uv.lock").write_text(
+        """\
+version = 1
+
+[[package]]
+name = "demo"
+version = "0.1.0"
+source = { virtual = "." }
+""",
+        encoding="utf-8",
+    )
+    (project / "task.py").write_text("value = 1\n", encoding="utf-8")
+    for name in ("store-a", "store-b"):
+        store = project / name
+        store.mkdir()
+        (store / "sentinel.txt").write_text("do not snapshot", encoding="utf-8")
+    config: dict[str, Any] = {
+        "root": project,
+        "environments": {
+            "first": {"type": "uv", "store": "store-a"},
+            "second": {"type": "uv", "store": "store-b"},
+        },
+    }
+    configure_environments(config)
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+
+    runtime = RuntimeManager().ensure_runtime(
+        config["_environments"]["first"],
+        config["_workspace_spec"],
+    )
+    manifest = json.loads(
+        (runtime.workspace.manifest_path or Path()).read_text(encoding="utf-8")
+    )
+    paths = [entry["path"] for entry in manifest["entries"]]
+    assert "task.py" in paths
+    assert all(not path.startswith(("store-a", "store-b")) for path in paths)
 
 
 def test_activation_merges_provider_pythonpath_and_preserves_workdir(tmp_path):

@@ -423,7 +423,11 @@ class RuntimeManager:
         if not resolved_store.is_relative_to(root):
             return workspace
         relative = resolved_store.relative_to(root).as_posix()
-        exclude = (*workspace.exclude, relative, f"{relative}/**")
+        extra = [relative, f"{relative}/**"]
+        exclude = (
+            *workspace.exclude,
+            *(item for item in extra if item not in workspace.exclude),
+        )
         return replace(workspace, exclude=exclude)
 
     def ensure_runtime(
@@ -471,7 +475,7 @@ class RuntimeManager:
                 relative_image = image_path.resolve().relative_to(root).as_posix()
             except (OSError, ValueError):
                 relative_image = ""
-            if relative_image:
+            if relative_image and relative_image not in effective_workspace.exclude:
                 effective_workspace = replace(
                     effective_workspace,
                     exclude=(

@@ -165,6 +165,12 @@ provide `python` on its `PATH`. Apptainer must be available on the prepare host 
 compute nodes; image pulls never happen in jobs. The exported host environment is
 preserved inside the container.
 
+Opt-in live coverage is provided by `tests/test_environment/test_image_live.py` and the
+`apptainer-live` job in the `infrastructure` workflow. It builds a small test SIF from
+`tests/fixtures/apptainer/Dockerfile`, sets `PYTASK_LIVE_APPTAINER=1` and
+`PYTASK_LIVE_APPTAINER_IMAGE`, and verifies snapshot isolation, image copying/cache
+reuse and worker execution through the real Apptainer/Singularity runtime.
+
 ## Errors and limits
 
 Provisioning failures use structured `PYTASK-ENV-*`, `PYTASK-WORKSPACE-*` and

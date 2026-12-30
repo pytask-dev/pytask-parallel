@@ -119,6 +119,9 @@ unused-ignore-comment = "ignore"
 # Do not add src since it messes with the loading of pytask-parallel as a plugin.
 ini_options.testpaths = [ "tests" ]
 ini_options.addopts = [ "--nbmake" ]
+ini_options.markers = [
+  "live: requires a live infrastructure fixture or container runtime",
+]
 
 [tool.coverage]
 report.exclude_also = [

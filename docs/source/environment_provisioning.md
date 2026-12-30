@@ -188,6 +188,7 @@ Apptainer/Singularity images are a separate experimental provider described abov
 not share the uv/Pixi provider adapters. Persistent Slurm workers own explicit session
 registries over the shared worker session adapter and keep one session per runtime ID
 and worker policy, so environment-local setup hooks/resources initialize once per
-allocation process and tear down on graceful allocation stop; cross-runtime task payloads
-are rejected before decoding. The allocation compatibility key includes the bootstrap
-runtime ID so a changed environment or source snapshot uses a separate allocation.
+allocation process and tear down on graceful allocation stop; cross-runtime task
+payloads are rejected before decoding. The allocation compatibility key includes the
+bootstrap runtime ID so a changed environment or source snapshot uses a separate
+allocation.

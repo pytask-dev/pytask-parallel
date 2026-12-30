@@ -287,13 +287,13 @@ preserve the allocation directory and its diagnostics. Invalid markers never ove
 active controller state or authorize cleanup.
 
 Each allocation worker keeps one reusable pytask `WorkerSession` per runtime ID and
-`TaskWorker` policy in the worker-owned `owned_sessions` registry. Worker setup hooks and
-registered cleanup resources/state initialize once per allocation worker process, task
-setup and task teardown hooks run for every task, and shared session state/resources
-persist across tasks in that allocation. On a graceful allocation stop (including idle
-timeout, task limit, coordinator shutdown or CLI cancel), the worker closes its
-sessions, runs worker teardown hooks and unwinds resources in LIFO order. Teardown
-failures are logged and recorded in `state.json` (`session_teardown_errors`),
+`TaskWorker` policy in the worker-owned `owned_sessions` registry. Worker setup hooks
+and registered cleanup resources/state initialize once per allocation worker process,
+task setup and task teardown hooks run for every task, and shared session
+state/resources persist across tasks in that allocation. On a graceful allocation stop
+(including idle timeout, task limit, coordinator shutdown or CLI cancel), the worker
+closes its sessions, runs worker teardown hooks and unwinds resources in LIFO order.
+Teardown failures are logged and recorded in `state.json` (`session_teardown_errors`),
 `teardown.json` and the `stopped` marker (`teardown_errors`); the coordinator then
 preserves the allocation directory and marks its record with a teardown error instead of
 deleting diagnostics. A replacement allocation runs in a fresh worker process with a
@@ -339,8 +339,8 @@ semantics:
   allocation is never cleaned even if a later clean `stopped` marker appears: its
   directory and per-task files are preserved and the allocation record stays marked with
   a cancellation error. To stop a running task immediately, cancel its allocation with
-  the CLI/admin tools
-  (the active task then fails as unknown because it was terminated without a result).
+  the CLI/admin tools (the active task then fails as unknown because it was terminated
+  without a result).
 
 Persistent reuse is not beneficial for a handful of tasks, when tasks have heterogeneous
 resource requests or markers (each compatibility group needs its own allocation), or

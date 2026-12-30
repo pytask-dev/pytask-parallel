@@ -69,8 +69,8 @@ a setup failure requests a fresh worker session/process, and incompatible runtim
 before decoding task data.
 
 `owned_sessions()` is a context variable rather than a process-global singleton. The
-built-in thread pool and event-loop threads capture `contextvars.copy_context()` so tasks
-submitted from inside `owned_sessions()` reuse the owner's registry. Custom thread
+built-in thread pool and event-loop threads capture `contextvars.copy_context()` so
+tasks submitted from inside `owned_sessions()` reuse the owner's registry. Custom thread
 executors should similarly run their worker entry points inside a copied context, while
 separate worker processes must enter and close their own registry independently.
 Snapshots also exclude every configured in-project environment store and local image

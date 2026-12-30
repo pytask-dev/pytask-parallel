@@ -58,9 +58,7 @@ if TYPE_CHECKING:
 def register_executors(config: dict[str, Any]) -> None:
     """Register factories for experimental execution."""
     # Importing pytask discovers this plugin while the executor may still be loading.
-    from pytask_parallel.asyncio_executor import (  # noqa: PLC0415
-        create_asyncio_executor,
-    )
+    from pytask_parallel.asyncio_executor import create_asyncio_executor  # noqa: PLC0415
 
     config["executors"].register(
         "asyncio", create_asyncio_executor, shared_memory=True, exclusive_process=False

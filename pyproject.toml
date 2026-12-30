@@ -96,6 +96,9 @@ lint.per-file-ignores."tests/*" = [ "ANN", "D", "PLR2004", "S101" ]
 lint.isort.force-single-line = true
 lint.pydocstyle.convention = "numpy"
 
+[tool.typos]
+default.extend-words.certifi = "certifi"
+
 [tool.ty]
 rules.unused-ignore-comment = "error"
 terminal.error-on-warning = true
@@ -111,9 +114,6 @@ include = [ "src/**/__init__.py" ]
 
 [tool.ty.overrides.rules]
 unused-ignore-comment = "ignore"
-
-[tool.typos.default.extend-words]
-certifi = "certifi"
 
 [tool.pytest]
 # Do not add src since it messes with the loading of pytask-parallel as a plugin.

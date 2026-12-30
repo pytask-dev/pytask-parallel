@@ -47,31 +47,19 @@ process. A worker can accept repeated invocations for the same runtime. Start a 
 interpreter when the environment or snapshot changes because Python caches imported
 modules. Only initialize processes owned by the executor.
 
-`WorkerInvocation` checks the runtime identity and calls pytask's short-lived
-`TaskWorker.run` or, for `persistent=True`, the shared persistent session runner
-(`run_persistent_task`, which reuses or closes worker sessions as needed). Direct tasks
-arrive as serialized bytes. For a staged payload, the transport materializes inputs and
-calls the same execution function before collecting products. Both paths remap failure
-frames before serializing results. The process worker publishes a complete `result` by
-renaming a temporary file. Job directories must be private and trusted because
-unpickling can execute code.
+`WorkerInvocation` checks the runtime identity and calls pytask's `TaskWorker.run` task
+execution contract. Direct tasks arrive as serialized bytes. For a staged payload, the
+transport materializes inputs and calls the same execution function before collecting
+products. Both paths remap failure frames before serializing results. The process worker
+publishes a complete `result` by renaming a temporary file. Job directories must be
+private and trusted because unpickling can execute code.
 
-Persistent workers use the shared `pytask_parallel.workers.session` adapter instead of
-branch-specific caches. Core `pytask.WorkerSession` owns synchronization, cached setup
-failures and teardown; the adapter only maps a deserialized callable's runtime identity
-and worker policy to a session. Owned workers create an explicit `PersistentSessions`
-registry with `owned_sessions()` and close it themselves, while deserialized distributed
-callables use the worker-side fallback registry. Closing a registry blocks new sessions
-and retries for the matching runtime/worker filter until teardown finishes, and failed
-or closing sessions are replaced one key at a time without concurrent teardown races.
-`WorkerInvocation(persistent=True)` reuses the same session for direct and staged tasks;
-a setup failure requests a fresh worker session/process, and incompatible runtimes fail
-before decoding task data.
+Worker process lifetime is backend-owned. A backend may keep a worker process or
+subprocess alive and send repeated invocations for the same runtime, for example Dask
+worker preload/reuse or the isolated executor's reusable subprocess, but it must start a
+fresh process when the environment or snapshot changes and must close its own resources.
+Every invocation runs through the base `TaskWorker.run` / `TaskWorker.run_async`
+contract; there are no core worker lifecycle hooks or shared session cache.
 
-`owned_sessions()` is a context variable rather than a process-global singleton. The
-built-in thread pool and event-loop threads capture `contextvars.copy_context()` so
-tasks submitted from inside `owned_sessions()` reuse the owner's registry. Custom thread
-executors should similarly run their worker entry points inside a copied context, while
-separate worker processes must enter and close their own registry independently.
 Snapshots also exclude every configured in-project environment store and local image
 path, not only the store of the environment currently being prepared.

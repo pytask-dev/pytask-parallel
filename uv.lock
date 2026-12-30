@@ -3908,8 +3908,8 @@ wheels = [
 
 [[package]]
 name = "pytask"
-version = "0.7.2.dev50+gc3e5d4048"
-source = { git = "https://github.com/pytask-dev/pytask.git?rev=c3e5d40480faff6e4532fb1d83b546321f1544a0#c3e5d40480faff6e4532fb1d83b546321f1544a0" }
+version = "0.7.2.dev43+g4471d347d"
+source = { git = "https://github.com/pytask-dev/pytask.git?rev=4471d347ddc15c058c37fdc46eb4f0ff925aa000#4471d347ddc15c058c37fdc46eb4f0ff925aa000" }
 dependencies = [
     { name = "click" },
     { name = "click-default-group" },
@@ -3980,7 +3980,7 @@ requires-dist = [
     { name = "cloudpickle" },
     { name = "loky" },
     { name = "pluggy", specifier = ">=1" },
-    { name = "pytask", git = "https://github.com/pytask-dev/pytask.git?rev=c3e5d40480faff6e4532fb1d83b546321f1544a0" },
+    { name = "pytask", git = "https://github.com/pytask-dev/pytask.git?rev=4471d347ddc15c058c37fdc46eb4f0ff925aa000" },
     { name = "rich" },
 ]
 

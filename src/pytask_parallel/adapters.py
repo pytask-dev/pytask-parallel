@@ -7,7 +7,6 @@ import re
 from concurrent.futures import Executor as Pool
 from concurrent.futures import Future
 from contextlib import ExitStack
-from contextvars import copy_context
 from dataclasses import replace
 from functools import partial
 from importlib import import_module
@@ -214,14 +213,6 @@ class _PoolBackend(Generic[_Arg, _T]):
             return independent_loky_executor(self.workers)
         return registry.get_parallel_backend(self.kind, n_workers=self.workers)
 
-    def _submit_to_pool(self, argument: _Arg) -> Future[_T]:
-        assert self.pool is not None  # noqa: S101
-        spec = registry.registry.get(self.kind)
-        if spec is not None and spec.worker_type == WorkerType.THREADS:
-            context = copy_context()
-            return self.pool.submit(context.run, self.func, argument)
-        return self.pool.submit(self.func, argument)
-
     def shutdown(self) -> None:
         """Close a provisioned pool."""
         if self.pool is not None:
@@ -237,7 +228,7 @@ class PoolBackend(_PoolBackend["PTask", "TaskResult"]):
             self.pool = self._create_pool()
         if registry.registry[self.kind].worker_type == WorkerType.PROCESSES:
             prepare_task_for_serialization(task)
-        return _as_future(self._submit_to_pool(task))
+        return _as_future(self.pool.submit(self.func, task))
 
 
 class RemotePoolBackend(_PoolBackend[Payload, "RemoteResult"]):
@@ -248,7 +239,7 @@ class RemotePoolBackend(_PoolBackend[Payload, "RemoteResult"]):
         if self.pool is None:
             msg = f"Remote pool not initialized for {task.name!r}."
             raise RuntimeError(msg)
-        return _as_future(self._submit_to_pool(argument))
+        return _as_future(self.pool.submit(self.func, argument))
 
 
 def _task_key(task: PTask) -> str:

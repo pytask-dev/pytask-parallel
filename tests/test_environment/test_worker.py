@@ -126,6 +126,49 @@ def test_repeat_invocation_keeps_worker_policy_and_isolates_results(owned_worker
         assert result.stdout == label
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_worker_invocation_direct_and_staged(owned_worker, tmp_path, staged):
+    initialize_worker(owned_worker)
+    worker = TaskWorker()
+    invocation = cloudpickle.loads(
+        cloudpickle.dumps(WorkerInvocation(worker, owned_worker.runtime_id))
+    )
+    output = tmp_path / "output.txt"
+    source = tmp_path / "input.txt"
+    source.write_text("input", encoding="utf-8")
+
+    def compute(inputs, produces):
+        produces.write_text(
+            inputs.read_text(encoding="utf-8").upper(), encoding="utf-8"
+        )
+
+    task = TaskWithoutPath(
+        name="compute",
+        function=compute,
+        depends_on={"inputs": PathNode(path=source)},
+        produces={"produces": PathNode(path=output)},
+    )
+    if staged:
+        payload, restoration = stage_task(task, tmp_path, InlineTransport())
+
+        def run_once():
+            return restoration.restore(invocation(payload))
+
+    else:
+
+        def run_once():
+            return invocation(serialize_argument(task))
+
+    for expected in ("INPUT", "INPUT"):
+        result = run_once()
+        assert result.exc_info is None
+        assert output.read_text(encoding="utf-8") == expected
+        output.unlink()
+    mismatch = WorkerInvocation(worker, "wrong-runtime")
+    with pytest.raises(RuntimeError, match="runtime mismatch"):
+        mismatch(b"invalid")
+
+
 def test_partial_result_is_never_published(tmp_path, monkeypatch):
     def interrupted_dump(_result, stream):
         stream.write(b"partial")

@@ -9,7 +9,6 @@ from concurrent.futures import Executor
 from concurrent.futures import Future
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -162,28 +161,9 @@ def _get_process_pool_executor(n_workers: int) -> Executor:
     )
 
 
-class _ContextThreadPoolExecutor(ThreadPoolExecutor):
-    """Run each submitted callable in a copy of the submitter's context."""
-
-    def submit(
-        self,
-        fn: Callable[..., Any],
-        /,
-        *args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
-    ) -> Future[Any]:
-        """Propagate context variables into the worker thread."""
-        context = copy_context()
-
-        def run() -> Any:  # noqa: ANN401
-            return fn(*args, **kwargs)
-
-        return super().submit(context.run, run)
-
-
 def _get_thread_pool_executor(n_workers: int) -> Executor:
-    """Get a thread pool executor that propagates context to worker threads."""
-    return _ContextThreadPoolExecutor(max_workers=n_workers)
+    """Get a thread pool executor."""
+    return ThreadPoolExecutor(max_workers=n_workers)
 
 
 class ParallelBackend(Enum):

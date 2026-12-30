@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future
 from concurrent.futures import wait
-from contextvars import Context
-from contextvars import copy_context
 from threading import Lock
 from threading import Thread
 from typing import TYPE_CHECKING
@@ -27,15 +25,13 @@ class _AsyncFuture(Future[TaskResult]):
         loop: asyncio.AbstractEventLoop,
         coro: Coroutine[Any, Any, TaskResult],
         on_cancel: Callable[[], None] | None,
-        context: Context,
     ) -> None:
         super().__init__()
         self._loop = loop
         self._requested = False
         self._on_cancel = on_cancel
-        self._context = context
         self._task: asyncio.Task[TaskResult]
-        loop.call_soon_threadsafe(self._start, coro, context=context)
+        loop.call_soon_threadsafe(self._start, coro)
 
     def _start(self, coro: Coroutine[Any, Any, TaskResult]) -> None:
         self._task = self._loop.create_task(coro)
@@ -46,7 +42,7 @@ class _AsyncFuture(Future[TaskResult]):
         if not self.done():
             # The loop processes _start before this callback, even on an
             # immediate stop. Only the loop thread accesses the asyncio task.
-            self._loop.call_soon_threadsafe(self._request_cancel, context=self._context)
+            self._loop.call_soon_threadsafe(self._request_cancel)
         return self.cancelled()
 
     def _request_cancel(self) -> None:
@@ -94,16 +90,11 @@ class EventLoopRunner:
             coro.close()
             msg = "Cannot submit to a closed event loop runner."
             raise RuntimeError(msg)
-        context = copy_context()
         if self.loop is None:
             loop = None
             try:
                 loop = asyncio.new_event_loop()
-                thread = Thread(
-                    target=self._run,
-                    args=(loop,),
-                    name=self.name,
-                )
+                thread = Thread(target=self._run, args=(loop,), name=self.name)
                 thread.start()
             except BaseException:
                 coro.close()
@@ -112,7 +103,7 @@ class EventLoopRunner:
                 raise
             self.loop = loop
             self.thread = thread
-        future = _AsyncFuture(self.loop, coro, on_cancel, context)
+        future = _AsyncFuture(self.loop, coro, on_cancel)
         with self._lock:
             self._pending.add(future)
         future.add_done_callback(self._discard)

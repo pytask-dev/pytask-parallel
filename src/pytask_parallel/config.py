@@ -54,7 +54,7 @@ def worker_count(value: object) -> int:
     return value
 
 
-def _convert_worker_count(value: object, _layer: str) -> int | str | None:
+def _convert_worker_count(value: object) -> int | str | None:
     """Validate a worker count while preserving ``None`` and ``auto``."""
     if value is None:
         return None
@@ -63,7 +63,7 @@ def _convert_worker_count(value: object, _layer: str) -> int | str | None:
     return worker_count(value)
 
 
-def _convert_backend(value: object, _layer: str) -> ParallelBackend | str | None:
+def _convert_backend(value: object) -> ParallelBackend | str | None:
     """Normalize known backends and defer executor names to execution setup."""
     if value is None or isinstance(value, ParallelBackend):
         return value
@@ -83,7 +83,6 @@ def _convert_backend(value: object, _layer: str) -> ParallelBackend | str | None
 N_WORKERS_KEY = Option[int | str | None](
     "plugins.parallel.n_workers",
     default=None,
-    type=(int, str),
     converter=_convert_worker_count,
     help=(
         "Worker count or auto. Experimental asyncio sets coroutine concurrency "
@@ -100,7 +99,6 @@ N_WORKERS_KEY = Option[int | str | None](
 BACKEND_KEY = Option[ParallelBackend | str | None](
     "plugins.parallel.backend",
     default=None,
-    type=(ParallelBackend, str),
     converter=_convert_backend,
     help="Parallel backend. Enable experimental execution for asyncio.",
     commands=("build",),

@@ -282,6 +282,41 @@ def test_build_with_worker_override(tmp_path, runner):
     assert "Starting 2 workers." in result.output
 
 
+@pytest.mark.parametrize("route", ["cli", "override", "config", "api"])
+def test_auto_n_workers_accepted_across_entry_points(
+    tmp_path, runner, monkeypatch, route
+):
+    monkeypatch.setattr("os.cpu_count", lambda: 5)
+    (tmp_path / "task_x.py").write_text("def task_x(): pass\n")
+    if route == "config":
+        (tmp_path / "pyproject.toml").write_text(
+            textwrap.dedent(
+                """
+                [tool.pytask.plugins.parallel]
+                n_workers = "auto"
+                """
+            )
+        )
+    if route in {"cli", "override"}:
+        args = [str(tmp_path)]
+        if route == "cli":
+            args.extend(["-n", "auto"])
+        else:
+            args.extend(["-O", "plugins.parallel.n_workers=auto"])
+        result = runner.invoke(cli, args)
+        assert result.exit_code == ExitCode.OK, result.output
+        assert "Starting 4 workers." in result.output
+        return
+    kwargs = {"paths": tmp_path}
+    if route == "api":
+        kwargs["plugins.parallel.n_workers"] = "auto"
+    session = build(**kwargs)
+    assert session.exit_code == ExitCode.OK
+    assert session.config["plugins.parallel.n_workers"] == "auto"
+    assert session.config["n_workers"] == "auto"
+    assert session.config.stash[PARALLEL_STATE].n_workers == 4
+
+
 def test_cli_dedicated_options_beat_canonical_overrides(tmp_path, runner):
     (tmp_path / "task_x.py").write_text("def task_x(): pass\n")
 

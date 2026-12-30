@@ -488,7 +488,11 @@ def _windows_lock_file(handle: Any, *, exclusive: bool) -> bool:  # noqa: ANN401
             ("event", wintypes.HANDLE),
         ]
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        msg = "WinDLL is unavailable"
+        raise OSError(msg)
+    kernel32 = win_dll("kernel32", use_last_error=True)
     kernel32.LockFileEx.argtypes = [
         wintypes.HANDLE,
         wintypes.DWORD,
@@ -500,7 +504,11 @@ def _windows_lock_file(handle: Any, *, exclusive: bool) -> bool:  # noqa: ANN401
     kernel32.LockFileEx.restype = wintypes.BOOL
     overlapped = _Overlapped()
     flags = 0x1 | (0x2 if exclusive else 0)
-    file_handle = wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno()))
+    get_osfhandle = getattr(msvcrt, "get_osfhandle", None)
+    if get_osfhandle is None:
+        msg = "get_osfhandle is unavailable"
+        raise OSError(msg)
+    file_handle = wintypes.HANDLE(get_osfhandle(handle.fileno()))
     return bool(
         kernel32.LockFileEx(
             file_handle,
@@ -528,7 +536,11 @@ def _windows_unlock_file(handle: Any) -> None:  # noqa: ANN401
             ("event", wintypes.HANDLE),
         ]
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        msg = "WinDLL is unavailable"
+        raise OSError(msg)
+    kernel32 = win_dll("kernel32", use_last_error=True)
     kernel32.UnlockFileEx.argtypes = [
         wintypes.HANDLE,
         wintypes.DWORD,
@@ -538,7 +550,11 @@ def _windows_unlock_file(handle: Any) -> None:  # noqa: ANN401
     ]
     kernel32.UnlockFileEx.restype = wintypes.BOOL
     overlapped = _Overlapped()
-    file_handle = wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno()))
+    get_osfhandle = getattr(msvcrt, "get_osfhandle", None)
+    if get_osfhandle is None:
+        msg = "get_osfhandle is unavailable"
+        raise OSError(msg)
+    file_handle = wintypes.HANDLE(get_osfhandle(handle.fileno()))
     with suppress(OSError):
         kernel32.UnlockFileEx(
             file_handle,

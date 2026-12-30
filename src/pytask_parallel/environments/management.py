@@ -423,7 +423,7 @@ def _lexists(path: Path) -> bool:
 
 
 def _is_executable_file(path: Path) -> bool:
-    if not _regular_file_without_link(path):
+    if not path.is_file():
         return False
     if os.name == "posix":
         return os.access(path, os.X_OK)

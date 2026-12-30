@@ -110,7 +110,7 @@ def test_reading_values_from_legacy_flat_config_file(
             assert session.config.stash[PARALLEL_STATE].n_workers == value
     elif value != "unknown_backend":
         expected = ParallelBackend(config_value)
-        assert session.config["plugins.parallel.backend"] == expected
+        assert session.config["plugins.parallel.backend"] == expected.value
         state = session.config.stash[PARALLEL_STATE]
         if value == ParallelBackend.CUSTOM and session.exit_code == ExitCode.FAILED:
             assert state.parallel_backend in (expected, config_value)
@@ -165,8 +165,8 @@ def test_reading_values_from_canonical_config_file(
         assert state.parallel_backend == expected_backend
     else:
         expected_backend = ParallelBackend(value)
-        assert session.config["plugins.parallel.backend"] == expected_backend
-        assert session.config["parallel_backend"] == expected_backend
+        assert session.config["plugins.parallel.backend"] == expected_backend.value
+        assert session.config["parallel_backend"] == expected_backend.value
         assert state.parallel_backend == (value if enabled else expected_backend)
 
 
@@ -189,8 +189,8 @@ def test_legacy_flat_plugin_keys_warn_deprecation(tmp_path, pytestconfig):
     assert session.exit_code == ExitCode.OK
     assert session.config["plugins.parallel.n_workers"] == 2
     assert session.config["n_workers"] == 2
-    assert session.config["plugins.parallel.backend"] == ParallelBackend.THREADS
-    assert session.config["parallel_backend"] == ParallelBackend.THREADS
+    assert session.config["plugins.parallel.backend"] == ParallelBackend.THREADS.value
+    assert session.config["parallel_backend"] == ParallelBackend.THREADS.value
     state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == 2
     assert state.parallel_backend == expected_backend
@@ -307,10 +307,10 @@ def test_auto_n_workers_accepted_across_entry_points(
         assert result.exit_code == ExitCode.OK, result.output
         assert "Starting 4 workers." in result.output
         return
-    kwargs = {"paths": tmp_path}
     if route == "api":
-        kwargs["plugins.parallel.n_workers"] = "auto"
-    session = build(**kwargs)
+        session = build(paths=tmp_path, **{"plugins.parallel.n_workers": "auto"})
+    else:
+        session = build(paths=tmp_path)
     assert session.exit_code == ExitCode.OK
     assert session.config["plugins.parallel.n_workers"] == "auto"
     assert session.config["n_workers"] == "auto"
@@ -416,7 +416,7 @@ def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
     view = session.config.settings
     assert session.config.stash[PARALLEL_STATE] is state
     assert view[N_WORKERS_KEY] == 2
-    assert view[BACKEND_KEY] == ParallelBackend.THREADS
+    assert view[BACKEND_KEY] == "threads"
     workers_origin = view.get_origin(N_WORKERS_KEY)
     assert workers_origin is not None
     assert workers_origin.layer == "file"
@@ -425,8 +425,8 @@ def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
     assert backend_origin.layer == "file"
     assert session.config["plugins.parallel.n_workers"] == 2
     assert session.config["n_workers"] == 2
-    assert session.config["plugins.parallel.backend"] == ParallelBackend.THREADS
-    assert session.config["parallel_backend"] == ParallelBackend.THREADS
+    assert session.config["plugins.parallel.backend"] == ParallelBackend.THREADS.value
+    assert session.config["parallel_backend"] == ParallelBackend.THREADS.value
 
 
 @pytest.mark.parametrize("experimental", [False, True])

@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 from typing import cast
 
 import click
 from pytask import EXECUTOR_REGISTRY
 from pytask import Config
 from pytask import ConfigSchema
-from pytask import EnumChoice
 from pytask import Option
 from pytask import StashKey
 from pytask import hookimpl
@@ -23,23 +23,6 @@ EXTERNAL_DASK_ERROR = "Remove n_workers when using a Dask client or address."
 
 NAMESPACE = "parallel"
 _KNOWN_BACKEND_VALUES = frozenset(backend.value for backend in ParallelBackend)
-
-
-class _BackendChoice(EnumChoice):
-    """Keep legacy choices but allow plugin names on the experimental path."""
-
-    def convert(
-        self, value: object, param: click.Parameter | None, ctx: click.Context | None
-    ) -> object:
-        if ctx is not None and is_experimental_execution(ctx.params):
-            return value.value if isinstance(value, ParallelBackend) else value
-        try:
-            return cast("object", super().convert(value, param, ctx))
-        except click.BadParameter:
-            # Experimental execution may be enabled in configuration or by a hook
-            # wrapper after Click converts this value. Defer validation to the
-            # configuration parser, which also accepts plugin executor names.
-            return value.value if isinstance(value, ParallelBackend) else value
 
 
 def worker_count(value: object) -> int:
@@ -54,7 +37,7 @@ def worker_count(value: object) -> int:
     return value
 
 
-def _convert_worker_count(value: object) -> int | str | None:
+def _convert_worker_count(value: object) -> int | Literal["auto"] | None:
     """Validate a worker count while preserving ``None`` and ``auto``."""
     if value is None:
         return None
@@ -63,24 +46,17 @@ def _convert_worker_count(value: object) -> int | str | None:
     return worker_count(value)
 
 
-def _convert_backend(value: object) -> ParallelBackend | str | None:
-    """Normalize known backends and defer executor names to execution setup."""
-    if value is None or isinstance(value, ParallelBackend):
+def _convert_backend(value: object) -> str | None:
+    """Accept legacy enum inputs and leave executor lookup to the execution engine."""
+    if isinstance(value, ParallelBackend):
+        return value.value
+    if value is None or (isinstance(value, str) and value.strip()):
         return value
-    if isinstance(value, str):
-        if not value.strip():
-            msg = f"Expected a parallel backend name, got {value!r}."
-            raise ValueError(msg)
-        try:
-            return ParallelBackend(value)
-        except ValueError:
-            # Experimental execution accepts asyncio and named executor values.
-            return value
     msg = f"Expected a parallel backend name, got {value!r}."
     raise ValueError(msg)
 
 
-N_WORKERS_KEY = Option[int | str | None](
+N_WORKERS_KEY = Option[int | Literal["auto"] | None](
     "plugins.parallel.n_workers",
     default=None,
     converter=_convert_worker_count,
@@ -96,14 +72,17 @@ N_WORKERS_KEY = Option[int | str | None](
         type=click.STRING,
     ),
 )
-BACKEND_KEY = Option[ParallelBackend | str | None](
+BACKEND_KEY = Option[str | None](
     "plugins.parallel.backend",
     default=None,
     converter=_convert_backend,
     help="Parallel backend. Enable experimental execution for asyncio.",
     commands=("build",),
     aliases=("parallel_backend",),
-    cli=click.Option(["--parallel-backend"], type=_BackendChoice(ParallelBackend)),
+    cli=click.Option(
+        ["--parallel-backend"],
+        metavar="[" + "|".join(b.value for b in ParallelBackend) + "|NAME]",
+    ),
 )
 
 

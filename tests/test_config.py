@@ -5,9 +5,12 @@ import textwrap
 
 import pytest
 from pytask import ExitCode
+from pytask import Session
 from pytask import build
+from pytask import console
 
 from pytask_parallel import ParallelBackend
+from pytask_parallel.logging import pytask_log_session_header
 from tests.conftest import skip_if_deadlock
 
 
@@ -72,3 +75,63 @@ def test_reading_values_from_config_file(
         value = (os.cpu_count() or 1) - 1
     if value != "unknown_backend":
         assert session.config[configuration_option] == value
+
+
+@pytest.mark.parametrize(
+    ("backend", "workers", "label"),
+    [
+        ("threads", 1, "1 worker"),
+        ("threads", 4, "4 workers"),
+        ("asyncio", 1, "1 async slot · 1 sync worker"),
+        ("asyncio", 100, "100 async slots · 1 sync worker"),
+    ],
+)
+def test_header_contribution(backend, workers, label, capsys):
+    session = Session(config={"parallel_backend": backend, "n_workers": workers})
+    assert pytask_log_session_header(session) == label
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+@pytest.mark.parametrize("backend", ["threads", "asyncio"])
+def test_worker_count_in_session_header(
+    tmp_path, capsys, monkeypatch, interactive, backend
+):
+    monkeypatch.setattr(console, "is_interactive", interactive)
+    monkeypatch.setattr(console, "width", 160)
+    (tmp_path / "task_example.py").write_text(
+        "from pathlib import Path\n"
+        "def task_write(produces=Path('output.txt')): produces.touch()\n"
+        "def task_other(): pass\n"
+    )
+    if backend == "asyncio":
+        session = build(
+            paths=tmp_path,
+            n_workers=2,
+            parallel_backend=backend,
+            experimental={"execution-engine": True},
+        )
+    else:
+        session = build(paths=tmp_path, n_workers=2, parallel_backend=backend)
+    assert session.exit_code == ExitCode.OK
+    assert (tmp_path / "output.txt").exists()
+    output = capsys.readouterr().out
+    label = "2 async slots · 1 sync worker" if backend == "asyncio" else "2 workers"
+    assert output.count(label) == 1
+    if interactive:
+        assert f"{tmp_path.name} · {label} · 2 tasks" in output
+    else:
+        assert label in output.splitlines()
+
+
+@pytest.mark.parametrize("flag", ["dry_run", "explain"])
+def test_preview_omits_worker_count(tmp_path, capsys, flag):
+    session = build(
+        paths=tmp_path,
+        n_workers=2,
+        parallel_backend="threads",
+        dry_run=flag == "dry_run",
+        explain=flag == "explain",
+    )
+    assert session.exit_code == ExitCode.OK
+    assert "2 workers" not in capsys.readouterr().out

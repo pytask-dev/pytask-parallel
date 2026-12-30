@@ -14,7 +14,7 @@ dependencies = [
     "cloudpickle",
     "loky",
     "pluggy>=1.0.0",
-    "pytask>=0.7.1",
+    "pytask>=0.8",
     "rich",
 ]
 dynamic = ["version"]
@@ -145,6 +145,8 @@ exclude_also = [
     "def __repr__",
 ]
 
-# Development only. Set the released pytask minimum and remove this pin before publishing.
-[tool.uv.sources]
-pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "8b98ef7b87a85c73c963230e264ac6a3fee828d1" }
+# Draft only. Remove this override when pytask 0.8 is released.
+[tool.uv]
+override-dependencies = [
+    "pytask @ git+https://github.com/pytask-dev/pytask.git@aa4c36b27ca86b8e90db9047152d010e8f8b7db5",
+]

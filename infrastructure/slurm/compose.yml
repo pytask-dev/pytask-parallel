@@ -96,7 +96,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - scontrol ping 2>/dev/null | grep -q "is UP"
+        - pgrep -x sshd >/dev/null && scontrol ping 2>/dev/null | grep -q "is UP"
       interval: 3s
       timeout: 5s
       retries: 40
@@ -112,6 +112,14 @@ services:
         condition: service_healthy
     volumes:
       - slurm-shared:/shared
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - scontrol show node "$(hostname)" 2>/dev/null | grep -Eq 'State=(IDLE|ALLOCATED|MIXED)([[:space:]]|$)'
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
 
   compute2:
     <<: *slurm-service
@@ -123,6 +131,14 @@ services:
         condition: service_healthy
     volumes:
       - slurm-shared:/shared
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - scontrol show node "$(hostname)" 2>/dev/null | grep -Eq 'State=(IDLE|ALLOCATED|MIXED)([[:space:]]|$)'
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
 
 volumes:
   slurm-db-data:

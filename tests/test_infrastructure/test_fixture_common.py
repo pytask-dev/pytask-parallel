@@ -7,19 +7,17 @@ import importlib.util
 import json
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import cast
 
 import pytest
 
 from infrastructure import fixture_common
-from infrastructure.fixture_common import FatalFixtureError
 from infrastructure.fixture_common import FixtureError
 from infrastructure.fixture_common import format_env_exports
 from infrastructure.fixture_common import known_hosts_entry
@@ -35,6 +33,16 @@ if TYPE_CHECKING:
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INFRA = REPO_ROOT / "infrastructure"
+
+
+def _load_manage(module_name: str = "slurm_manage") -> Any:
+    manage_path = INFRA / "slurm" / "manage.py"
+    spec = importlib.util.spec_from_file_location(module_name, manage_path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_known_hosts_entry_formats_default_and_custom_port() -> None:
@@ -87,11 +95,7 @@ def test_parse_sinfo_node_states_and_health_problems() -> None:
     states = parse_sinfo_node_states(
         "compute1 idle\ncompute2 alloc*\ncompute3 drain~\nmalformed\n"
     )
-    assert states == {
-        "compute1": "idle",
-        "compute2": "alloc",
-        "compute3": "drain",
-    }
+    assert states == {"compute1": "idle", "compute2": "alloc", "compute3": "drain"}
     assert node_health_problems(states, ["compute1", "compute2"]) == []
     problems = node_health_problems(states, ["compute1", "compute3", "compute4"])
     assert any("compute3" in item and "drain" in item for item in problems)
@@ -121,26 +125,19 @@ def test_poll_until_success_and_bounded_timeout() -> None:
     with pytest.raises(FixtureError, match="Timed out"):
         poll_until(never, timeout=0.05, interval=0.01, description="nothing")
 
-    calls = {"count": 0}
 
-    def fatal() -> None:
-        calls["count"] += 1
-        msg = "container failed"
-        raise FatalFixtureError(msg)
-
-    with pytest.raises(FatalFixtureError, match="container failed"):
-        poll_until(fatal, timeout=5.0, interval=0.01)
-    assert calls["count"] == 1
-
-
-def test_restrict_private_path_windows_uses_whoami_and_icacls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _fake_windows_os(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         fixture_common,
         "os",
         type("OS", (), {"name": "nt", "environ": {}})(),
     )
+
+
+def test_restrict_private_path_windows_uses_whoami_and_icacls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_windows_os(monkeypatch)
     monkeypatch.setattr(
         fixture_common.shutil,
         "which",
@@ -153,25 +150,12 @@ def test_restrict_private_path_windows_uses_whoami_and_icacls(
     ) -> fixture_common.CommandResult:
         calls.append([str(arg) for arg in args])
         if "whoami.exe" in args[0]:
-            return fixture_common.CommandResult(
-                args=tuple(args),
-                returncode=0,
-                stdout="alice\n",
-                stderr="",
-            )
-        if len(args) == 2:
-            return fixture_common.CommandResult(
-                args=tuple(args),
-                returncode=0,
-                stdout=f"{args[1]} alice:(F)\n",
-                stderr="",
-            )
-        return fixture_common.CommandResult(
-            args=tuple(args),
-            returncode=0,
-            stdout="",
-            stderr="",
-        )
+            stdout = "alice\n"
+        elif len(args) == 2:
+            stdout = f"{args[1]} alice:(F)\n"
+        else:
+            stdout = ""
+        return fixture_common.CommandResult(tuple(args), 0, stdout, "")
 
     monkeypatch.setattr(fixture_common, "run_command", fake_run_command)
     fixture_common.restrict_private_path(tmp_path / "secret")
@@ -200,11 +184,7 @@ def test_restrict_private_path_windows_fails_closed(
     failure: str,
     expected_match: str,
 ) -> None:
-    monkeypatch.setattr(
-        fixture_common,
-        "os",
-        type("OS", (), {"name": "nt", "environ": {}})(),
-    )
+    _fake_windows_os(monkeypatch)
     missing = failure.removesuffix("-missing")
 
     def fake_which(name: str) -> str | None:
@@ -218,10 +198,10 @@ def test_restrict_private_path_windows_fails_closed(
         name = Path(str(args[0])).stem
         returncode = 5 if failure == f"{name}-nonzero" else 0
         return fixture_common.CommandResult(
-            args=tuple(args),
-            returncode=returncode,
-            stdout="alice\n" if name == "whoami" and returncode == 0 else "",
-            stderr="TOP-SECRET-CREDENTIAL" if returncode else "",
+            tuple(args),
+            returncode,
+            "alice\n" if name == "whoami" and returncode == 0 else "",
+            "TOP-SECRET-CREDENTIAL" if returncode else "",
         )
 
     monkeypatch.setattr(fixture_common.shutil, "which", fake_which)
@@ -234,17 +214,13 @@ def test_restrict_private_path_windows_fails_closed(
 def test_restrict_private_path_windows_rejects_extra_or_missing_aces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        fixture_common,
-        "os",
-        type("OS", (), {"name": "nt", "environ": {}})(),
-    )
+    _fake_windows_os(monkeypatch)
     monkeypatch.setattr(
         fixture_common.shutil,
         "which",
         lambda name: f"C:/Windows/System32/{name}.exe",
     )
-    verification_output = {"text": f"{tmp_path / 'secret'} alice:(F)\n  bob:(F)\n"}
+    output = {"text": f"{tmp_path / 'secret'} alice:(F)\n  bob:(F)\n"}
 
     def fake_run_command(
         args: list[str], **_kwargs: object
@@ -252,22 +228,22 @@ def test_restrict_private_path_windows_rejects_extra_or_missing_aces(
         if "whoami.exe" in args[0]:
             stdout = "alice\n"
         elif len(args) == 2:
-            stdout = verification_output["text"]
+            stdout = output["text"]
         else:
             stdout = ""
-        return fixture_common.CommandResult(
-            args=tuple(args), returncode=0, stdout=stdout, stderr=""
-        )
+        return fixture_common.CommandResult(tuple(args), 0, stdout, "")
 
     monkeypatch.setattr(fixture_common, "run_command", fake_run_command)
     with pytest.raises(FixtureError, match="ACL verification failed"):
         fixture_common.restrict_private_path(tmp_path / "secret")
-    verification_output["text"] = ""
+    output["text"] = ""
     with pytest.raises(FixtureError, match="ACL verification failed"):
         fixture_common.restrict_private_path(tmp_path / "secret")
 
 
-def test_restrict_private_path_posix_fails_closed_on_chmod_or_mode_mismatch() -> None:
+def test_restrict_private_path_posix_fails_closed_and_skips_windows_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     class ChmodFail:
         def chmod(self, _mode: int) -> None:
             msg = "Permission denied"
@@ -289,19 +265,23 @@ def test_restrict_private_path_posix_fails_closed_on_chmod_or_mode_mismatch() ->
     with pytest.raises(FixtureError, match="expected 0o600"):
         fixture_common._restrict_mode(cast("Path", WrongMode()), 0o600)
 
-    class GoodMode:
-        def __init__(self) -> None:
-            self.mode = 0o644
+    monkeypatch.setattr(
+        fixture_common, "os", type("OS", (), {"name": "posix", "environ": {}})()
+    )
+    modes: list[int] = []
+    monkeypatch.setattr(
+        fixture_common, "_restrict_mode", lambda _path, mode: modes.append(mode)
+    )
 
-        def chmod(self, mode: int) -> None:
-            self.mode = mode
+    def fail(*_args: object, **_kwargs: object) -> object:
+        msg = "Windows permission tooling must not run on POSIX"
+        raise AssertionError(msg)
 
-        def stat(self) -> object:
-            return type("Stat", (), {"st_mode": stat.S_IFREG | self.mode})()
-
-    good = GoodMode()
-    fixture_common._restrict_mode(cast("Path", good), 0o600)
-    assert good.mode == 0o600
+    monkeypatch.setattr(fixture_common.shutil, "which", fail)
+    monkeypatch.setattr(fixture_common, "run_command", fail)
+    fixture_common.restrict_private_path(tmp_path / "secret")
+    fixture_common.restrict_private_path(tmp_path / "private", directory=True)
+    assert modes == [0o600, 0o700]
 
 
 def test_atomic_write_text_private_fails_closed_and_cleans_temp(
@@ -339,32 +319,6 @@ def test_remove_path_verified_fails_closed(
     monkeypatch.setattr(fixture_common.shutil, "rmtree", lambda _path: None)
     with pytest.raises(FixtureError, match="still exists after removal"):
         fixture_common.remove_path_verified(target)
-
-
-def test_restrict_private_path_posix_does_not_use_windows_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        fixture_common,
-        "os",
-        type("OS", (), {"name": "posix", "environ": {}})(),
-    )
-    modes: list[int] = []
-    monkeypatch.setattr(
-        fixture_common,
-        "_restrict_mode",
-        lambda _path, mode: modes.append(mode),
-    )
-
-    def fail(*_args: object, **_kwargs: object) -> object:
-        msg = "Windows permission tooling must not run on POSIX"
-        raise AssertionError(msg)
-
-    monkeypatch.setattr(fixture_common.shutil, "which", fail)
-    monkeypatch.setattr(fixture_common, "run_command", fail)
-    fixture_common.restrict_private_path(tmp_path / "secret")
-    fixture_common.restrict_private_path(tmp_path / "private", directory=True)
-    assert modes == [0o600, 0o700]
 
 
 def test_load_live_env_disabled_returns_none() -> None:
@@ -407,16 +361,11 @@ def test_load_live_env_reads_endpoint_and_overrides(tmp_path: Path) -> None:
 
 
 def test_active_fixture_scripts_are_well_formed() -> None:
-    python_files = [
+    for path in (
         INFRA / "fixture_common.py",
         INFRA / "slurm" / "manage.py",
-        INFRA / "wsl_ssh" / "manage.py",
-        INFRA / "wsl_ssh" / "wsl_control.py",
-        INFRA / "wsl_ssh" / "wsl_server.py",
-    ]
-    for path in python_files:
-        source = path.read_text(encoding="utf-8")
-        ast.parse(source, filename=str(path))
+    ):
+        ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     bash = shutil.which("bash")
     if bash and sys.platform != "win32":
         result = subprocess.run(
@@ -429,7 +378,7 @@ def test_active_fixture_scripts_are_well_formed() -> None:
         assert result.returncode == 0, result.stderr
 
 
-def test_compose_and_docs_safety_invariants() -> None:
+def test_compose_dockerfile_sshd_and_workflow_safety_invariants() -> None:
     compose = (INFRA / "slurm" / "compose.yml").read_text(encoding="utf-8")
     assert "127.0.0.1:${PYTASK_SLURM_SSH_PORT:-22222}:22" in compose
     assert "0.0.0.0:" not in compose
@@ -438,6 +387,9 @@ def test_compose_and_docs_safety_invariants() -> None:
     assert "/var/run/docker.sock" not in compose
     assert "id_ed25519" not in compose
     assert "PYTASK_SLURM_SSH_DIR" not in compose
+    assert compose.count("scontrol show node") >= 2
+    assert "mariadb-admin" in compose
+    assert "pgrep -x sshd" in compose
     for required_mount in (
         "PYTASK_SLURM_HOST_KEY",
         "PYTASK_SLURM_HOST_PUB",
@@ -447,6 +399,7 @@ def test_compose_and_docs_safety_invariants() -> None:
         "target: /opt/fixture-ssh/authorized_keys",
     ):
         assert required_mount in compose
+
     dockerfile = (INFRA / "slurm" / "Dockerfile").read_text(encoding="utf-8")
     assert "slurmdbd" in dockerfile
     assert "openssh-server" in dockerfile
@@ -455,6 +408,17 @@ def test_compose_and_docs_safety_invariants() -> None:
     assert "chpasswd" not in dockerfile
     assert "usermod -p '*'" in dockerfile
     assert "chmod 1777 /shared" in dockerfile
+    # The inline uv pin is checksum-verified; no unpinned installer script.
+    assert "releases/download/0.14.0/" in dockerfile
+    assert "sha256sum -c" in dockerfile
+    assert (
+        "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9" in dockerfile
+    )
+    assert (
+        "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef" in dockerfile
+    )
+    assert "astral.sh" not in dockerfile
+    assert "install.sh" not in dockerfile
 
     sshd = (INFRA / "slurm" / "config" / "sshd_config").read_text(encoding="utf-8")
     for required in (
@@ -474,11 +438,11 @@ def test_compose_and_docs_safety_invariants() -> None:
     workflow = (REPO_ROOT / ".github" / "workflows" / "infrastructure.yml").read_text(
         encoding="utf-8"
     )
+    assert "runs-on: ubuntu-latest" in workflow
+    assert "manage exec --timeout" in workflow
     docker_exec_lines = re.findall(r"docker exec[^\n]*", workflow)
-    assert docker_exec_lines
     for line in docker_exec_lines:
         assert "--user pytask" in line, line
-    assert "--env HOME=/home/pytask" in workflow
     assert "uv sync --group test" in workflow
     assert "tests/test_slurm_live.py" in workflow
     assert "tests/test_slurm_basic_live.py" in workflow
@@ -488,8 +452,8 @@ def test_compose_and_docs_safety_invariants() -> None:
     assert "pytest -q tests/test_infrastructure -m live" in docs
     assert "tests/test_slurm_live.py" in docs
     assert "tests/test_slurm_basic_live.py" in docs
+    assert "wsl_ssh" not in docs
 
-    # No fixture credentials or private keys are committed.
     suspicious = [
         path
         for path in INFRA.rglob("*")
@@ -503,101 +467,22 @@ def test_compose_and_docs_safety_invariants() -> None:
     assert suspicious == []
 
 
-def test_wsl_control_validation_and_safe_remove(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    control_path = INFRA / "wsl_ssh" / "wsl_control.py"
-    spec = importlib.util.spec_from_file_location("wsl_control", control_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    valid = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest fixture"
-    assert module._validate_public_key(valid) == valid
-    with pytest.raises(module.ControlError):
-        module._validate_public_key("not-a-key")
-    with pytest.raises(module.ControlError):
-        module._validate_public_key(f"{valid}\nssh-ed25519 AAAA second")
-
-    target = tmp_path / "nested" / "target"
-    target.mkdir(parents=True)
-    (target / "file.txt").write_text("x", encoding="utf-8")
-    assert module._safe_remove_dir(target, min_parts=1000, forbidden=[]) is False
-    assert module._safe_remove_dir(target, min_parts=2, forbidden=[target]) is False
-    assert target.exists()
-    assert module._safe_remove_dir(target, min_parts=2, forbidden=[Path("/")]) is True
-    assert not target.exists()
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    marker = workspace / module.WORKSPACE_MARKER
-    marker.write_text("foreign content", encoding="utf-8")
-    assert module._valid_workspace_marker(workspace) is False
-    marker.write_text(module.WORKSPACE_MARKER_TEXT, encoding="utf-8")
-    assert module._valid_workspace_marker(workspace) is True
-    marker.unlink()
-    try:
-        marker.symlink_to(tmp_path / "other")
-    except OSError:
-        pass
-    else:
-        assert module._valid_workspace_marker(workspace) is False
-
-    def fake_linux_user(timeout: float = 10.0) -> str:
-        del timeout
-        return "fixture-user"
-
-    monkeypatch.setattr(module, "_linux_user", fake_linux_user)
-    default_args = module.build_parser().parse_args(
-        ["up", "--client-public-key", valid]
-    )
-    assert default_args.user is None
-    assert module._resolve_user(default_args.user) == ("fixture-user", "fixture-user")
-    explicit_args = module.build_parser().parse_args(
-        ["up", "--client-public-key", valid, "--user", "explicit-user"]
-    )
-    assert explicit_args.user == "explicit-user"
-    assert module._resolve_user(explicit_args.user) == (
-        "explicit-user",
-        "fixture-user",
-    )
-
-
-def test_wsl_control_safe_remove_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    control_path = INFRA / "wsl_ssh" / "wsl_control.py"
-    spec = importlib.util.spec_from_file_location("wsl_control_remove", control_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    target = tmp_path / "nested" / "target"
-    target.mkdir(parents=True)
-
-    def fail_rmtree(_path: Path) -> None:
-        msg = "busy"
-        raise OSError(msg)
-
-    monkeypatch.setattr(module.shutil, "rmtree", fail_rmtree)
-    with pytest.raises(module.ControlError, match="Could not remove fixture"):
-        module._safe_remove_dir(target, min_parts=2, forbidden=[])
-    assert target.exists()
-    monkeypatch.setattr(module.shutil, "rmtree", lambda _path: None)
-    with pytest.raises(module.ControlError, match="still exists"):
-        module._safe_remove_dir(target, min_parts=2, forbidden=[])
+def test_slurm_manage_exec_runs_as_nonprivileged_user() -> None:
+    module = _load_manage("slurm_manage_exec")
+    module._docker = lambda: "docker"
+    module._project = lambda: "test-project"
+    command = module._compose_exec_args(["bash", "-lc", "id -un"])
+    assert "--user" in command
+    assert command[command.index("--user") + 1] == "pytask"
+    assert command[command.index("--env") + 1] == "HOME=/home/pytask"
+    assert "login" in command
+    assert command[-3:] == ["bash", "-lc", "id -un"]
 
 
 def test_slurm_manage_cleanup_preserves_endpoint_on_removal_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manage_path = INFRA / "slurm" / "manage.py"
-    spec = importlib.util.spec_from_file_location("slurm_manage_cleanup", manage_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _load_manage("slurm_manage_cleanup")
     state_dir = tmp_path / "slurm"
     state_dir.mkdir()
     endpoint = tmp_path / "endpoints" / "slurm.json"
@@ -613,7 +498,7 @@ def test_slurm_manage_cleanup_preserves_endpoint_on_removal_failure(
         ),
     )
     monkeypatch.setattr(
-        module,
+        fixture_common,
         "run_command",
         lambda args, **_kwargs: fixture_common.CommandResult(
             tuple(str(arg) for arg in args), 0, "", ""
@@ -626,199 +511,43 @@ def test_slurm_manage_cleanup_preserves_endpoint_on_removal_failure(
         msg = "cannot remove"
         raise FixtureError(msg)
 
-    monkeypatch.setattr(module, "remove_path_verified", fail_remove)
+    monkeypatch.setattr(fixture_common, "remove_path_verified", fail_remove)
     args = module.build_parser().parse_args(["cleanup"])
     with pytest.raises(FixtureError, match="cannot remove"):
         module.cmd_cleanup(args)
     assert endpoint.exists()
 
 
-@pytest.mark.parametrize("server_json_state", ["missing", "corrupt"])
-def test_wsl_control_stop_server_falls_back_to_pid_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server_json_state: str
-) -> None:
-    control_path = INFRA / "wsl_ssh" / "wsl_control.py"
-    spec = importlib.util.spec_from_file_location(
-        f"wsl_control_stop_{server_json_state}", control_path
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    if server_json_state == "corrupt":
-        (state_dir / "server.json").write_text("{not-json", encoding="utf-8")
-    (state_dir / "server.pid").write_text("4242\n", encoding="utf-8")
-    alive = {"value": True}
-    kills: list[tuple[int, int]] = []
-
-    def fake_killpg(pid: int, sig: int) -> None:
-        kills.append((pid, sig))
-        alive["value"] = False
-
-    monkeypatch.setattr(module, "_is_server_pid", lambda pid: pid == 4242)
-    monkeypatch.setattr(module, "_pid_alive", lambda _pid: alive["value"])
-    monkeypatch.setattr(module.os, "killpg", fake_killpg, raising=False)
-    result = module._stop_server(state_dir)
-    assert result["stopped"] is True
-    assert result["pids"] == [4242]
-    assert kills == [(4242, signal.SIGTERM)]
-    assert not (state_dir / "server.pid").exists()
-    assert not (state_dir / "server.json").exists()
-
-
-def test_wsl_control_stop_server_preserves_metadata_when_alive(
+def test_slurm_manage_cleanup_rejects_leftover_resources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    control_path = INFRA / "wsl_ssh" / "wsl_control.py"
-    spec = importlib.util.spec_from_file_location(
-        "wsl_control_stop_alive", control_path
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    state_dir = tmp_path / "state"
+    module = _load_manage("slurm_manage_leftovers")
+    state_dir = tmp_path / "slurm"
     state_dir.mkdir()
-    (state_dir / "server.json").write_text(json.dumps({"pid": 4242}), encoding="utf-8")
-    (state_dir / "server.pid").write_text("4242\n", encoding="utf-8")
-    clock = {"now": 1000.0}
-
-    def fake_monotonic() -> float:
-        clock["now"] += 10.0
-        return clock["now"]
-
-    def ignore_killpg(_pid: int, _sig: int) -> None:
-        return
-
-    monkeypatch.setattr(module, "_is_server_pid", lambda pid: pid == 4242)
-    monkeypatch.setattr(module, "_pid_alive", lambda _pid: True)
-    monkeypatch.setattr(module.os, "killpg", ignore_killpg, raising=False)
-    monkeypatch.setattr(module.time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
-    with pytest.raises(module.ControlError, match="still alive"):
-        module._stop_server(state_dir)
-    assert (state_dir / "server.json").exists()
-    assert (state_dir / "server.pid").exists()
-
-
-def test_wsl_control_cleanup_preserves_state_when_stop_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    control_path = INFRA / "wsl_ssh" / "wsl_control.py"
-    spec = importlib.util.spec_from_file_location(
-        "wsl_control_cleanup_stop", control_path
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    (state_dir / "server.json").write_text(json.dumps({"pid": 4242}), encoding="utf-8")
-
-    def fail_stop(_state_dir: Path) -> dict[str, object]:
-        msg = "still alive"
-        raise module.ControlError(msg)
-
-    monkeypatch.setattr(module, "_stop_server", fail_stop)
-    args = module.build_parser().parse_args(["cleanup", "--state-dir", str(state_dir)])
-    with pytest.raises(module.ControlError, match="still alive"):
-        module.cmd_cleanup(args)
-    assert (state_dir / "server.json").exists()
-
-
-def test_wsl_control_overall_deadline_is_shared() -> None:
-    control_path = INFRA / "wsl_ssh" / "wsl_control.py"
-    spec = importlib.util.spec_from_file_location("wsl_control_deadline", control_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    with pytest.raises(module.ControlError, match="timeout budget"):
-        module._remaining_budget(time.monotonic() - 1.0, 5.0, step="test")
-    with pytest.raises(module.ControlError, match="timeout budget"):
-        module._prepare_toolchain(
-            Path("unused"), "3.12", 5.0, deadline=time.monotonic() - 1.0
-        )
-
-
-def test_wsl_control_run_timeout_terminates() -> None:
-    control_path = INFRA / "wsl_ssh" / "wsl_control.py"
-    spec = importlib.util.spec_from_file_location(
-        "wsl_control_run_timeout", control_path
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    with pytest.raises(module.ControlError, match="timed out"):
-        module._run(
-            [sys.executable, "-c", "import time; time.sleep(10)"],
-            timeout=0.2,
-        )
-
-
-def test_wsl_manage_defaults_to_wsl_linux_user(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manage_path = INFRA / "wsl_ssh" / "manage.py"
-    spec = importlib.util.spec_from_file_location("wsl_manage_user", manage_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.delenv("PYTASK_WSL_USER", raising=False)
-    monkeypatch.setattr(
-        module,
-        "_wsl_json",
-        lambda _args, **_kwargs: (0, {"user": "wsl-linux"}, ""),
-    )
-    assert module._linux_user() == "wsl-linux"
-    assert module._user() == "wsl-linux"
-    monkeypatch.setenv("PYTASK_WSL_USER", "windows-alias")
-    assert module._user() == "windows-alias"
-
-
-def test_wsl_manage_cleanup_preserves_endpoint_on_removal_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manage_path = INFRA / "wsl_ssh" / "manage.py"
-    spec = importlib.util.spec_from_file_location("wsl_manage_cleanup", manage_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    windows_state = tmp_path / "wsl_state"
-    windows_state.mkdir()
-    endpoint = tmp_path / "endpoints" / "ssh.json"
+    endpoint = tmp_path / "endpoints" / "slurm.json"
     endpoint.parent.mkdir()
     endpoint.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(module, "_check_wsl_available", lambda: None)
+    monkeypatch.setattr(module, "_check_docker", lambda: None)
+    monkeypatch.setattr(module, "_docker", lambda: "docker")
     monkeypatch.setattr(
         module,
-        "_wsl_json",
-        lambda *_args, **_kwargs: (
-            0,
-            {"removed_state": True, "removed_workspace": True},
-            "",
+        "_compose",
+        lambda args, **_kwargs: fixture_common.CommandResult(
+            tuple(str(arg) for arg in args), 0, "", ""
         ),
     )
-    monkeypatch.setattr(module, "_windows_state_dir", lambda: windows_state)
+
+    def fake_run_command(
+        args: list[str], **_kwargs: object
+    ) -> fixture_common.CommandResult:
+        leftover = "vol123\n" if "volume" in args else ""
+        return fixture_common.CommandResult(tuple(args), 0, leftover, "")
+
+    monkeypatch.setattr(fixture_common, "run_command", fake_run_command)
+    monkeypatch.setattr(module, "_slurm_state_dir", lambda: state_dir)
     monkeypatch.setattr(module, "_endpoint_file", lambda: endpoint)
-
-    def fail_remove(_path: Path) -> None:
-        msg = "cannot remove"
-        raise FixtureError(msg)
-
-    monkeypatch.setattr(module, "remove_path_verified", fail_remove)
     args = module.build_parser().parse_args(["cleanup"])
-    with pytest.raises(FixtureError, match="cannot remove"):
+    with pytest.raises(FixtureError, match="left Docker resources behind"):
         module.cmd_cleanup(args)
+    assert state_dir.exists()
     assert endpoint.exists()
-
-
-def test_parse_versions_from_live_probe_fixture() -> None:
-    assert ast.literal_eval("(3, 12)") >= (3, 11)

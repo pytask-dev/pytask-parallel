@@ -14,9 +14,8 @@ working but does not. Here are the references.
 
 ## Local infrastructure fixtures
 
-Live integration tests use isolated, disposable fixtures described in
-{ref}`local-infrastructure-fixtures`: a Docker-based real Slurm cluster with SSH and
-accounting, and a nonprivileged WSL2 SSH endpoint for Windows-to-Linux remote tests. See
-`infrastructure/README.md` for the short command reference and
-`docs/source/infrastructure.md` for prerequisites, environment variables, bounded
-timeouts, cleanup semantics, and CI workflows.
+Live integration tests use an isolated, disposable fixture described in
+{ref}`local-infrastructure-fixtures`: a Docker Compose real Slurm cluster with SSH,
+shared storage, and accounting. See `infrastructure/README.md` for the short command
+reference and `docs/source/infrastructure.md` for prerequisites, environment variables,
+bounded timeouts, cleanup semantics, optional Windows/WSL2 recipe, and CI workflows.

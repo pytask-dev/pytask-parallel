@@ -18,7 +18,6 @@ from uuid import NAMESPACE_URL
 from uuid import uuid4
 from uuid import uuid5
 
-import cloudpickle
 from pytask import Capacity
 from pytask import hookimpl
 
@@ -28,6 +27,8 @@ from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
+from pytask_parallel.environments.config import register_environment_support
+from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import Executor
 from pytask_parallel.remote import OrchestratedBackend
@@ -36,11 +37,14 @@ from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import prepare_task_for_serialization
+from pytask_parallel.workers.invocation import invoke_distributed
+from pytask_parallel.workers.serialization import serialize_argument
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from distributed import Client
+    from pytask import ExecutionReport
     from pytask import PTask
     from pytask import Session
     from pytask import TaskResult
@@ -58,6 +62,7 @@ def register_executors(config: dict[str, Any]) -> None:
     config["executors"].register(
         "asyncio", create_asyncio_executor, shared_memory=True, exclusive_process=False
     )
+    register_environment_support(config, "coiled", default=None)
     config["executors"].register(
         "coiled", create_coiled_executor, shared_memory=False, exclusive_process=False
     )
@@ -80,9 +85,24 @@ def register_executors(config: dict[str, Any]) -> None:
 def pytask_unconfigure(session: Session) -> None:
     """Discard custom builders registered by the project."""
     registry.reset()
+    manager = session.config.pop("_environment_manager", None)
+    if manager is not None:
+        close = getattr(manager, "close", None)
+        if callable(close):
+            close()
     runner = session.config.pop("_remote_runner", None)
     if runner is not None:
         runner.shutdown()
+
+
+@hookimpl
+def pytask_execute_task_process_report(
+    session: Session, report: ExecutionReport
+) -> None:
+    """Stop scheduling after one infrastructure provisioning failure."""
+    exc_info = getattr(report, "exc_info", None)
+    if exc_info is not None and isinstance(exc_info[1], ProvisioningError):
+        session.should_stop = True
 
 
 @hookimpl
@@ -232,21 +252,6 @@ def _task_key(task: PTask) -> str:
     return f"pytask_{label}_{token}-0{uuid4().hex}"
 
 
-def _distributed_argument(argument: PTask | Payload) -> bytes | Payload:
-    """Keep staged payloads intact and send direct task definitions by value."""
-    if isinstance(argument, Payload):
-        return argument
-    # Dask may pickle a graph by reference even after registering the
-    # task module with cloudpickle. Serialize direct arguments by value.
-    prepare_task_for_serialization(argument, distributed=True)
-    return cloudpickle.dumps(argument)
-
-
-def _invoke_distributed(func: Callable[..., _T], data: bytes | Payload) -> _T:
-    """Decode direct tasks on the worker and leave staged payloads intact."""
-    return func(cloudpickle.loads(data) if isinstance(data, bytes) else data)
-
-
 class CoiledBackend(Generic[_Arg, _T]):
     """Bind one callable per route, leaving cluster lifetime to Coiled."""
 
@@ -264,13 +269,13 @@ class CoiledBackend(Generic[_Arg, _T]):
     def initialize(self) -> None:
         """Provision the lazy Coiled client once on the orchestration loop."""
         self._function = self._factory(**self._options)(
-            partial(_invoke_distributed, self.func)
+            partial(invoke_distributed, self.func)
         )
         _ = self._function.client
 
     def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
         """Forward a unique key with a stable task prefix."""
-        data = _distributed_argument(argument)
+        data = serialize_argument(argument)
         job = self._function.submit(data, key=_task_key(task))
         return _as_future(job)
 
@@ -363,9 +368,9 @@ class DaskBackend(Generic[_Arg, _T]):
 
     def submit(self, task: PTask, argument: _Arg) -> Future[_T]:
         """Submit with an independent key to prevent reuse across task runs."""
-        data = _distributed_argument(argument)
+        data = serialize_argument(argument)
         job = self.client.submit(
-            _invoke_distributed, self.func, data, key=_task_key(task)
+            invoke_distributed, self.func, data, key=_task_key(task)
         )
         return _as_future(job)
 

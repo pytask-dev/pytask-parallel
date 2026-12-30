@@ -1,0 +1,596 @@
+from __future__ import annotations
+
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.store import LocalDirectoryStore
+
+
+def test_ensure_creates_private_layout(tmp_path):
+    root = tmp_path / "store"
+    store = LocalDirectoryStore(root)
+
+    assert store.root == root
+    store.ensure()
+    store.ensure()
+
+    assert root.is_dir()
+    for name in ("envs", "sources", "locks", "logs", "tmp"):
+        assert (root / name).is_dir()
+    if os.name == "posix":
+        for path in (
+            root,
+            *(root / name for name in ("envs", "sources", "locks", "logs", "tmp")),
+        ):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission semantics")
+def test_ensure_rejects_world_writable_root(tmp_path):
+    root = tmp_path / "store"
+    root.mkdir()
+    root.chmod(0o777)
+    store = LocalDirectoryStore(root)
+
+    with pytest.raises(ProvisioningError) as excinfo:
+        store.ensure()
+
+    assert excinfo.value.code == "PYTASK-STORE-300"
+    assert excinfo.value.phase == "store"
+    assert excinfo.value.log_path is None
+    assert "world-writable" in str(excinfo.value)
+
+
+def test_env_metadata_roundtrip_is_atomic(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "abc123"
+    metadata = {
+        "schema": 1,
+        "provider": "uv",
+        "root": "env-root",
+        "nested": {"a": [1, 2]},
+        "unicode": "ä",
+    }
+
+    store.write_env_metadata(key, metadata)
+
+    env_dir = store.env_dir(key)
+    assert (env_dir / "metadata.json").is_file()
+    assert store.read_env_metadata(key) == metadata
+    assert sorted(path.name for path in env_dir.iterdir()) == ["metadata.json"]
+
+    store.write_env_metadata(key, {"provider": "pixi"})
+    assert store.read_env_metadata(key) == {"provider": "pixi"}
+    assert sorted(path.name for path in env_dir.iterdir()) == ["metadata.json"]
+
+
+def test_write_env_metadata_preserves_old_file_on_replace_failure(
+    tmp_path, monkeypatch
+):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "abc123"
+    store.write_env_metadata(key, {"version": 1})
+    env_dir = store.env_dir(key)
+
+    def fail_replace(_src, _dst):
+        msg = "simulated replace failure"
+        raise OSError(msg)
+
+    monkeypatch.setattr("pytask_parallel.environments.store.os.replace", fail_replace)
+
+    with pytest.raises(OSError, match="simulated replace failure"):
+        store.write_env_metadata(key, {"version": 2})
+
+    assert store.read_env_metadata(key) == {"version": 1}
+    assert sorted(path.name for path in env_dir.iterdir()) == ["metadata.json"]
+
+
+def test_read_env_metadata_missing(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+
+    with pytest.raises(ProvisioningError) as excinfo:
+        store.read_env_metadata("missing")
+
+    assert excinfo.value.code == "PYTASK-ENV-150"
+    assert excinfo.value.phase == "verify"
+    assert excinfo.value.log_path is None
+    assert "Missing environment metadata" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("content", ["{not json", "[1, 2]", "null", '"text"'])
+def test_read_env_metadata_rejects_invalid_json(tmp_path, content):
+    store = LocalDirectoryStore(tmp_path / "store")
+    env_dir = store.env_dir("broken")
+    env_dir.mkdir(parents=True)
+    (env_dir / "metadata.json").write_text(content, encoding="utf-8")
+
+    with pytest.raises(ProvisioningError) as excinfo:
+        store.read_env_metadata("broken")
+
+    assert excinfo.value.code == "PYTASK-ENV-150"
+    assert excinfo.value.phase == "verify"
+    assert excinfo.value.log_path is None
+
+
+def test_read_env_metadata_rejects_undecodable_file(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    env_dir = store.env_dir("binary")
+    env_dir.mkdir(parents=True)
+    (env_dir / "metadata.json").write_bytes(b"\xff\xfe\x00")
+
+    with pytest.raises(ProvisioningError) as excinfo:
+        store.read_env_metadata("binary")
+
+    assert excinfo.value.code == "PYTASK-ENV-150"
+    assert excinfo.value.phase == "verify"
+
+
+def test_env_ready_requires_complete_marker(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    key = "abc"
+    env_dir = store.env_dir(key)
+
+    assert not store.env_ready(key)
+    store.write_env_metadata(key, {"provider": "uv"})
+    assert not store.env_ready(key)
+    assert not (env_dir / "complete").exists()
+
+    store.mark_env_ready(key)
+
+    assert store.env_ready(key)
+    marker = env_dir / "complete"
+    assert marker.is_file()
+    assert json.loads(marker.read_text(encoding="utf-8")) == {
+        "key": key,
+        "schema": 1,
+    }
+
+    marker.unlink()
+    assert not store.env_ready(key)
+
+
+def test_remove_env_retains_log_and_handles_read_only_files(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    key = "abc"
+    log_path = store.env_log(key)
+    assert log_path == store.root / "logs" / f"{key}.log"
+    store.ensure()
+    log_path.write_text("prepare failed\n", encoding="utf-8")
+
+    store.write_env_metadata(key, {"provider": "uv"})
+    store.mark_env_ready(key)
+    env_dir = store.env_dir(key)
+    read_only_file = env_dir / "bin" / "tool"
+    read_only_file.parent.mkdir(parents=True)
+    read_only_file.write_text("content", encoding="utf-8")
+    read_only_file.chmod(stat.S_IREAD)
+
+    store.remove_env(key)
+
+    assert not env_dir.exists()
+    assert not store.env_ready(key)
+    assert log_path.read_text(encoding="utf-8") == "prepare failed\n"
+
+    store.remove_env(key)
+
+
+def test_source_lifecycle(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    digest = "a" * 64
+    source_dir = store.source_dir(digest)
+
+    assert source_dir == store.root / "sources" / digest
+    assert not source_dir.exists()
+    assert not store.source_ready(digest)
+    assert not source_dir.exists()
+
+    store.mark_source_ready(digest)
+
+    assert source_dir.is_dir()
+    assert (source_dir / "complete").is_file()
+    assert store.source_ready(digest)
+    marker = json.loads((source_dir / "complete").read_text(encoding="utf-8"))
+    assert marker["digest"] == digest
+
+    (source_dir / "payload.txt").write_text("data", encoding="utf-8")
+    store.remove_source(digest)
+
+    assert not source_dir.exists()
+    assert not store.source_ready(digest)
+    store.remove_source(digest)
+
+
+BAD_NAMES = [
+    "",
+    ".",
+    "..",
+    "../escape",
+    "a/b",
+    "a\\b",
+    "a b",
+    "a!b",
+    "key\n",
+    "ä",
+]
+
+
+@pytest.mark.parametrize("bad", BAD_NAMES)
+@pytest.mark.parametrize(
+    "method",
+    [
+        "env_dir",
+        "env_ready",
+        "read_env_metadata",
+        "write_env_metadata",
+        "mark_env_ready",
+        "remove_env",
+        "env_log",
+        "source_dir",
+        "source_ready",
+        "mark_source_ready",
+        "remove_source",
+        "lock",
+    ],
+)
+def test_invalid_names_rejected(tmp_path, bad, method):
+    store = LocalDirectoryStore(tmp_path / "store")
+    method_obj = getattr(store, method)
+
+    if method == "lock":
+
+        def invoke():
+            with method_obj(bad, timeout=0.01):
+                pass
+    elif method == "write_env_metadata":
+
+        def invoke():
+            method_obj(bad, {"provider": "uv"})
+    else:
+
+        def invoke():
+            method_obj(bad)
+
+    with pytest.raises(ProvisioningError) as excinfo:
+        invoke()
+
+    assert excinfo.value.code == "PYTASK-STORE-302"
+    assert excinfo.value.phase == "store"
+    assert excinfo.value.log_path is None
+    assert not (tmp_path / "escape").exists()
+
+
+def test_allowed_key_characters_are_accepted(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    key = "A-z_0.9-abc"
+
+    assert store.env_dir(key) == store.root / "envs" / key
+    assert store.env_log(key) == store.root / "logs" / f"{key}.log"
+    assert store.source_dir(key) == store.root / "sources" / key
+
+
+def test_lock_excludes_threads_and_times_out(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    acquired = threading.Event()
+    release = threading.Event()
+    errors = []
+
+    def holder():
+        try:
+            with store.lock("shared", timeout=2.0):
+                acquired.set()
+                release.wait(timeout=5.0)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    try:
+        assert acquired.wait(timeout=2.0)
+        lock_dir = store.root / "locks" / "shared.lock"
+        assert lock_dir.is_dir()
+        owner_path = lock_dir / "owner.json"
+        assert owner_path.is_file()
+        owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        assert owner["pid"] == os.getpid()
+        assert owner["host"] == socket.gethostname()
+        assert "created" in owner
+
+        with (
+            pytest.raises(ProvisioningError) as excinfo,
+            store.lock("shared", timeout=0.15),
+        ):
+            pass
+
+        assert excinfo.value.code == "PYTASK-STORE-301"
+        assert excinfo.value.phase == "store"
+        assert excinfo.value.log_path is None
+        assert str(lock_dir) in str(excinfo.value)
+        assert excinfo.value.remediation
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+
+    assert not thread.is_alive()
+    assert not errors
+    lock_dir = store.root / "locks" / "shared.lock"
+    assert not lock_dir.exists()
+
+    with store.lock("shared", timeout=0.5):
+        assert lock_dir.is_dir()
+    assert not lock_dir.exists()
+
+
+def test_lock_waits_for_release_and_allows_other_keys(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    first_acquired = threading.Event()
+    release = threading.Event()
+    second_acquired = threading.Event()
+    errors = []
+
+    def first():
+        try:
+            with store.lock("key", timeout=2.0):
+                first_acquired.set()
+                release.wait(timeout=2.0)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def second():
+        try:
+            with store.lock("key", timeout=2.0):
+                second_acquired.set()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    first_thread = threading.Thread(target=first)
+    second_thread = threading.Thread(target=second)
+    first_thread.start()
+    try:
+        assert first_acquired.wait(timeout=2.0)
+        with store.lock("other", timeout=0.5):
+            pass
+        second_thread.start()
+        assert not second_acquired.wait(timeout=0.1)
+    finally:
+        release.set()
+        first_thread.join(timeout=2.0)
+        second_thread.join(timeout=2.0)
+
+    assert not errors
+    assert second_acquired.is_set()
+    assert not (store.root / "locks" / "key.lock").exists()
+
+
+def test_lock_times_out_against_active_disk_owner(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "external"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    owner = {
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "created": time.time() - 3600,
+    }
+    owner_path = lock_dir / "owner.json"
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+
+    started = time.monotonic()
+    with (
+        pytest.raises(ProvisioningError) as excinfo,
+        store.lock(key, timeout=0.15),
+    ):
+        pass
+    elapsed = time.monotonic() - started
+
+    assert excinfo.value.code == "PYTASK-STORE-301"
+    assert elapsed < 1.0
+    assert lock_dir.is_dir()
+    assert json.loads(owner_path.read_text(encoding="utf-8")) == owner
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        {
+            "pid": 999_999_999,
+            "host": socket.gethostname(),
+            "created": time.time(),
+        },
+    ],
+    ids=["dead-pid"],
+)
+def test_lock_takes_over_stale_owner(tmp_path, owner):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "stale"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    (lock_dir / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+
+    with store.lock(key, timeout=0.5):
+        new_owner = json.loads((lock_dir / "owner.json").read_text(encoding="utf-8"))
+        assert new_owner["pid"] == os.getpid()
+        assert new_owner["host"] == socket.gethostname()
+
+    assert not lock_dir.exists()
+
+
+def test_lock_takes_over_old_ownerless_lock_dir(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "orphan"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    old_timestamp = time.time() - 3600
+    os.utime(lock_dir, (old_timestamp, old_timestamp))
+
+    with store.lock(key, timeout=0.5):
+        assert lock_dir.is_dir()
+
+    assert not lock_dir.exists()
+
+
+def test_lock_released_after_exception(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    lock_dir = store.root / "locks" / "boom.lock"
+
+    def raise_inside_lock():
+        with store.lock("boom", timeout=0.5):
+            assert lock_dir.is_dir()
+            msg = "boom"
+            raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        raise_inside_lock()
+
+    assert not lock_dir.exists()
+    with store.lock("boom", timeout=0.5):
+        assert lock_dir.is_dir()
+    assert not lock_dir.exists()
+
+
+def test_lock_blocks_another_process(tmp_path):
+    root = tmp_path / "store"
+    store = LocalDirectoryStore(root)
+    store.ensure()
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    script = "\n".join(
+        [
+            "import time",
+            "from pathlib import Path",
+            "from pytask_parallel.environments.store import LocalDirectoryStore",
+            f"store = LocalDirectoryStore(Path({str(root)!r}))",
+            "with store.lock('cross', timeout=10.0):",
+            f"    Path({str(ready)!r}).write_text('ready', encoding='utf-8')",
+            "    deadline = time.monotonic() + 30.0",
+            (
+                f"    while not Path({str(release)!r}).exists() "
+                "and time.monotonic() < deadline:"
+            ),
+            "        time.sleep(0.02)",
+        ]
+    )
+    process = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not ready.exists():
+            if process.poll() is not None:
+                stdout, stderr = process.communicate()
+                pytest.fail(f"subprocess exited early: {stdout}\n{stderr}")
+            if time.monotonic() > deadline:
+                pytest.fail("subprocess did not acquire the lock in time")
+            time.sleep(0.02)
+
+        with (
+            pytest.raises(ProvisioningError) as excinfo,
+            store.lock("cross", timeout=0.2),
+        ):
+            pass
+
+        assert excinfo.value.code == "PYTASK-STORE-301"
+        lock_dir = root / "locks" / "cross.lock"
+        assert lock_dir.is_dir()
+
+        release.write_text("go", encoding="utf-8")
+        stdout, stderr = process.communicate(timeout=15.0)
+        assert process.returncode == 0, f"{stdout}\n{stderr}"
+        assert not lock_dir.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5.0)
+
+
+def test_remote_owner_with_fresh_heartbeat_is_not_reaped(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "remote-live"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    owner = {
+        "pid": 424242,
+        "host": "another-host",
+        "created": time.time() - 3600,
+        "token": "live",
+    }
+    owner_path = lock_dir / "owner.json"
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+    heartbeat = lock_dir / "heartbeat"
+    heartbeat.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+    recent = time.time() - 2.0
+    os.utime(heartbeat, (recent, recent))
+
+    with pytest.raises(ProvisioningError) as excinfo, store.lock(key, timeout=0.15):
+        pass
+    assert excinfo.value.code == "PYTASK-STORE-301"
+    assert lock_dir.is_dir()
+    assert json.loads(owner_path.read_text(encoding="utf-8")) == owner
+
+    old = time.time() - 3600
+    os.utime(heartbeat, (old, old))
+    with store.lock(key, timeout=1.0):
+        assert lock_dir.is_dir()
+        new_owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        assert new_owner["host"] == socket.gethostname()
+    assert not lock_dir.exists()
+
+
+def test_remote_owner_without_heartbeat_waits_for_heartbeat_grace(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "legacy-remote"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    owner = {
+        "pid": 424242,
+        "host": "another-host",
+        "created": time.time() - 2.0,
+        "token": "legacy",
+    }
+    owner_path = lock_dir / "owner.json"
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+
+    with pytest.raises(ProvisioningError), store.lock(key, timeout=0.15):
+        pass
+    assert lock_dir.is_dir()
+    assert json.loads(owner_path.read_text(encoding="utf-8")) == owner
+
+
+def test_lock_writes_initial_heartbeat_before_yielding(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    with store.lock("heartbeat-initial", timeout=0.1):
+        heartbeat = store.root / "locks" / "heartbeat-initial.lock" / "heartbeat"
+        assert heartbeat.is_file()
+        assert float(heartbeat.read_text(encoding="utf-8").strip()) > 0
+
+
+def test_fresh_ownerless_lock_waits_for_short_grace(tmp_path):
+    store = LocalDirectoryStore(tmp_path / "store")
+    store.ensure()
+    key = "ownerless-live"
+    lock_dir = store.root / "locks" / f"{key}.lock"
+    lock_dir.mkdir()
+    with pytest.raises(ProvisioningError), store.lock(key, timeout=0.15):
+        pass
+    assert lock_dir.is_dir()

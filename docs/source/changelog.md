@@ -14,6 +14,15 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   scheduled extended runs.
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
+- Add lazy [environment provisioning](environment_provisioning.md) for opt-in executors
+  with `uv.lock`, `pixi.lock`, or prebuilt Apptainer images and content-addressed source
+  snapshots, resolving environment policy from nested deployment configuration without
+  side effects during validation. Locked uv/Pixi environments delegate resolution,
+  installation and validation to those tools; unsupported workspace, local-path and
+  activation-script layouts fail explicitly in the initial support matrix.
+  ({issue}`246`)
+- Add shared worker bootstrap, runtime identity validation, a process entry point and
+  staged-invocation helpers for executor-owned workers. ({pull}`251`)
 
 ## 0.6.0 - 2026-12-26
 

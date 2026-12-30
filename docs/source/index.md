@@ -26,6 +26,7 @@ quickstart
 experimental_execution
 coiled
 dask
+environment_provisioning
 custom_executors
 remote_backends
 api

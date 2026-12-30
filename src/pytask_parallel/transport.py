@@ -15,15 +15,17 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import Protocol
 
-import cloudpickle
 from pytask import PPathNode
 from pytask import TaskResult
 from pytask.tree_util import tree_leaves
 
 from pytask_parallel.typing import is_local_path
 from pytask_parallel.utils import prepare_task_for_serialization
+from pytask_parallel.workers.pickling import TaskPickler
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pytask import PTask
     from pytask import TaskWorker
 
@@ -116,7 +118,7 @@ def _dump(value: object, root: Path, ids: dict[Path, int]) -> bytes:
         return None
 
     stream = BytesIO()
-    pickler = cloudpickle.CloudPickler(stream)
+    pickler = TaskPickler(stream)
     pickler.persistent_id = identify
     pickler.dump(value)
     return stream.getvalue()
@@ -254,6 +256,13 @@ def _prepare_parent(path: Path, mounts: frozenset[PurePath]) -> None:
 
 
 def run_remote_task(payload: Payload, worker: TaskWorker) -> RemoteResult:
+    """Run with the caller's existing worker policy."""
+    return run_staged_task(payload, worker.run)
+
+
+def run_staged_task(
+    payload: Payload, execute: Callable[[PTask], TaskResult]
+) -> RemoteResult:
     """Run in a fresh workspace and collect files before releasing it."""
     with TemporaryDirectory(prefix="pytask-") as directory:
         root = Path(directory)
@@ -264,7 +273,7 @@ def run_remote_task(payload: Payload, worker: TaskWorker) -> RemoteResult:
             transfer.materialize(artifact, paths[i])
 
         task = _load(payload.task, paths)
-        result = worker.run(task)
+        result = execute(task)
         files = {}
         if result.exc_info is None:
             try:

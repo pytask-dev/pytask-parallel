@@ -68,11 +68,14 @@ def pytask_post_parse(config: dict[str, Any]) -> None:
     if is_experimental_execution(config):
         # A fresh worker may still be importing transport during plugin discovery.
         from pytask_parallel import adapters  # noqa: PLC0415
+        from pytask_parallel.environments.config import configure_environments  # noqa: PLC0415
         from pytask_parallel.transports import configure_transports  # noqa: PLC0415
 
         if isinstance(config["_named_executors"], dict):
             configure_transports(config)
+
         adapters.register_executors(config)
+        configure_environments(config)
         config["pm"].register(adapters)
         if config["pdb"] or config["trace"]:
             if config.get("_named_executors"):

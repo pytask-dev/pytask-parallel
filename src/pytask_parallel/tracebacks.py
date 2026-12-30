@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import linecache
+import os
 from dataclasses import dataclass
 from dataclasses import field
 from importlib.metadata import version
@@ -19,6 +21,8 @@ from rich.syntax import Syntax
 from rich.text import Text
 from rich.traceback import Trace
 from rich.traceback import Traceback as RichTraceback
+
+from pytask_parallel.environments.activation import mapped_source_path
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -37,6 +41,20 @@ RICH_VERSION = version("rich")
 SourceExcerpts: TypeAlias = dict[tuple[str, int], tuple[int, str]]
 
 
+def _source_path(filename: str) -> Path:
+    path = Path(filename)
+    raw = os.environ.get("PYTASK_SOURCE_MAP")
+    if not raw:
+        return path
+    try:
+        mapping = json.loads(raw)
+    except ValueError:
+        return path
+    if not isinstance(mapping, dict):
+        return path
+    return mapped_source_path(path, mapping)
+
+
 def capture_source_excerpts(trace: Trace) -> SourceExcerpts:
     """Collect bounded source excerpts while worker files are still available."""
     excerpts: SourceExcerpts = {}
@@ -46,10 +64,11 @@ def capture_source_excerpts(trace: Trace) -> SourceExcerpts:
         if key in excerpts or frame.filename.startswith("<"):
             continue
         try:
-            if not Path(frame.filename).is_file():
+            source = _source_path(frame.filename)
+            if not source.is_file():
                 continue
-            linecache.checkcache(frame.filename)
-            lines = linecache.getlines(frame.filename)
+            linecache.checkcache(str(source))
+            lines = linecache.getlines(str(source))
         except (OSError, UnicodeError, ValueError):
             continue
         if not 1 <= frame.lineno <= len(lines):

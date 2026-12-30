@@ -77,10 +77,6 @@ class ArtifactStoreLike(Protocol):
         """Return whether a source snapshot is complete and usable."""
         ...
 
-    def mark_source_ready(self, digest: str) -> None:
-        """Mark a materialized source snapshot as ready."""
-        ...
-
     def remove_source(self, digest: str) -> None:
         """Delete a partial source snapshot."""
         ...
@@ -921,29 +917,14 @@ def snapshot_workspace(  # noqa: C901
             )
         digest = build.digest
 
-        def _artifacts_ready() -> bool:
-            if not store.source_ready(digest):
-                return False
-            destination = Path(store.source_dir(digest))
-            return all(
-                (
-                    (destination / _TREE_NAME).is_dir(),
-                    (destination / _MANIFEST_NAME).is_file(),
-                    (destination / _ARCHIVE_NAME).is_file(),
-                )
-            )
-
-        if _artifacts_ready():
+        if store.source_ready(digest):
             return _prepared_workspace(root, store, digest)
         with store.lock(f"source-{digest}"):
-            if _artifacts_ready():
-                return _prepared_workspace(root, store, digest)
             if store.source_ready(digest):
-                store.remove_source(digest)
+                return _prepared_workspace(root, store, digest)
             try:
                 destination = Path(store.source_dir(digest))
                 _materialize_source(destination, build)
-                store.mark_source_ready(digest)
             except ProvisioningError:
                 _cleanup_failed_source(store, digest)
                 raise
@@ -959,15 +940,3 @@ def snapshot_workspace(  # noqa: C901
                     details=f"{type(exc).__name__}: {exc}",
                 ) from exc
         return _prepared_workspace(root, store, digest)
-
-
-class WorkspaceManager:
-    """Small wrapper around :func:`snapshot_workspace` bound to a store."""
-
-    def __init__(self, store: ArtifactStoreLike) -> None:
-        """Store the artifact store used for snapshots."""
-        self._store = store
-
-    def snapshot(self, spec: WorkspaceSpec) -> PreparedWorkspace:
-        """Snapshot a workspace using the bound artifact store."""
-        return snapshot_workspace(spec, self._store)

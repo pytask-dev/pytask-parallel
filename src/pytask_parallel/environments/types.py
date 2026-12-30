@@ -7,7 +7,6 @@ import json
 import os
 import platform
 import sys
-from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -15,12 +14,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
-from typing import cast
-
-from pytask_parallel.environments.errors import ProvisioningError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 ProviderName = Literal["uv", "pixi", "existing", "image"]
 ProviderSelection = ProviderName | Literal["auto"]
@@ -31,7 +30,7 @@ SCHEMA_VERSION = 1
 
 
 def canonical_json(value: object) -> str:
-    """Encode a value deterministically for cache keys and manifests."""
+    """Encode a value deterministically for manifests and runtime identities."""
     return json.dumps(
         value,
         sort_keys=True,
@@ -44,15 +43,6 @@ def canonical_json(value: object) -> str:
 def digest_json(value: object) -> str:
     """Hash a value using its canonical JSON representation."""
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
-
-
-def file_digest(path: Path) -> str:
-    """Hash file bytes with SHA-256."""
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _libc_version() -> str | None:
@@ -111,7 +101,7 @@ class TargetPlatform:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> TargetPlatform:
-        """Create a target from configuration or stored metadata."""
+        """Create a target from configuration or remote metadata."""
         return cls(
             os=str(value["os"]),
             arch=str(value["arch"]),
@@ -124,7 +114,7 @@ class TargetPlatform:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the target for metadata and cache keys."""
+        """Serialize the target for remote protocol data."""
         return {
             "os": self.os,
             "arch": self.arch,
@@ -162,7 +152,7 @@ class Selection:
     pixi_environment: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the selection into canonical key input."""
+        """Serialize the selection for protocol data."""
         return {
             "groups": list(self.groups),
             "extras": list(self.extras),
@@ -209,11 +199,8 @@ class EnvironmentSpec:
     store: Path = Path(".pytask/store")
     target: TargetPlatform | None = None
     source_roots: tuple[str, ...] = (".",)
-    lock_digest: str | None = None
-    manifest_digest: str = ""
     image_uri: str | None = None
     image_runtime: ImageRuntime = "apptainer"
-    schema_version: int = SCHEMA_VERSION
 
     def with_target(self, target: TargetPlatform | None) -> EnvironmentSpec:
         """Return a copy with a resolved target."""
@@ -245,7 +232,6 @@ class PreparedEnvironment:
     path_prefixes: tuple[Path, ...] = ()
     environment: Mapping[str, str] = field(default_factory=dict)
     source_roots: tuple[str, ...] = ()
-    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_spec(  # noqa: PLR0913
@@ -254,11 +240,10 @@ class PreparedEnvironment:
         *,
         key: str,
         root: Path,
-        launch_prefix: Sequence[str] = (),
+        launch_prefix: tuple[str, ...] | list[str] = (),
         executable: Path | None = None,
-        path_prefixes: Sequence[Path] = (),
+        path_prefixes: tuple[Path, ...] | list[Path] = (),
         environment: Mapping[str, str] | None = None,
-        metadata: Mapping[str, Any] | None = None,
     ) -> PreparedEnvironment:
         """Create a consistent template from one environment spec."""
         return cls(
@@ -270,80 +255,7 @@ class PreparedEnvironment:
             path_prefixes=tuple(path_prefixes),
             environment=dict(environment or {}),
             source_roots=spec.source_roots,
-            metadata=dict(metadata or {}),
         )
-
-    @classmethod
-    def from_metadata(cls, key: str, data: Mapping[str, Any]) -> PreparedEnvironment:
-        """Load a prepared environment from JSON metadata."""
-        code = "PYTASK-ENV-150"
-        remediation = "Remove the cached environment and prepare it again."
-        stored_key = data.get("key")
-        if stored_key is not None and stored_key != key:
-            msg = f"Environment metadata key {stored_key!r} does not match {key!r}."
-            raise ProvisioningError(code, msg, phase="verify", remediation=remediation)
-        provider = data.get("provider")
-        root = data.get("root")
-        if (
-            not isinstance(provider, str)
-            or provider not in PROVIDER_NAMES
-            or not isinstance(root, str)
-        ):
-            msg = "Environment metadata has invalid provider or root fields."
-            raise ProvisioningError(code, msg, phase="verify", remediation=remediation)
-        provider_name = cast("ProviderName", provider)
-        raw_executable = data.get("executable")
-        if raw_executable is not None and not isinstance(raw_executable, str):
-            msg = "Environment metadata has an invalid executable field."
-            raise ProvisioningError(code, msg, phase="verify", remediation=remediation)
-        raw_prefixes = data.get("path_prefixes", ())
-        raw_roots = data.get("source_roots", ())
-        raw_env = data.get("environment", {})
-        raw_metadata = data.get("metadata", {})
-        raw_launch = data.get("launch_prefix", ())
-        if (
-            not isinstance(raw_prefixes, (list, tuple))
-            or not isinstance(raw_roots, (list, tuple))
-            or not isinstance(raw_launch, (list, tuple))
-            or not isinstance(raw_env, Mapping)
-            or not isinstance(raw_metadata, Mapping)
-            or not all(isinstance(item, str) for item in raw_prefixes)
-            or not all(isinstance(item, str) for item in raw_roots)
-            or not all(isinstance(item, str) for item in raw_launch)
-        ):
-            msg = "Environment metadata contains invalid field types."
-            raise ProvisioningError(code, msg, phase="verify", remediation=remediation)
-        try:
-            return cls(
-                key=key,
-                provider=provider_name,
-                root=Path(root),
-                executable=Path(raw_executable) if raw_executable else None,
-                launch_prefix=tuple(raw_launch),
-                path_prefixes=tuple(Path(p) for p in raw_prefixes),
-                environment={str(k): str(v) for k, v in raw_env.items()},
-                source_roots=tuple(raw_roots),
-                metadata=dict(raw_metadata),
-            )
-        except (TypeError, ValueError) as error:
-            msg = f"Invalid cached environment metadata for {key!r}: {error}"
-            raise ProvisioningError(
-                code, msg, phase="verify", remediation=remediation
-            ) from error
-
-    def to_metadata(self) -> dict[str, Any]:
-        """Serialize into JSON-compatible metadata."""
-        return {
-            "key": self.key,
-            "provider": self.provider,
-            "root": str(self.root),
-            "executable": str(self.executable) if self.executable is not None else None,
-            "launch_prefix": list(self.launch_prefix),
-            "path_prefixes": [str(p) for p in self.path_prefixes],
-            "environment": dict(self.environment),
-            "source_roots": list(self.source_roots),
-            "metadata": dict(self.metadata),
-        }
 
 
 @dataclass(frozen=True)

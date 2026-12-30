@@ -1,47 +1,35 @@
-# ruff: noqa: ARG001, ARG002, ARG005, PLR0913
+# ruff: noqa: ARG002, ARG005, PLR0913
 from __future__ import annotations
 
-import json
 import os
-import shutil
 import sys
 import threading
 import time
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from typing import Literal
 
 import pytest
 
 from pytask_parallel.environments import manager as manager_module
-from pytask_parallel.environments.activation import build_activation
-from pytask_parallel.environments.config import configure_environments
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.manager import RuntimeManager
-from pytask_parallel.environments.providers import UvProvider
-from pytask_parallel.environments.runner import LocalRunner
 from pytask_parallel.environments.types import EnvironmentSpec
 from pytask_parallel.environments.types import PreparedEnvironment
-from pytask_parallel.environments.types import PreparedWorkspace
-from pytask_parallel.environments.types import ResolveContext
-from pytask_parallel.environments.types import Selection
+from pytask_parallel.environments.types import ProviderName
 from pytask_parallel.environments.types import WorkspaceSpec
-from pytask_parallel.environments.types import local_target_platform
 
 
 class FakeProvider:
-    def __init__(self, *, fail: bool = False, delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        *,
+        fail: Exception | None = None,
+        delay: float = 0.0,
+        fail_on_remove: bool = False,
+    ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.fail = fail
         self.delay = delay
-
-    def key_inputs(self, spec, target):
-        return {
-            "provider": spec.provider,
-            "lock": spec.lock_digest,
-            "target": target.to_dict(),
-        }
 
     def prepare(
         self,
@@ -49,32 +37,49 @@ class FakeProvider:
         target,
         *,
         key,
-        store,
+        build_dir,
         project_root,
         runner,
         cancel,
-        log,
     ):
-        self.calls.append({"action": "prepare", "key": key, "root": project_root})
-        env_root = store.env_dir(key) / "env"
-        env_root.mkdir(parents=True, exist_ok=True)
+        self.calls.append(
+            {
+                "provider": spec.provider,
+                "key": key,
+                "build_dir": build_dir,
+                "project_root": project_root,
+            }
+        )
         if self.delay:
             time.sleep(self.delay)
-        if self.fail:
-            msg = "PYTASK-ENV-130"
-            raise ProvisioningError(msg, "boom", phase="prepare", log_path=log)
-        python = env_root / "python"
+        if self.fail is not None:
+            raise self.fail
+        if spec.provider == "image":
+            image = build_dir / "image.sif"
+            image.write_bytes(b"image")
+            return PreparedEnvironment.from_spec(
+                spec,
+                key=key,
+                root=image,
+                launch_prefix=(
+                    spec.image_runtime,
+                    "exec",
+                    str(image),
+                    "python",
+                ),
+            )
+        env_root = build_dir / "env"
+        env_root.mkdir(parents=True, exist_ok=True)
+        python = env_root / ("python.exe" if os.name == "nt" else "python")
         python.write_text("", encoding="utf-8")
-        log.write_text("prepared", encoding="utf-8")
-        return PreparedEnvironment(
+        return PreparedEnvironment.from_spec(
+            spec,
             key=key,
-            provider="uv",
             root=env_root,
             executable=python,
             launch_prefix=(str(python),),
             path_prefixes=(env_root,),
             environment={"VIRTUAL_ENV": str(env_root)},
-            source_roots=(".",),
         )
 
 
@@ -82,23 +87,29 @@ def make_spec(
     root: Path,
     store: Path,
     *,
-    provider: Literal["uv", "existing"] = "uv",
-    lock_digest: str | None = "lock-sha",
+    provider: ProviderName = "uv",
+    **extra: Any,
 ) -> EnvironmentSpec:
     return EnvironmentSpec(
         name="test",
         provider=provider,
         root=root,
         store=store,
-        lock_digest=lock_digest,
-        manifest_digest="manifest-sha",
+        **extra,
     )
 
 
-def test_prepare_cache_reuse_and_source_only_change(tmp_path, monkeypatch):
+def make_project(tmp_path: Path) -> Path:
     project = tmp_path / "project"
     project.mkdir()
     (project / "task.py").write_text("VALUE = 1\n", encoding="utf-8")
+    return project
+
+
+def test_prepare_once_per_build_and_source_snapshot_variation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
     store_root = tmp_path / "store"
     provider = FakeProvider()
     monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
@@ -108,89 +119,130 @@ def test_prepare_cache_reuse_and_source_only_change(tmp_path, monkeypatch):
     workspace = WorkspaceSpec(root=project)
     runtime = manager.ensure_runtime(spec, workspace)
 
-    assert [call["action"] for call in provider.calls] == ["prepare"]
-    assert (store_root / "envs" / runtime.environment.key / "complete").is_file()
+    assert [call["provider"] for call in provider.calls] == ["uv"]
+    assert runtime.environment.root.parent == provider.calls[0]["build_dir"]
+    assert provider.calls[0]["build_dir"].parent == store_root / "builds"
     activation = runtime.activate()
     assert activation.argv_prefix == (str(runtime.environment.executable),)
     assert str(runtime.workspace.root) in activation.extra_sys_path
 
-    # A fresh manager reuses the cached environment.
-    second = RuntimeManager()
-    runtime2 = second.ensure_runtime(spec, workspace)
-    assert sum(call["action"] == "prepare" for call in provider.calls) == 1
-    assert runtime2.environment.key == runtime.environment.key
-    assert runtime2.workspace.digest == runtime.workspace.digest
+    same = manager.ensure_runtime(spec, workspace)
+    assert same.environment.root == runtime.environment.root
+    assert same.workspace.digest == runtime.workspace.digest
+    assert len(provider.calls) == 1
 
-    # Source-only edit gets a new snapshot but reuses the same environment key.
+    # A different workspace policy creates a new snapshot in the same build
+    # while reusing the already prepared environment.
     (project / "task.py").write_text("VALUE = 2\n", encoding="utf-8")
-    third = RuntimeManager()
-    runtime3 = third.ensure_runtime(spec, workspace)
-    assert sum(call["action"] == "prepare" for call in provider.calls) == 1
-    assert runtime3.environment.key == runtime.environment.key
-    assert runtime3.workspace.digest != runtime.workspace.digest
-    assert (runtime3.workspace.root / "task.py").read_text(
-        encoding="utf-8"
-    ) == "VALUE = 2\n"
+    changed_workspace = WorkspaceSpec(root=project, exclude=("ignored",))
+    changed = manager.ensure_runtime(spec, changed_workspace)
+    assert changed.environment.root == runtime.environment.root
+    assert changed.workspace.digest != runtime.workspace.digest
+    assert (changed.workspace.root / "task.py").read_text(encoding="utf-8") == (
+        "VALUE = 2\n"
+    )
+    assert len(provider.calls) == 1
+
+    manager.close()
+    assert not provider.calls[0]["build_dir"].exists()
+    # Source snapshots remain content-addressed artifacts.
+    assert runtime.workspace.root.is_dir()
+
+    # A new build gets its own isolated build directory and re-prepares.
+    second = RuntimeManager()
+    fresh = second.ensure_runtime(spec, workspace)
+    assert len(provider.calls) == 2
+    assert provider.calls[1]["build_dir"] != provider.calls[0]["build_dir"]
+    assert fresh.environment.root != runtime.environment.root
+    second.close()
 
 
-def test_existing_provider_skips_snapshot_and_store(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("", encoding="utf-8")
+def test_existing_provider_skips_snapshot_and_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    store_root = tmp_path / "store"
 
-    def forbidden(name):
+    def forbidden(name: str) -> object:
         msg = f"provider {name} not needed for existing"
         raise AssertionError(msg)
 
     monkeypatch.setattr(manager_module, "provider_for", forbidden)
     manager = RuntimeManager()
-    spec = make_spec(project, tmp_path / "store", provider="existing", lock_digest=None)
+    spec = make_spec(project, store_root, provider="existing")
     runtime = manager.ensure_runtime(spec, WorkspaceSpec(root=project))
     assert runtime.environment.provider == "existing"
     assert runtime.workspace.digest == ""
     assert runtime.workspace.root == project
     assert runtime.activate().argv_prefix == (sys.executable,)
-    assert not (tmp_path / "store").exists()
+    assert not store_root.exists()
+    manager.close()
 
 
-def test_prepare_failure_cleans_partial_env_and_keeps_log(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("", encoding="utf-8")
+def test_prepare_failure_cleans_partial_build_and_caches_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
     store_root = tmp_path / "store"
-    provider = FakeProvider(fail=True)
+    provider = FakeProvider(
+        fail=ProvisioningError("PYTASK-ENV-130", "boom", phase="prepare")
+    )
     monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-
     manager = RuntimeManager()
     spec = make_spec(project, store_root)
     with pytest.raises(ProvisioningError, match="boom"):
         manager.ensure_runtime(spec, WorkspaceSpec(root=project))
+    build_dir = provider.calls[0]["build_dir"]
+    assert not build_dir.exists()
+    assert not list((store_root / "builds").iterdir())
 
-    key = manager.environment_key(spec, local_target_platform())
-    assert not (store_root / "envs" / key).exists()
-    assert (store_root / "logs" / f"{key}.log").exists()
+    with pytest.raises(ProvisioningError, match="boom"):
+        manager.ensure_runtime(spec, WorkspaceSpec(root=project))
+    assert len(provider.calls) == 1
+    manager.close()
 
 
-def test_concurrent_prepare_runs_once(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("", encoding="utf-8")
+def test_generic_failure_is_redacted_and_cleanup_preserves_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
     store_root = tmp_path / "store"
-    provider = FakeProvider(delay=0.15)
+    provider = FakeProvider(
+        fail=RuntimeError("failed https://user:secret@example.test/pkg?token=abc")
+    )
     monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    with pytest.raises(ProvisioningError) as exc_info:
+        manager.ensure_runtime(
+            make_spec(project, store_root), WorkspaceSpec(root=project)
+        )
+    text = str(exc_info.value)
+    assert "secret" not in text
+    assert "token=abc" not in text
+    assert "PYTASK-ENV-130" in text
+    assert not provider.calls[0]["build_dir"].exists()
+    manager.close()
 
+
+def test_concurrent_prepare_runs_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    store_root = tmp_path / "store"
+    provider = FakeProvider(delay=0.1)
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
     manager = RuntimeManager()
     spec = make_spec(project, store_root)
-    workspace_spec = WorkspaceSpec(root=project)
-    results: list[str] = []
+    workspace = WorkspaceSpec(root=project)
+    results: list[Path] = []
     errors: list[BaseException] = []
     barrier = threading.Barrier(2)
 
     def run() -> None:
         try:
             barrier.wait()
-            runtime = manager.ensure_runtime(spec, workspace_spec)
-            results.append(runtime.environment.key)
+            runtime = manager.ensure_runtime(spec, workspace)
+            results.append(runtime.environment.root)
         except BaseException as error:  # noqa: BLE001
             errors.append(error)
 
@@ -199,363 +251,280 @@ def test_concurrent_prepare_runs_once(tmp_path, monkeypatch):
         thread.start()
     for thread in threads:
         thread.join()
-
-    assert not errors
+    assert errors == []
     assert len(results) == 2
-    assert len(set(results)) == 1
-    assert sum(call["action"] == "prepare" for call in provider.calls) == 1
+    assert results[0] == results[1]
+    assert len(provider.calls) == 1
+    manager.close()
 
 
-def test_corrupt_metadata_triggers_reprepare(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("", encoding="utf-8")
+def test_concurrent_builds_have_isolated_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
     store_root = tmp_path / "store"
-    provider = FakeProvider()
+    provider = FakeProvider(delay=0.1)
     monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-
-    manager = RuntimeManager()
-    spec = make_spec(project, store_root)
-    workspace = WorkspaceSpec(root=project)
-    runtime = manager.ensure_runtime(spec, workspace)
-    metadata_path = store_root / "envs" / runtime.environment.key / "metadata.json"
-    metadata_path.write_text("{}", encoding="utf-8")
-
+    first = RuntimeManager()
     second = RuntimeManager()
-    runtime2 = second.ensure_runtime(spec, workspace)
-    assert runtime2.environment.key == runtime.environment.key
-    assert [call["action"] for call in provider.calls] == [
-        "prepare",
-        "prepare",
-    ]
-
-
-def test_failure_is_cached_per_manager(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("", encoding="utf-8")
-    store_root = tmp_path / "store"
-    provider = FakeProvider(fail=True)
-    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-
-    manager = RuntimeManager()
     spec = make_spec(project, store_root)
     workspace = WorkspaceSpec(root=project)
-    for _ in range(2):
-        with pytest.raises(ProvisioningError, match="boom"):
-            manager.ensure_runtime(spec, workspace)
-    assert sum(call["action"] == "prepare" for call in provider.calls) == 1
+    results: dict[str, Any] = {}
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
 
+    def run(name: str, manager: RuntimeManager) -> None:
+        try:
+            barrier.wait()
+            runtime = manager.ensure_runtime(spec, workspace)
+            results[name] = runtime
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
 
-def test_store_inside_workspace_is_excluded_from_snapshot(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("", encoding="utf-8")
-    store_root = tmp_path / "project" / "store"
-    store_root.mkdir()
-    (store_root / "sentinel.txt").write_text("do not snapshot", encoding="utf-8")
-    provider = FakeProvider()
-    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-
-    manager = RuntimeManager()
-    spec = make_spec(project, store_root)
-    runtime = manager.ensure_runtime(spec, WorkspaceSpec(root=project))
-    manifest = json.loads(
-        (runtime.workspace.manifest_path or Path()).read_text(encoding="utf-8")
-    )
-    paths = [entry["path"] for entry in manifest["entries"]]
-    assert all(not path.startswith("store") for path in paths)
-    assert not (runtime.workspace.root / "store").exists()
-
-
-def test_snapshot_with_one_environment_excludes_sibling_store(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "pyproject.toml").write_text(
-        """\
-[project]
-name = "demo"
-version = "0.1.0"
-requires-python = ">=3.11"
-""",
-        encoding="utf-8",
-    )
-    (project / "uv.lock").write_text(
-        """\
-version = 1
-
-[[package]]
-name = "demo"
-version = "0.1.0"
-source = { virtual = "." }
-""",
-        encoding="utf-8",
-    )
-    (project / "task.py").write_text("value = 1\n", encoding="utf-8")
-    for name in ("store-a", "store-b"):
-        store = project / name
-        store.mkdir()
-        (store / "sentinel.txt").write_text("do not snapshot", encoding="utf-8")
-    config: dict[str, Any] = {
-        "root": project,
-        "environments": {
-            "first": {"type": "uv", "store": "store-a"},
-            "second": {"type": "uv", "store": "store-b"},
-        },
-    }
-    configure_environments(config)
-    provider = FakeProvider()
-    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-
-    runtime = RuntimeManager().ensure_runtime(
-        config["_environments"]["first"],
-        config["_workspace_spec"],
-    )
-    manifest = json.loads(
-        (runtime.workspace.manifest_path or Path()).read_text(encoding="utf-8")
-    )
-    paths = [entry["path"] for entry in manifest["entries"]]
-    assert "task.py" in paths
-    assert all(not path.startswith(("store-a", "store-b")) for path in paths)
-
-
-def test_activation_merges_provider_pythonpath_and_preserves_workdir(tmp_path):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("", encoding="utf-8")
-
-    prepared_env = PreparedEnvironment(
-        key="k",
-        provider="pixi",
-        root=tmp_path / "env",
-        path_prefixes=(tmp_path / "env" / "bin",),
-        environment={"PYTHONPATH": "/provider"},
-    )
-    prepared_workspace = PreparedWorkspace(
-        digest="d",
-        root=project,
-        source_map={str(project): str(project / "snapshot")},
-    )
-    activation = build_activation(
-        prepared_env,
-        prepared_workspace,
-        base_env={"PATH": "", "PYTHONPATH": "/base"},
-        fallback_python=sys.executable,
-    )
-    assert activation.working_directory == project
-    assert activation.environment["PYTHONPATH"].split(os.pathsep) == [
-        str(project),
-        "/provider",
+    threads = [
+        threading.Thread(target=run, args=("first", first)),
+        threading.Thread(target=run, args=("second", second)),
     ]
-    assert activation.environment["PATH"].endswith(os.defpath)
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert len(provider.calls) == 2
+    first_build = results["first"].environment.root.parent
+    second_build = results["second"].environment.root.parent
+    assert first_build != second_build
+    first.close()
+    assert not first_build.exists()
+    assert second_build.exists()
+    second.close()
+    assert not second_build.exists()
 
 
-def test_missing_interpreter_is_reported(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("", encoding="utf-8")
+def test_close_waits_for_in_flight_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
     store_root = tmp_path / "store"
-    provider = FakeProvider()
+    entered = threading.Event()
+    release = threading.Event()
 
-    def missing(
-        spec, target, *, key, store, project_root, runner, cancel, log, **kwargs
-    ):
-        provider.calls.append({"action": "prepare"})
-        return PreparedEnvironment(
-            key=key,
-            provider="uv",
-            root=store.env_dir(key),
-            executable=tmp_path / "missing-python",
-            launch_prefix=(str(tmp_path / "missing-python"),),
+    class BlockingProvider(FakeProvider):
+        def prepare(self, spec, target, **kwargs):
+            entered.set()
+            assert release.wait(timeout=5)
+            return super().prepare(spec, target, **kwargs)
+
+    provider = BlockingProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    errors: list[BaseException] = []
+
+    def prepare() -> None:
+        try:
+            manager.ensure_runtime(
+                make_spec(project, store_root), WorkspaceSpec(root=project)
+            )
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    thread = threading.Thread(target=prepare)
+    thread.start()
+    assert entered.wait(timeout=5)
+    closer = threading.Thread(target=manager.close)
+    closer.start()
+    time.sleep(0.05)
+    assert closer.is_alive()
+    release.set()
+    thread.join(timeout=5)
+    closer.join(timeout=5)
+    assert errors == []
+    assert not closer.is_alive()
+    assert not provider.calls[0]["build_dir"].exists()
+
+
+def test_closed_manager_rejects_new_work(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+    manager = RuntimeManager()
+    manager.close()
+    with pytest.raises(RuntimeError, match="closed runtime manager"):
+        manager.ensure_runtime(
+            make_spec(project, tmp_path / "store"),
+            WorkspaceSpec(root=project),
         )
 
-    provider.prepare = missing  # type: ignore[method-assign]
+
+def test_activation_merges_provider_pythonpath_and_preserves_workdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+
+    class PathProvider(FakeProvider):
+        def prepare(self, spec, target, **kwargs):
+            prepared = super().prepare(spec, target, **kwargs)
+            return PreparedEnvironment(
+                key=prepared.key,
+                provider=prepared.provider,
+                root=prepared.root,
+                executable=prepared.executable,
+                launch_prefix=prepared.launch_prefix,
+                path_prefixes=prepared.path_prefixes,
+                environment={
+                    **prepared.environment,
+                    "PYTHONPATH": "/provider/python",
+                    "PROVIDER_FLAG": "1",
+                },
+                source_roots=spec.source_roots,
+            )
+
+    provider = PathProvider()
     monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
     manager = RuntimeManager()
-    spec = make_spec(project, store_root)
-    with pytest.raises(ProvisioningError) as exc:
-        manager.ensure_runtime(spec, WorkspaceSpec(root=project))
-    assert exc.value.code == "PYTASK-ENV-140"
-    key = manager.environment_key(spec, local_target_platform())
-    assert not (store_root / "envs" / key).exists()
-
-
-def test_image_reuse_binds_current_snapshot(tmp_path):
-    project = tmp_path / "project"
-    project.mkdir()
-    image = tmp_path / "runtime.sif"
-    image.write_bytes(b"image")
-    spec = EnvironmentSpec(
-        "test", "image", project, store=tmp_path / "store", image_uri=str(image)
+    runtime = manager.ensure_runtime(
+        make_spec(project, tmp_path / "store"), WorkspaceSpec(root=project)
     )
-    workspace = WorkspaceSpec(root=project)
-    first = RuntimeManager().ensure_runtime(spec, workspace)
-    (project / "task.py").write_text("value = 2", encoding="utf-8")
-    second = RuntimeManager().ensure_runtime(spec, workspace)
-    assert first.environment.key == second.environment.key
-    old, new = first.workspace.root, second.workspace.root
-    assert old != new
-    command = second.activate().argv_prefix
-    assert f"{new}:{new}" in command
-    assert f"{old}:{old}" not in command
-    assert f"{project}:{project}" in command
+    activation = runtime.activate(base_env={"PATH": "/usr/bin"})
+    parts = activation.environment["PYTHONPATH"].split(os.pathsep)
+    assert str(runtime.workspace.root) in parts
+    assert "/provider/python" in parts
+    assert activation.environment["PROVIDER_FLAG"] == "1"
+    assert activation.working_directory == project
+    assert activation.environment["PYTHONDONTWRITEBYTECODE"] == "1"
+    manager.close()
 
 
-@pytest.mark.skipif(not shutil.which("uv"), reason="requires uv")
-def test_uv_cache_reuse_and_manifest_change(tmp_path, monkeypatch):
-    monkeypatch.setenv("UV_OFFLINE", "1")
-    monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
-    project = tmp_path / "project"
-    project.mkdir()
-    manifest = project / "pyproject.toml"
-    content = '[project]\nname = "demo"\nversion = "1.0"\nrequires-python = ">=3.11"\n'
-    manifest.write_text(content, encoding="utf-8")
-    result = LocalRunner().run(["uv", "lock", "--python", sys.executable], cwd=project)
-    assert result.returncode == 0, result.output
-    context = ResolveContext(
-        "test", project, Selection(), sys.executable, tmp_path / "store", None
-    )
-    provider = UvProvider()
-    workspace = WorkspaceSpec(root=project)
-    spec = provider.resolve(context)
-    first = RuntimeManager().ensure_runtime(spec, workspace)
-    python = first.environment.executable
-    assert python is not None
-    assert python.is_file()
-    if os.name == "posix":
-        assert python.is_symlink()
-        assert not python.resolve().is_relative_to(first.environment.root)
-    second = RuntimeManager().ensure_runtime(spec, workspace)
-    assert second.environment.key == first.environment.key
-
-    manifest.write_text(
-        content + 'dependencies = ["missing-dependency"]\n', encoding="utf-8"
-    )
-    changed = provider.resolve(context)
-    assert changed.manifest_digest != spec.manifest_digest
-    with pytest.raises(ProvisioningError) as error:
-        RuntimeManager().ensure_runtime(changed, workspace)
-    assert error.value.code == "PYTASK-ENV-130"
-    assert python.is_file()
-
-
-def test_cache_hit_repairs_missing_interpreter_and_mismatched_provider(
-    tmp_path, monkeypatch
-):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("value = 1\n", encoding="utf-8")
-    store_root = tmp_path / "store"
+def test_image_reuse_binds_current_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    sif = project / "base.sif"
+    sif.write_bytes(b"image")
     provider = FakeProvider()
     monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-
-    spec = make_spec(project, store_root)
-    workspace = WorkspaceSpec(root=project)
-    runtime = RuntimeManager().ensure_runtime(spec, workspace)
-    metadata_path = store_root / "envs" / runtime.environment.key / "metadata.json"
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    metadata["provider"] = "pixi"
-    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
-
-    second = RuntimeManager().ensure_runtime(spec, workspace)
-    assert second.environment.provider == "uv"
-    assert sum(call["action"] == "prepare" for call in provider.calls) == 2
-
-    assert second.environment.executable is not None
-    second.environment.executable.unlink()
-    third = RuntimeManager().ensure_runtime(spec, workspace)
-    assert third.environment.executable is not None
-    assert third.environment.executable.is_file()
-    assert sum(call["action"] == "prepare" for call in provider.calls) == 3
-
-
-def test_generic_prepare_exception_keeps_log_path(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    store_root = tmp_path / "store"
-    provider = FakeProvider()
-
-    def explode(*args, **kwargs):
-        msg = "unexpected"
-        raise RuntimeError(msg)
-
-    provider.prepare = explode  # type: ignore[method-assign]
-    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-    spec = make_spec(project, store_root)
-    with pytest.raises(ProvisioningError) as exc:
-        RuntimeManager().ensure_runtime(spec, WorkspaceSpec(root=project))
-    assert exc.value.code == "PYTASK-ENV-130"
-    assert exc.value.log_path is not None
-    assert exc.value.log_path.parent.is_dir()
-
-
-def test_relative_store_resolves_against_project_root(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("value = 1\n", encoding="utf-8")
-    other = tmp_path / "elsewhere"
-    other.mkdir()
-    monkeypatch.chdir(other)
-    provider = FakeProvider()
-    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-    spec = EnvironmentSpec(
-        name="test",
-        provider="uv",
-        root=project,
-        store=Path(".pytask/store"),
-        lock_digest="lock",
-        manifest_digest="manifest",
-    )
-    runtime = RuntimeManager().ensure_runtime(spec, WorkspaceSpec(root=project))
-    assert (project / ".pytask" / "store" / "envs" / runtime.environment.key).is_dir()
-    assert not (other / ".pytask").exists()
-
-
-def test_store_equal_to_workspace_root_is_rejected(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setattr(manager_module, "provider_for", lambda name: FakeProvider())
-    spec = make_spec(project, project)
-    with pytest.raises(ProvisioningError, match="dedicated subdirectory"):
-        RuntimeManager().ensure_runtime(spec, WorkspaceSpec(root=project))
-
-
-def test_local_image_is_excluded_from_snapshot(tmp_path):
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "task.py").write_text("value = 1\n", encoding="utf-8")
-    image = project / "base.sif"
-    image.write_bytes(b"image")
-    spec = EnvironmentSpec(
-        "test",
-        "image",
+    manager = RuntimeManager()
+    spec = make_spec(
         project,
-        store=tmp_path / "store",
-        image_uri=str(image),
+        tmp_path / "store",
+        provider="image",
+        image_uri=str(sif),
+        image_runtime="apptainer",
     )
-    runtime = RuntimeManager().ensure_runtime(spec, WorkspaceSpec(root=project))
-    manifest = json.loads(
-        (runtime.workspace.manifest_path or Path()).read_text(encoding="utf-8")
+    first = manager.ensure_runtime(spec, WorkspaceSpec(root=project))
+    (project / "task.py").write_text("VALUE = 2\n", encoding="utf-8")
+    second = manager.ensure_runtime(
+        spec, WorkspaceSpec(root=project, exclude=("ignored",))
     )
-    paths = [entry["path"] for entry in manifest["entries"]]
-    assert "base.sif" not in paths
-    assert "task.py" in paths
+    assert first.workspace.digest != second.workspace.digest
+    assert first.environment.root == second.environment.root
+    assert len(provider.calls) == 1
+    command = second.activate().argv_prefix
+    assert f"{second.workspace.root}:{second.workspace.root}" in command
+    assert f"{project}:{project}" in command
+    manager.close()
 
 
-def test_cached_source_roots_are_refreshed(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    project.mkdir()
+def test_store_inside_workspace_is_excluded_from_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    store_root = project / "custom-store"
+    store_root.mkdir()
+    (store_root / "old.txt").write_text("old", encoding="utf-8")
     provider = FakeProvider()
     monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
-    spec = make_spec(project, tmp_path / "store")
-    workspace = PreparedWorkspace(digest="", root=project)
     manager = RuntimeManager()
-    first = manager.ensure_environment(spec, local_target_platform(), workspace)
-    second = manager.ensure_environment(
-        replace(spec, source_roots=("src", ".")),
-        local_target_platform(),
-        workspace,
+    runtime = manager.ensure_runtime(
+        make_spec(project, store_root), WorkspaceSpec(root=project)
     )
-    assert first.source_roots == (".",)
-    assert second.source_roots == ("src", ".")
-    assert sum(call["action"] == "prepare" for call in provider.calls) == 1
+    assert not (runtime.workspace.root / "custom-store").exists()
+    assert provider.calls[0]["build_dir"].is_relative_to(store_root)
+    manager.close()
+
+
+def test_local_image_is_excluded_from_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    sif = project / "base.sif"
+    sif.write_bytes(b"image")
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    runtime = manager.ensure_runtime(
+        make_spec(
+            project,
+            tmp_path / "store",
+            provider="image",
+            image_uri=str(sif),
+            image_runtime="apptainer",
+        ),
+        WorkspaceSpec(root=project),
+    )
+    assert not (runtime.workspace.root / "base.sif").exists()
+    manager.close()
+
+
+def test_relative_store_resolves_against_project_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    manager.ensure_runtime(
+        make_spec(project, Path("custom-store")), WorkspaceSpec(root=project)
+    )
+    build_dir = provider.calls[0]["build_dir"]
+    assert build_dir.is_relative_to(project / "custom-store")
+    manager.close()
+    assert not build_dir.exists()
+
+
+def test_store_equal_to_workspace_root_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: FakeProvider())
+    manager = RuntimeManager()
+    with pytest.raises(ProvisioningError) as exc_info:
+        manager.ensure_runtime(make_spec(project, project), WorkspaceSpec(root=project))
+    assert exc_info.value.code == "PYTASK-ENV-102"
+    manager.close()
+
+
+def test_workspace_sync_off_keeps_live_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    runtime = manager.ensure_runtime(
+        make_spec(project, tmp_path / "store"),
+        WorkspaceSpec(root=project, sync="off"),
+    )
+    assert runtime.workspace.digest == ""
+    assert runtime.workspace.root == project
+    assert runtime.workspace.archive is None
+    manager.close()
+
+
+def test_workspace_failure_is_cached_per_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    store_root = tmp_path / "store"
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    missing = tmp_path / "missing"
+    with pytest.raises(ProvisioningError):
+        manager.ensure_runtime(
+            make_spec(project, store_root), WorkspaceSpec(root=missing)
+        )
+    with pytest.raises(ProvisioningError):
+        manager.ensure_runtime(
+            make_spec(project, store_root), WorkspaceSpec(root=missing)
+        )
+    assert provider.calls == []
+    manager.close()

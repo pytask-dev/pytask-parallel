@@ -34,26 +34,71 @@ __all__ = [
 
 _SENSITIVE_FLAGS = frozenset(
     {
+        "--access-key",
+        "--access-token",
         "--api-key",
+        "--api-token",
         "--auth-token",
-        "--index-url",
+        "--client-secret",
+        "--credential",
+        "--credentials",
         "--extra-index-url",
+        "--index-url",
+        "--key",
+        "--passphrase",
+        "--passwd",
         "--password",
+        "--private-key",
+        "--refresh-token",
+        "--secret",
         "--token",
     }
 )
+_QUOTED_OR_WORD = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&#;,]+)"""
 _URL_CREDENTIALS = re.compile(r"(://)[^/@\s]+@")
 _URL_QUERY_SECRETS = re.compile(
-    r"(?i)([?&](?:token|password|passwd|key|secret|auth)=)[^&\s]+"
+    r"(?i)([?&#;](?:[^=&#;\s]*[_-])?"
+    r"(?:token|password|passwd|passphrase|pwd|key|secret|auth|credentials?|"
+    r"signature)(?:[_-][^=&#;\s]*)?=)"
+    r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^&#;\s]+)'
+)
+_SENSITIVE_ARGUMENT_PATTERN = re.compile(
+    r"(?i)(--(?:api[-_]?key|api[-_]?token|auth[-_]?token|access[-_]?key|"
+    r"access[-_]?token|client[-_]?secret|credential|credentials|passphrase|"
+    r"password|passwd|refresh[-_]?token|private[-_]?key|"
+    r"token|secret|key)(?:=|\s+))"
+    rf"({_QUOTED_OR_WORD})"
+)
+_SENSITIVE_ASSIGNMENT_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)"
+    rf"({_QUOTED_OR_WORD})"
+)
+_SENSITIVE_ENV_PATTERN = re.compile(
+    r"(?i)(?:^|_)(?:token|secret|password|passwd|passphrase|pwd|credential|"
+    r"credentials|key|apikey|accesskey|privatekey|auth|cookie|signature)(?:_|$)"
+    r"|(?:password|passwd|passphrase|secret|token|credentials?|pwd)$"
 )
 
 
+def _redact_assignments(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if _SENSITIVE_ENV_PATTERN.search(name) is None:
+            return match.group(0)
+        return f"{name}{match.group(2)}***"
+
+    return _SENSITIVE_ASSIGNMENT_PATTERN.sub(replace, text)
+
+
 def _redact_text(text: str) -> str:
-    return _URL_QUERY_SECRETS.sub(r"\1***", _URL_CREDENTIALS.sub(r"\1***@", text))
+    redacted = _URL_CREDENTIALS.sub(r"\1***@", text)
+    redacted = _URL_QUERY_SECRETS.sub(r"\1***", redacted)
+    redacted = _SENSITIVE_ARGUMENT_PATTERN.sub(r"\1***", redacted)
+    return _redact_assignments(redacted)
 
 
 def redact_text(text: str) -> str:
-    """Redact credentials from user-visible text and logs."""
+    """Redact credentials and secret argument values from user-visible text."""
     return _redact_text(text)
 
 
@@ -115,7 +160,7 @@ def _redact_argv(argv: Sequence[str]) -> list[str]:
             if key in _SENSITIVE_FLAGS:
                 redacted.append(f"{key}=***")
                 continue
-        redacted.append(_URL_CREDENTIALS.sub(r"\1***@", argument))
+        redacted.append(redact_text(argument))
     return redacted
 
 
@@ -265,7 +310,7 @@ class LocalRunner:
                     process.wait(timeout=5)
             reader.join(timeout=5)
 
-        redacted_output = _redact_text("".join(chunks))
+        redacted_output = redact_text("".join(chunks))
         output = redacted_output
         if output:
             _append_log(log, output)

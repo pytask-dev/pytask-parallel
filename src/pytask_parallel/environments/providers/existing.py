@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from typing import Any
 
-from pytask_parallel.environments.providers.base import environment_key_inputs
 from pytask_parallel.environments.providers.base import spec_from_context
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import ProviderName
@@ -28,32 +26,8 @@ class ExistingProvider:
     name: ProviderName = "existing"
 
     def resolve(self, context: ResolveContext) -> EnvironmentSpec:
-        """Resolve an existing environment with no lock or manifest digest."""
-        return spec_from_context(
-            context,
-            "existing",
-            lock_digest=None,
-            manifest_digest="",
-            source_roots=(".",),
-        )
-
-    def key_inputs(
-        self, spec: EnvironmentSpec, target: TargetPlatform
-    ) -> dict[str, Any]:
-        """Return cache-key inputs for an existing environment."""
-        return environment_key_inputs(spec, target)
-
-    def validate(
-        self,
-        spec: EnvironmentSpec,
-        target: TargetPlatform,
-        *,
-        project_root: Path,
-        runner: CommandRunner,
-        log: Path,
-    ) -> None:
-        """Validate nothing for the existing environment."""
-        del spec, target, project_root, runner, log
+        """Resolve an existing environment with no lock or manifest identity."""
+        return spec_from_context(context, "existing", source_roots=(".",))
 
     def prepare(  # noqa: PLR0913
         self,
@@ -61,13 +35,11 @@ class ExistingProvider:
         target: TargetPlatform,
         *,
         key: str,
-        store: Any,  # noqa: ANN401
+        build_dir: Path,
         project_root: Path,
-        source_root: Path | None = None,
         runner: CommandRunner,
         cancel: Event,
-        log: Path,
     ) -> PreparedEnvironment:
         """Return a no-op prepared environment rooted at the project."""
-        del target, store, source_root, runner, cancel, log
+        del target, build_dir, runner, cancel
         return PreparedEnvironment.from_spec(spec, key=key, root=project_root)

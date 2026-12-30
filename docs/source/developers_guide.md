@@ -61,5 +61,7 @@ fresh process when the environment or snapshot changes and must close its own re
 Every invocation runs through the base `TaskWorker.run` / `TaskWorker.run_async`
 contract; there are no core worker lifecycle hooks or shared session cache.
 
-Snapshots also exclude every configured in-project environment store and local image
-path, not only the store of the environment currently being prepared.
+Snapshots also exclude every configured in-project scratch store and local image path,
+not only the store of the environment currently being prepared. Environment build
+directories are owned by one build and removed when that build shuts down; source
+snapshots remain content-addressed dependency-free artifacts.

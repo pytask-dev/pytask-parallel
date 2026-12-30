@@ -8,22 +8,16 @@ import shutil
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
-from typing import Any
 
 from pytask_parallel.environments.activation import environment_python
 from pytask_parallel.environments.activation import path_prefixes_within
 from pytask_parallel.environments.errors import ProvisioningError
-from pytask_parallel.environments.providers.base import ensure_host_target
-from pytask_parallel.environments.providers.base import environment_key_inputs
 from pytask_parallel.environments.providers.base import failure_details
 from pytask_parallel.environments.providers.base import is_missing_tool_result
-from pytask_parallel.environments.providers.base import load_toml
-from pytask_parallel.environments.providers.base import mapping
 from pytask_parallel.environments.providers.base import missing_tool_error
 from pytask_parallel.environments.providers.base import spec_from_context
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import ProviderName
-from pytask_parallel.environments.types import file_digest
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -49,28 +43,14 @@ def _source_roots(root: Path) -> tuple[str, ...]:
     return tuple(roots)
 
 
-def _load_manifest(root: Path) -> tuple[Path, dict[str, Any]]:
+def _manifest_path(root: Path) -> Path:
     pixi_manifest = root / "pixi.toml"
     if pixi_manifest.is_file():
-        data = load_toml(pixi_manifest, kind="pixi.toml", lock_command="pixi lock")
-        return pixi_manifest, data
+        return pixi_manifest
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
-        data = load_toml(pyproject, kind="pyproject.toml", lock_command="pixi lock")
-        raw_pixi = mapping(data.get("tool")).get("pixi")
-        if not isinstance(raw_pixi, dict):
-            msg = f"No [tool.pixi] configuration found in {pyproject}."
-            raise ProvisioningError(
-                "PYTASK-ENV-101",
-                msg,
-                phase="config",
-                remediation=(
-                    "Add [tool.pixi] to pyproject.toml, add pixi.toml, or use "
-                    "provider 'uv' or 'existing'."
-                ),
-            )
-        return pyproject, raw_pixi
-    msg = f"No pixi.toml or pyproject.toml with [tool.pixi] found at {root}."
+        return pyproject
+    msg = f"No pixi.toml or pyproject.toml found at {root}."
     raise ProvisioningError(
         "PYTASK-ENV-101",
         msg,
@@ -81,9 +61,8 @@ def _load_manifest(root: Path) -> tuple[Path, dict[str, Any]]:
     )
 
 
-def _validate_pixi_selection(selection: Selection) -> None:
-    fields = ("groups", "extras")
-    unsupported = [name for name in fields if getattr(selection, name)]
+def _check_selection(selection: Selection) -> None:
+    unsupported = [name for name in ("groups", "extras") if getattr(selection, name)]
     if unsupported:
         field_list = ", ".join(unsupported)
         msg = f"Selection field(s) {field_list} are not supported by the pixi provider."
@@ -98,100 +77,7 @@ def _validate_pixi_selection(selection: Selection) -> None:
         )
 
 
-def _local_path_dependencies(pixi_cfg: Mapping[str, Any]) -> list[str]:
-    names: list[str] = []
-
-    def walk(value: object) -> None:
-        if isinstance(value, dict):
-            raw = value.get("pypi-dependencies")
-            if isinstance(raw, dict):
-                for name, dependency in raw.items():
-                    if (
-                        isinstance(dependency, dict)
-                        and "path" in dependency
-                        and isinstance(name, str)
-                        and name not in names
-                    ):
-                        names.append(name)
-            for item in value.values():
-                walk(item)
-        elif isinstance(value, list):
-            for item in value:
-                walk(item)
-
-    walk(pixi_cfg)
-    return names
-
-
-def _has_activation_scripts(pixi_cfg: Mapping[str, Any]) -> bool:
-    found = False
-
-    def walk(value: object) -> None:
-        nonlocal found
-        if found:
-            return
-        if isinstance(value, dict):
-            for key, item in value.items():
-                if (
-                    key == "activation"
-                    and isinstance(item, dict)
-                    and item.get("scripts")
-                ):
-                    found = True
-                    return
-                walk(item)
-        elif isinstance(value, list):
-            for item in value:
-                walk(item)
-
-    walk(pixi_cfg)
-    return found
-
-
-def _validate_restrictions(pixi_cfg: Mapping[str, Any], root: Path) -> None:
-    workspace = mapping(pixi_cfg.get("workspace"))
-    if workspace.get("members"):
-        msg = (
-            f"Pixi workspace members are not supported for environment "
-            f"provisioning at {root}."
-        )
-        raise ProvisioningError(
-            "PYTASK-ENV-104",
-            msg,
-            phase="config",
-            remediation="Use a single-project pixi manifest initially.",
-        )
-    local_names = _local_path_dependencies(pixi_cfg)
-    if local_names:
-        msg = (
-            "Pixi local path dependencies are not supported for environment "
-            f"provisioning at {root}: {', '.join(local_names)}."
-        )
-        raise ProvisioningError(
-            "PYTASK-ENV-104",
-            msg,
-            phase="config",
-            remediation=(
-                "Remove path-based pypi-dependencies or prepare the environment "
-                "outside pytask."
-            ),
-        )
-    if _has_activation_scripts(pixi_cfg):
-        msg = (
-            f"Pixi activation scripts are not supported for environment "
-            f"provisioning at {root}."
-        )
-        raise ProvisioningError(
-            "PYTASK-ENV-104",
-            msg,
-            phase="config",
-            remediation=(
-                "Remove [activation] scripts or prepare the environment outside pytask."
-            ),
-        )
-
-
-def _parse_shell_hook(output: str, log: Path) -> dict[str, str]:
+def _parse_shell_hook(output: str) -> dict[str, str]:
     text = output.strip()
     data: object = None
     try:
@@ -210,7 +96,6 @@ def _parse_shell_hook(output: str, log: Path) -> dict[str, str]:
             "PYTASK-ENV-133",
             msg,
             phase="prepare",
-            log_path=log,
             details="\n".join(text.splitlines()[-20:]) or None,
             remediation="Run `pixi shell-hook --json` manually to inspect activation.",
         )
@@ -223,7 +108,6 @@ def _parse_shell_hook(output: str, log: Path) -> dict[str, str]:
             "PYTASK-ENV-133",
             msg,
             phase="prepare",
-            log_path=log,
             details="\n".join(text.splitlines()[-20:]) or None,
             remediation="Run `pixi shell-hook --json` manually to inspect activation.",
         )
@@ -255,13 +139,8 @@ def _sanitize_environment(
     return sanitized, prefixes
 
 
-def _pixi_env(store: object) -> dict[str, str]:
-    env = {"PIXI_NO_PROGRESS": "true"}
-    store_root = getattr(store, "root", None)
-    if store_root is not None:
-        env["PIXI_HOME"] = str(Path(store_root) / "pixi-home")
-        env["PIXI_CACHE_DIR"] = str(Path(store_root) / "cache" / "pixi")
-    return env
+def _pixi_env() -> dict[str, str]:
+    return {"PIXI_NO_PROGRESS": "true"}
 
 
 class PixiProvider:
@@ -272,7 +151,7 @@ class PixiProvider:
     def resolve(self, context: ResolveContext) -> EnvironmentSpec:
         """Resolve a locked pixi project and selected environment."""
         root = Path(context.root)
-        manifest_path, pixi_cfg = _load_manifest(root)
+        _manifest_path(root)
         lock_path = root / "pixi.lock"
         if not lock_path.is_file():
             msg = f"No pixi.lock found at {root}."
@@ -282,24 +161,15 @@ class PixiProvider:
                 phase="config",
                 remediation=f"Run `pixi lock` in {root} and commit pixi.lock.",
             )
-        _validate_pixi_selection(context.selection)
-        _validate_restrictions(pixi_cfg, root)
+        _check_selection(context.selection)
         environment = context.selection.pixi_environment or "default"
         resolved_selection = replace(context.selection, pixi_environment=environment)
         return spec_from_context(
             context,
             "pixi",
-            lock_digest=file_digest(lock_path),
-            manifest_digest=file_digest(manifest_path),
             source_roots=_source_roots(root),
             selection=resolved_selection,
         )
-
-    def key_inputs(
-        self, spec: EnvironmentSpec, target: TargetPlatform
-    ) -> dict[str, Any]:
-        """Return cache-key inputs for a pixi environment."""
-        return environment_key_inputs(spec, target)
 
     def prepare(  # noqa: PLR0913
         self,
@@ -307,17 +177,15 @@ class PixiProvider:
         target: TargetPlatform,
         *,
         key: str,
-        store: Any,  # noqa: ANN401
+        build_dir: Path,
         project_root: Path,
         runner: CommandRunner,
         cancel: Event,
-        log: Path,
     ) -> PreparedEnvironment:
         """Install a locked pixi environment in an isolated project context."""
-        ensure_host_target(spec, target)
-        _validate_pixi_selection(spec.selection)
-        manifest_path, pixi_cfg = _load_manifest(project_root)
-        _validate_restrictions(pixi_cfg, project_root)
+        del target
+        _check_selection(spec.selection)
+        manifest_path = _manifest_path(project_root)
         lock_source = project_root / "pixi.lock"
         if not lock_source.is_file():
             msg = f"No pixi.lock found at {project_root}."
@@ -325,14 +193,13 @@ class PixiProvider:
                 "PYTASK-ENV-130",
                 msg,
                 phase="prepare",
-                log_path=log,
                 remediation=(
                     "Ensure pixi.lock is committed and run `pixi lock` in "
                     f"{project_root}."
                 ),
             )
         environment = spec.selection.pixi_environment or "default"
-        context_dir = Path(store.env_dir(key)) / "project"
+        context_dir = build_dir / "project"
         context_dir.mkdir(parents=True, exist_ok=True)
         destination_manifest = context_dir / manifest_path.name
         if manifest_path.resolve() != destination_manifest.resolve():
@@ -341,25 +208,22 @@ class PixiProvider:
         if lock_source.resolve() != destination_lock.resolve():
             shutil.copy2(lock_source, destination_lock)
 
-        run_env = _pixi_env(store)
+        run_env = _pixi_env()
         argv = ["pixi", "install", "--locked", "-e", environment]
         result = runner.run(
             argv,
             cwd=context_dir,
             env=run_env,
             cancel=cancel,
-            log=log,
         )
         if result.returncode != 0:
             if is_missing_tool_result(result, "pixi"):
-                tool = "pixi"
-                raise missing_tool_error(tool, log_path=log)
+                raise missing_tool_error("pixi")
             msg = f"Failed to prepare pixi environment {spec.name!r}."
             raise ProvisioningError(
                 "PYTASK-ENV-130",
                 msg,
                 phase="prepare",
-                log_path=log,
                 details=failure_details(result),
                 remediation=(
                     "Check pixi.lock, platform support and network access, ensure "
@@ -382,7 +246,6 @@ class PixiProvider:
             cwd=context_dir,
             env=run_env,
             cancel=cancel,
-            log=log,
         )
         if hook_result.returncode != 0:
             msg = f"Failed to inspect activation for pixi environment {environment!r}."
@@ -390,19 +253,17 @@ class PixiProvider:
                 "PYTASK-ENV-133",
                 msg,
                 phase="prepare",
-                log_path=log,
                 details=failure_details(hook_result),
                 remediation=(
                     "Run `pixi shell-hook --json` manually in the preparation "
-                    "context and inspect the log."
+                    "context and inspect the output."
                 ),
             )
-        raw_environment = _parse_shell_hook(hook_result.output, log)
+        raw_environment = _parse_shell_hook(hook_result.output)
         env_python, bin_dir = environment_python(env_root)
         environment_vars, path_prefixes = _sanitize_environment(
             raw_environment, env_root, bin_dir
         )
-        resolved_selection = replace(spec.selection, pixi_environment=environment)
         return PreparedEnvironment.from_spec(
             spec,
             key=key,
@@ -411,13 +272,4 @@ class PixiProvider:
             launch_prefix=(str(env_python),),
             path_prefixes=path_prefixes,
             environment=environment_vars,
-            metadata={
-                "provider": "pixi",
-                "tool": "pixi",
-                "environment": environment,
-                "lock_digest": spec.lock_digest,
-                "manifest_digest": spec.manifest_digest,
-                "selection": resolved_selection.to_dict(),
-                "target": target.to_dict() if target is not None else None,
-            },
         )

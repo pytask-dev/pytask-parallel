@@ -61,37 +61,47 @@ def test_image_live_runs_task_from_snapshot(tmp_path: Path) -> None:
         source_roots=(".", "src"),
     )
     manager = RuntimeManager()
-    first = manager.ensure_runtime(spec, WorkspaceSpec(root=project, sync="snapshot"))
-    second = manager.ensure_runtime(spec, WorkspaceSpec(root=project, sync="snapshot"))
-    assert first.environment.key == second.environment.key
-    assert second.environment.root == first.environment.root
-    assert second.environment.root.is_file()
-    assert second.environment.root != image
+    try:
+        first = manager.ensure_runtime(
+            spec, WorkspaceSpec(root=project, sync="snapshot")
+        )
+        second = manager.ensure_runtime(
+            spec, WorkspaceSpec(root=project, sync="snapshot")
+        )
+        assert first.environment.key == second.environment.key
+        assert second.environment.root == first.environment.root
+        assert second.environment.root.is_file()
+        assert second.environment.root != image
+        copied_image = second.environment.root
 
-    # The worker must import the immutable snapshot, not the modified live tree.
-    (project / "src" / "helper.py").write_text(
-        "VALUE = 'live-tree'\n", encoding="utf-8"
-    )
-    launch = plan_launch(second, project, os.environ)
+        # The worker must import the immutable snapshot, not the modified live tree.
+        (project / "src" / "helper.py").write_text(
+            "VALUE = 'live-tree'\n", encoding="utf-8"
+        )
+        launch = plan_launch(second, project, os.environ)
 
-    def run_live_task() -> None:
-        helper = importlib.import_module("helper")
-        Path(output).write_text(helper.VALUE, encoding="utf-8")
+        def run_live_task() -> None:
+            helper = importlib.import_module("helper")
+            Path(output).write_text(helper.VALUE, encoding="utf-8")
 
-    task = TaskWithoutPath(name="task_image_live", function=run_live_task)
-    job_dir = project / ".live-job"
-    job_dir.mkdir(mode=0o700)
-    write_invocation(job_dir, launch.bootstrap, TaskWorker(), task)
-    result = LocalRunner().run(
-        [*launch.process_command, str(job_dir)],
-        cwd=Path(launch.bootstrap.working_directory),
-        env=launch.environment,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.output
-    task_result = cloudpickle.loads((job_dir / "result").read_bytes())
-    assert isinstance(task_result, TaskResult)
-    assert task_result.exc_info is None
-    assert output.read_text(encoding="utf-8") == "from-snapshot"
-    if os.name == "posix":
-        assert runtime in Path(launch.process_command[0]).name
+        task = TaskWithoutPath(name="task_image_live", function=run_live_task)
+        job_dir = project / ".live-job"
+        job_dir.mkdir(mode=0o700)
+        write_invocation(job_dir, launch.bootstrap, TaskWorker(), task)
+        result = LocalRunner().run(
+            [*launch.process_command, str(job_dir)],
+            cwd=Path(launch.bootstrap.working_directory),
+            env=launch.environment,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.output
+        task_result = cloudpickle.loads((job_dir / "result").read_bytes())
+        assert isinstance(task_result, TaskResult)
+        assert task_result.exc_info is None
+        assert output.read_text(encoding="utf-8") == "from-snapshot"
+        if os.name == "posix":
+            assert runtime in Path(launch.process_command[0]).name
+    finally:
+        manager.close()
+    assert not copied_image.exists()
+    assert image.is_file()

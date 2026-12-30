@@ -29,12 +29,25 @@ class FakeStore:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.ready: set[str] = set()
         self.ready_calls = 0
         self.lock_keys: list[str] = []
         self.mark_calls: list[str] = []
         self.removed: list[str] = []
         self._lock = threading.Lock()
+
+    @property
+    def ready(self) -> set[str]:
+        sources = self.root / "sources"
+        if not sources.is_dir():
+            return set()
+        return {
+            path.name
+            for path in sources.iterdir()
+            if path.is_dir()
+            and (path / "tree").is_dir()
+            and (path / "manifest.json").is_file()
+            and (path / "snapshot.tar.gz").is_file()
+        }
 
     def source_dir(self, digest: str) -> Path:
         path = self.root / "sources" / digest
@@ -45,13 +58,8 @@ class FakeStore:
         self.ready_calls += 1
         return digest in self.ready
 
-    def mark_source_ready(self, digest: str) -> None:
-        self.mark_calls.append(digest)
-        self.ready.add(digest)
-
     def remove_source(self, digest: str) -> None:
         self.removed.append(digest)
-        self.ready.discard(digest)
         shutil.rmtree(self.root / "sources" / digest, ignore_errors=True)
 
     @contextmanager
@@ -174,7 +182,6 @@ def test_default_snapshot_includes_files_and_respects_builtin_excludes(tmp_path)
     ) == "print(1)\n"
     assert store.ready == {prepared.digest}
     assert store.lock_keys == [f"source-{prepared.digest}"]
-    assert store.mark_calls == [prepared.digest]
 
     assert prepared.manifest_path is not None
     manifest_bytes = prepared.manifest_path.read_bytes()
@@ -454,7 +461,6 @@ def test_cache_reuse_skips_reextraction_and_relock(tmp_path):
     assert second.digest == first.digest
     assert second.root == first.root
     assert sentinel.read_text(encoding="utf-8") == "keep me"
-    assert len(store.mark_calls) == 1
     assert len(store.lock_keys) == 1
     assert store.lock_keys[0] == f"source-{first.digest}"
 

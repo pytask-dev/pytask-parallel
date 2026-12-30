@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 from concurrent.futures import Future
@@ -12,18 +13,19 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import Self
 
 from pytask_parallel.environments.activation import build_activation
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.providers import provider_for
 from pytask_parallel.environments.runner import LocalRunner
+from pytask_parallel.environments.runner import redact_text
 from pytask_parallel.environments.store import LocalDirectoryStore
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import PreparedWorkspace
 from pytask_parallel.environments.types import TargetPlatform
 from pytask_parallel.environments.types import WorkspaceSpec
 from pytask_parallel.environments.types import WorkspaceSync
-from pytask_parallel.environments.types import digest_json
 from pytask_parallel.environments.types import local_target_platform
 from pytask_parallel.environments.workspace import snapshot_workspace
 
@@ -74,7 +76,7 @@ class RuntimeHandle:
 
 
 class RuntimeManager:
-    """Prepare environments and source snapshots lazily and reuse results."""
+    """Prepare environments and snapshots lazily for one build."""
 
     def __init__(self) -> None:
         self._stores: dict[Path, LocalDirectoryStore] = {}
@@ -82,11 +84,12 @@ class RuntimeManager:
             tuple[object, ...], Future[PreparedWorkspace]
         ] = {}
         self._environment_futures: dict[
-            tuple[Path, str, Path, tuple[str, ...]], Future[PreparedEnvironment]
+            EnvironmentSpec, Future[PreparedEnvironment]
         ] = {}
-        self._environments: dict[
-            tuple[Path, str, Path, tuple[str, ...]], PreparedEnvironment
-        ] = {}
+        self._environments: dict[EnvironmentSpec, PreparedEnvironment] = {}
+        self._owned_builds: list[tuple[LocalDirectoryStore, Path]] = []
+        self._runner = LocalRunner()
+        self._closed = False
         self._lock = threading.Lock()
 
     @staticmethod
@@ -99,7 +102,7 @@ class RuntimeManager:
         return store.resolve()
 
     def store(self, root: Path) -> LocalDirectoryStore:
-        """Return the shared store for one root path."""
+        """Return the store for one root path."""
         resolved = root.resolve()
         with self._lock:
             store = self._stores.get(resolved)
@@ -107,6 +110,11 @@ class RuntimeManager:
                 store = LocalDirectoryStore(resolved)
                 self._stores[resolved] = store
             return store
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            msg = "Cannot use a closed runtime manager."
+            raise RuntimeError(msg)
 
     def _workspace_key(
         self, spec: WorkspaceSpec, store_root: Path
@@ -128,6 +136,7 @@ class RuntimeManager:
         """Snapshot the working tree once per build/spec."""
         key = self._workspace_key(spec, store_root)
         with self._lock:
+            self._ensure_open()
             future = self._workspace_futures.get(key)
             leader = future is None
             if future is None:
@@ -155,10 +164,63 @@ class RuntimeManager:
             future.set_result(prepared)
             return prepared
 
-    def environment_key(self, spec: EnvironmentSpec, target: TargetPlatform) -> str:
-        """Compute the content-addressed key of a prepared environment."""
-        provider = provider_for(spec.provider)
-        return digest_json(provider.key_inputs(spec, target))
+    def _discard_build_dir(
+        self, store: LocalDirectoryStore, build_dir: Path
+    ) -> str | None:
+        """Remove one failed build directory without masking the caller's error."""
+        try:
+            store.remove_build_dir(build_dir)
+        except (OSError, ValueError) as error:
+            return redact_text(f"{type(error).__name__}: {error}")
+        with self._lock:
+            self._owned_builds = [
+                item for item in self._owned_builds if item[1] != build_dir
+            ]
+        return None
+
+    def _prepare_environment(
+        self,
+        provider: Any,  # noqa: ANN401
+        spec: EnvironmentSpec,
+        target: TargetPlatform,
+        store: LocalDirectoryStore,
+        *,
+        cancel: Event | None,
+    ) -> PreparedEnvironment:
+        with self._lock:
+            self._ensure_open()
+            store.ensure()
+            build_dir = store.new_build_dir(prefix=f"env-{spec.name}-")
+            self._owned_builds.append((store, build_dir))
+        try:
+            return provider.prepare(
+                spec,
+                target,
+                key=build_dir.name,
+                build_dir=build_dir,
+                project_root=spec.root,
+                runner=self._runner,
+                cancel=cancel or Event(),
+            )
+        except ProvisioningError:
+            self._discard_build_dir(store, build_dir)
+            raise
+        except Exception as error:
+            cleanup_detail = self._discard_build_dir(store, build_dir)
+            detail = redact_text(f"{type(error).__name__}: {error}")
+            if cleanup_detail is not None:
+                detail = f"{detail}\nCleanup failed: {cleanup_detail}"
+            msg = f"Preparing {spec.provider} environment failed: {detail}"
+            msg_0 = "PYTASK-ENV-130"
+            raise ProvisioningError(
+                msg_0,
+                msg,
+                phase="prepare",
+                remediation="Inspect the package manager output and retry.",
+            ) from error
+        except BaseException:
+            self._discard_build_dir(store, build_dir)
+            raise
 
     def ensure_environment(
         self,
@@ -168,207 +230,42 @@ class RuntimeManager:
         *,
         cancel: Event | None = None,
     ) -> PreparedEnvironment:
-        """Return a cached environment or prepare it under the key lock."""
+        """Prepare an environment lazily once per build and target."""
         if spec.provider == "existing":
             return PreparedEnvironment.from_spec(
                 spec, key="existing", root=workspace.root
             )
 
-        store_root = self._store_root(spec)
-        try:
-            project_root = Path(spec.root).resolve()
-        except OSError:
-            project_root = Path(spec.root)
-        if store_root == project_root:
-            msg = (
-                "Environment store must be a dedicated subdirectory, not the "
-                "project root itself."
-            )
-            code = "PYTASK-ENV-102"
-            raise ProvisioningError(
-                code,
-                msg,
-                phase="config",
-                remediation="Set a store path below the project root.",
-            )
-        provider = provider_for(spec.provider)
-        key = self.environment_key(spec, target)
+        env_spec = spec.with_target(target)
+        store_root = self._store_root(env_spec)
         store = self.store(store_root)
-        store.ensure()
-        source_roots = tuple(spec.source_roots)
-        cache_key = (store.root, key, spec.root, source_roots)
         with self._lock:
-            cached = self._environments.get(cache_key)
+            self._ensure_open()
+            cached = self._environments.get(env_spec)
             if cached is not None:
-                return replace(cached, source_roots=source_roots)
-            future = self._environment_futures.get(cache_key)
+                return cached
+            future = self._environment_futures.get(env_spec)
             leader = future is None
             if future is None:
                 future = Future()
-                self._environment_futures[cache_key] = future
+                self._environment_futures[env_spec] = future
         if not leader:
             return future.result()
         try:
             prepared = self._prepare_environment(
-                provider,
-                spec,
+                provider_for(env_spec.provider),
+                env_spec,
                 target,
-                key,
                 store,
                 cancel=cancel,
             )
         except BaseException as error:
             future.set_exception(error)
             raise
-        else:
-            self._environments[cache_key] = prepared
-            future.set_result(prepared)
-            return prepared
-
-    def _prepare_environment(  # noqa: PLR0913
-        self,
-        provider: Any,  # noqa: ANN401
-        spec: EnvironmentSpec,
-        target: TargetPlatform,
-        key: str,
-        store: LocalDirectoryStore,
-        *,
-        cancel: Event | None,
-    ) -> PreparedEnvironment:
-        log_path = store.env_log(key)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with store.lock(f"env-{key}"):
-            runner = LocalRunner()
-            if not log_path.exists():
-                log_path.write_text("", encoding="utf-8")
-            if store.env_ready(key):
-                try:
-                    metadata = store.read_env_metadata(key)
-                    prepared = PreparedEnvironment.from_metadata(key, metadata)
-                    if prepared.provider != spec.provider:
-                        msg = (
-                            f"Cached environment {key!r} has provider "
-                            f"{prepared.provider!r}, expected {spec.provider!r}."
-                        )
-                        code = "PYTASK-ENV-150"
-                        raise ProvisioningError(  # noqa: TRY301
-                            code,
-                            msg,
-                            phase="verify",
-                            remediation=(
-                                "Remove the cached environment and prepare it again."
-                            ),
-                        )
-                    prepared = replace(prepared, source_roots=spec.source_roots)
-                    self._check_prepared(prepared, store, key, log_path)
-                except ProvisioningError:
-                    store.remove_env(key)
-                else:
-                    return prepared
-
-            store.remove_env(key)
-            try:
-                prepared = provider.prepare(
-                    spec,
-                    target,
-                    key=key,
-                    store=store,
-                    project_root=spec.root,
-                    runner=runner,
-                    cancel=cancel or Event(),
-                    log=log_path,
-                )
-            except ProvisioningError:
-                store.remove_env(key)
-                raise
-            except Exception as error:
-                store.remove_env(key)
-                msg = f"Preparing {spec.provider} environment failed: {error}"
-                code = "PYTASK-ENV-130"
-                raise ProvisioningError(
-                    code,
-                    msg,
-                    phase="prepare",
-                    log_path=log_path,
-                    remediation="Inspect the preparation log and retry.",
-                ) from error
-            prepared = replace(prepared, source_roots=spec.source_roots)
-            self._check_prepared(prepared, store, key, log_path)
-            store.write_env_metadata(key, prepared.to_metadata())
-            store.mark_env_ready(key)
-            return prepared
-
-    @staticmethod
-    def _is_within(path: Path, root: Path) -> bool:
-        try:
-            return path.resolve().is_relative_to(root.resolve())
-        except OSError:
-            return False
-
-    def _is_uv_interpreter(self, prepared: PreparedEnvironment, env_dir: Path) -> bool:
-        """Allow only the base interpreter link created by uv on Unix."""
-        python = prepared.executable
-        return (
-            prepared.provider == "uv"
-            and python is not None
-            and python == prepared.root / "bin" / "python"
-            and self._is_within(python.parent, env_dir)
-            and python.is_symlink()
-            and str(python.resolve()) == prepared.metadata.get("base_interpreter")
-        )
-
-    def _check_prepared(  # noqa: C901
-        self,
-        prepared: PreparedEnvironment,
-        store: LocalDirectoryStore,
-        key: str,
-        log_path: Path,
-    ) -> None:
-        env_dir = store.env_dir(key)
-        valid = self._is_within(prepared.root, env_dir) and Path(prepared.root).exists()
-        if prepared.executable is not None:
-            valid = (
-                valid
-                and prepared.executable.is_file()
-                and (
-                    self._is_within(prepared.executable, env_dir)
-                    or self._is_uv_interpreter(prepared, env_dir)
-                )
-            )
-        if valid:
-            for prefix in prepared.path_prefixes:
-                if not self._is_within(prefix, env_dir):
-                    valid = False
-                    break
-        if valid and prepared.provider in {"uv", "pixi"} and not prepared.launch_prefix:
-            valid = False
-        if valid and prepared.launch_prefix:
-            first = prepared.launch_prefix[0]
-            if prepared.provider == "image":
-                valid = first in {"apptainer", "singularity"}
-            elif prepared.executable is None:
-                valid = False
-            else:
-                prefix_executable = Path(first)
-                valid = prefix_executable.resolve() == prepared.executable.resolve()
-        if valid and prepared.provider == "existing" and prepared.launch_prefix:
-            valid = False
-        if not valid:
-            store.remove_env(key)
-            msg = (
-                f"Prepared environment {prepared.key} is incomplete or points "
-                f"outside its store directory at {prepared.root}."
-            )
-            code = "PYTASK-ENV-140"
-            raise ProvisioningError(
-                code,
-                msg,
-                phase="verify",
-                log_path=log_path,
-                remediation=(
-                    "Check the prepare log or ensure the environment path is shared."
-                ),
-            )
+        with self._lock:
+            self._environments[env_spec] = prepared
+        future.set_result(prepared)
+        return prepared
 
     def resolve_target(
         self,
@@ -397,9 +294,9 @@ class RuntimeManager:
                 "Environment store must be a dedicated subdirectory, not the "
                 "project root itself."
             )
-            code = "PYTASK-ENV-102"
+            msg_0 = "PYTASK-ENV-102"
             raise ProvisioningError(
-                code,
+                msg_0,
                 msg,
                 phase="config",
                 remediation="Set a store path below the project root.",
@@ -428,8 +325,6 @@ class RuntimeManager:
         resolved_target = self.resolve_target(environment, target)
         env_spec = environment.with_target(resolved_target)
 
-        # The default workspace policy snapshots code for managed environments
-        # and preserves the old shared-filesystem behavior for fallback envs.
         sync: WorkspaceSync = workspace.sync
         if sync == "auto":
             sync = "off" if env_spec.provider == "existing" else "snapshot"
@@ -462,10 +357,7 @@ class RuntimeManager:
             if relative_image and relative_image not in effective_workspace.exclude:
                 effective_workspace = replace(
                     effective_workspace,
-                    exclude=(
-                        *effective_workspace.exclude,
-                        relative_image,
-                    ),
+                    exclude=(*effective_workspace.exclude, relative_image),
                 )
         prepared_workspace = self.ensure_workspace(
             effective_workspace, store_root=store_root
@@ -481,6 +373,47 @@ class RuntimeManager:
             workspace=prepared_workspace,
             fallback_python=Path(sys.executable),
         )
+
+    def close(self) -> None:
+        """Wait for in-flight preparation and remove build-owned directories."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            futures = [
+                *self._workspace_futures.values(),
+                *self._environment_futures.values(),
+            ]
+        for future in futures:
+            if not future.done():
+                with contextlib.suppress(BaseException):
+                    future.result()
+        with self._lock:
+            owned = list(self._owned_builds)
+            self._owned_builds.clear()
+        failures: list[str] = []
+        for store, build_dir in owned:
+            try:
+                store.remove_build_dir(build_dir)
+            except (OSError, ValueError) as error:
+                failures.append(redact_text(f"{type(error).__name__}: {error}"))
+        if failures:
+            msg = "PYTASK-STORE-305"
+            raise ProvisioningError(
+                msg,
+                "Failed to remove one or more build directories.",
+                phase="store",
+                details="\n".join(failures),
+                remediation="Remove the reported temporary build directories manually.",
+            )
+
+    def __enter__(self) -> Self:
+        """Return this manager for context-manager use."""
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Close the manager and remove owned build directories."""
+        self.close()
 
 
 def get_runtime_manager(config: dict[str, Any]) -> RuntimeManager:

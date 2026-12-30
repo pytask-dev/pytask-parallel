@@ -333,6 +333,10 @@ class LocalDirectoryStore:
         """Return the root directory of the store."""
         return self._root
 
+    def validate(self) -> None:
+        """Validate an existing store root without creating directories."""
+        self._validate_root()
+
     def ensure(self) -> None:
         """Create the store layout and verify it contains only real directories."""
         self._validate_root()
@@ -453,18 +457,11 @@ class LocalDirectoryStore:
         """Remove an extracted source snapshot if it exists."""
         remove_tree(self.source_dir(digest))
 
-    def new_build_dir(self, *, prefix: str = "build-", name: str | None = None) -> Path:
+    def new_build_dir(self, *, prefix: str = "build-") -> Path:
         """Create a fresh private build directory owned by one build."""
         self.ensure()
         builds = self._builds_dir()
-        if name is not None:
-            _validate_name(name, kind="build directory")
-            path = builds / name
-            raise_if_link(path, kind="build directory")
-            remove_tree(path)
-            path.mkdir(mode=0o700)
-        else:
-            path = Path(tempfile.mkdtemp(prefix=prefix, dir=builds))
+        path = Path(tempfile.mkdtemp(prefix=prefix, dir=builds))
         if os.name == "posix":
             with suppress(OSError):
                 path.chmod(0o700)

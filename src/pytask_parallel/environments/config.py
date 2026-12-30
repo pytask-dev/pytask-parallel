@@ -290,8 +290,9 @@ def _workspace_with_environment_excludes(  # noqa: C901
                 and relative != ".pytask"
                 and not relative.startswith(".pytask/")
             ):
-                add(relative)
-                add(f"{relative}/**")
+                escaped = glob.escape(relative)
+                add(escaped)
+                add(f"{escaped}/**")
         image_uri = getattr(spec, "image_uri", None)
         if spec.provider != "image" or not image_uri or "://" in image_uri:
             continue
@@ -302,7 +303,7 @@ def _workspace_with_environment_excludes(  # noqa: C901
             relative_image = image.resolve().relative_to(resolved_root).as_posix()
         except (OSError, ValueError):
             continue
-        add(relative_image)
+        add(glob.escape(relative_image))
     return replace(workspace, exclude=tuple(exclude))
 
 

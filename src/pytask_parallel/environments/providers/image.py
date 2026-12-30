@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.providers.base import ensure_host_target
 from pytask_parallel.environments.providers.base import failure_details
 from pytask_parallel.environments.providers.base import spec_from_context
 from pytask_parallel.environments.runner import redact_text
@@ -90,7 +91,7 @@ class ImageProvider:
         cancel: Event,
     ) -> PreparedEnvironment:
         """Copy a local image or pull a remote image into the build directory."""
-        del target
+        ensure_host_target(spec, target)
         build_dir.mkdir(parents=True, exist_ok=True)
         image_path = build_dir / "image.sif"
         uri = spec.image_uri or ""

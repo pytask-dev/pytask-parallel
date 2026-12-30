@@ -222,6 +222,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:  # noqa: C901, PLR0912
                 content = pattern[index + 1 : end]
                 if content.startswith("!"):
                     content = "^" + content[1:]
+                content = content.replace("[", r"\[")
                 parts.append("[" + content + "]")
                 index = end + 1
         else:

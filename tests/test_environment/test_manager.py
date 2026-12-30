@@ -15,8 +15,10 @@ from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.manager import RuntimeManager
 from pytask_parallel.environments.types import EnvironmentSpec
 from pytask_parallel.environments.types import PreparedEnvironment
+from pytask_parallel.environments.types import PreparedWorkspace
 from pytask_parallel.environments.types import ProviderName
 from pytask_parallel.environments.types import WorkspaceSpec
+from pytask_parallel.environments.types import local_target_platform
 
 
 class FakeProvider:
@@ -485,6 +487,10 @@ def test_closed_manager_rejects_new_work(tmp_path: Path) -> None:
             make_spec(project, tmp_path / "store"),
             WorkspaceSpec(root=project),
         )
+    existing = make_spec(project, tmp_path / "store", provider="existing")
+    workspace = PreparedWorkspace(digest="", root=project)
+    with pytest.raises(RuntimeError, match="closed runtime manager"):
+        manager.ensure_environment(existing, local_target_platform(), workspace)
 
 
 def test_close_can_retain_build_dirs_for_uncertain_work(
@@ -567,9 +573,11 @@ def test_image_reuse_binds_current_snapshot(
     assert first.workspace.digest != second.workspace.digest
     assert first.environment.root == second.environment.root
     assert len(provider.calls) == 1
-    command = second.activate().argv_prefix
+    extra = tmp_path / "extra-bind"
+    command = second.activate(extra_binds=(extra,)).argv_prefix
     assert f"{second.workspace.root}:{second.workspace.root}" in command
     assert f"{project}:{project}" in command
+    assert f"{extra}:{extra}" in command
     manager.close()
 
 
@@ -588,6 +596,23 @@ def test_store_inside_workspace_is_excluded_from_snapshot(
     )
     assert not (runtime.workspace.root / "custom-store").exists()
     assert provider.calls[0]["build_dir"].is_relative_to(store_root)
+    manager.close()
+
+
+def test_store_with_glob_metacharacters_is_excluded_from_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = make_project(tmp_path)
+    store_root = project / "store[1]"
+    store_root.mkdir()
+    (store_root / "secret.txt").write_text("secret", encoding="utf-8")
+    provider = FakeProvider()
+    monkeypatch.setattr(manager_module, "provider_for", lambda name: provider)
+    manager = RuntimeManager()
+    runtime = manager.ensure_runtime(
+        make_spec(project, store_root), WorkspaceSpec(root=project)
+    )
+    assert not (runtime.workspace.root / "store[1]").exists()
     manager.close()
 
 

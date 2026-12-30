@@ -727,7 +727,7 @@ def test_pixi_prepare_rejects_activation_scripts(tmp_path: Path) -> None:
     assert "activation scripts" in exc_info.value.message.casefold()
 
 
-def test_uv_and_pixi_reject_non_host_target(tmp_path: Path) -> None:
+def test_uv_pixi_and_image_reject_non_host_target(tmp_path: Path) -> None:
     uv_project = tmp_path / "uv-project"
     write_uv_project(uv_project, pyproject=MINIMAL_UV_PROJECT, lock=MINIMAL_UV_LOCK)
     uv_spec = EnvironmentSpec(
@@ -738,9 +738,22 @@ def test_uv_and_pixi_reject_non_host_target(tmp_path: Path) -> None:
     pixi_spec = EnvironmentSpec(
         name="pixi", provider="pixi", root=pixi_project, store=tmp_path / "store"
     )
+    image_spec = EnvironmentSpec(
+        name="image",
+        provider="image",
+        root=uv_project,
+        store=tmp_path / "store",
+        image_uri=str(uv_project / "image.sif"),
+        image_runtime="apptainer",
+    )
     local = local_target_platform()
     remote = replace(local, os="plan9" if local.os != "plan9" else "linux")
-    for provider, spec in ((UvProvider(), uv_spec), (PixiProvider(), pixi_spec)):
+    cases = (
+        (UvProvider(), uv_spec),
+        (PixiProvider(), pixi_spec),
+        (ImageProvider(), image_spec),
+    )
+    for provider, spec in cases:
         runner = FakeRunner()
         with pytest.raises(ProvisioningError) as exc_info:
             provider.prepare(

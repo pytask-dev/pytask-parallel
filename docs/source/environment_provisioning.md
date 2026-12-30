@@ -159,13 +159,13 @@ compute nodes; image pulls never happen in jobs. The exported host environment i
 preserved inside the container. The image build directory is owned by the build and
 removed on clean shutdown.
 
-Opt-in live coverage is provided by `tests/test_environment/test_image_live.py` and the
-`apptainer-live` job in the `infrastructure` workflow. It builds a small test SIF from
-`tests/fixtures/apptainer/Dockerfile`, sets `PYTASK_LIVE_APPTAINER=1` and
-`PYTASK_LIVE_APPTAINER_IMAGE`, and verifies snapshot isolation, build-local image
-copying and cleanup, and worker execution through the real Apptainer/Singularity
-runtime. Real uv and Pixi coverage lives in `tests/test_environment/test_live.py` and
-runs with `PYTASK_LIVE_UV=1` and `PYTASK_LIVE_PIXI=1`.
+Opt-in live coverage is provided by `tests/test_environment/test_image_live.py`. It
+builds a small test SIF from `tests/fixtures/apptainer/Dockerfile`, sets
+`PYTASK_LIVE_APPTAINER=1` and `PYTASK_LIVE_APPTAINER_IMAGE`, and verifies snapshot
+isolation, build-local image copying and cleanup, and worker execution through the real
+Apptainer/Singularity runtime. Real uv and Pixi coverage lives in
+`tests/test_environment/test_live.py` and runs with `PYTASK_LIVE_UV=1` and
+`PYTASK_LIVE_PIXI=1`.
 
 ## Errors and limits
 

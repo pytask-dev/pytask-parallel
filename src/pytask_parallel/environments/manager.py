@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import glob
 import sys
 import threading
 import time
@@ -35,6 +36,7 @@ from pytask_parallel.environments.workspace import snapshot_workspace
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from pytask_parallel.environments.types import Activation
     from pytask_parallel.environments.types import EnvironmentSpec
@@ -58,13 +60,19 @@ class PreparedRuntime:
     workspace: PreparedWorkspace
     fallback_python: Path = field(default_factory=lambda: Path(sys.executable))
 
-    def activate(self, base_env: Mapping[str, str] | None = None) -> Activation:
+    def activate(
+        self,
+        base_env: Mapping[str, str] | None = None,
+        *,
+        extra_binds: Sequence[Path] = (),
+    ) -> Activation:
         """Build activation data for one worker environment."""
         return build_activation(
             self.environment,
             self.workspace,
             base_env=base_env,
             fallback_python=self.fallback_python,
+            extra_binds=extra_binds,
         )
 
 
@@ -91,8 +99,7 @@ class RuntimeHandle:
 class RuntimeManager:
     """Prepare environments and snapshots lazily for one build."""
 
-    def __init__(self, *, build_name: str | None = None) -> None:
-        self._build_name = build_name
+    def __init__(self) -> None:
         self._stores: dict[Path, LocalDirectoryStore] = {}
         self._workspace_futures: dict[
             tuple[object, ...], Future[PreparedWorkspace]
@@ -206,7 +213,7 @@ class RuntimeManager:
             with self._lock:
                 self._ensure_open()
                 store.ensure()
-                build_dir = store.new_build_dir(prefix="env-", name=self._build_name)
+                build_dir = store.new_build_dir(prefix="env-")
                 self._owned_builds.append((store, build_dir))
         except ProvisioningError:
             raise
@@ -267,6 +274,8 @@ class RuntimeManager:
     ) -> PreparedEnvironment:
         """Prepare an environment lazily once per build and target."""
         if spec.provider == "existing":
+            with self._lock:
+                self._ensure_open()
             return PreparedEnvironment.from_spec(
                 spec, key="existing", root=workspace.root
             )
@@ -338,7 +347,7 @@ class RuntimeManager:
             )
         if not resolved_store.is_relative_to(root):
             return workspace
-        relative = resolved_store.relative_to(root).as_posix()
+        relative = glob.escape(resolved_store.relative_to(root).as_posix())
         extra = [relative, f"{relative}/**"]
         exclude = (
             *workspace.exclude,
@@ -389,6 +398,8 @@ class RuntimeManager:
                 relative_image = image_path.resolve().relative_to(root).as_posix()
             except (OSError, ValueError):
                 relative_image = ""
+            else:
+                relative_image = glob.escape(relative_image)
             if relative_image and relative_image not in effective_workspace.exclude:
                 effective_workspace = replace(
                     effective_workspace,

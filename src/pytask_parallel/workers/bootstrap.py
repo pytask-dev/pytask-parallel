@@ -15,6 +15,7 @@ from pytask_parallel.environments.types import digest_json
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from collections.abc import Sequence
     from pathlib import Path
 
     from pytask_parallel.environments.manager import PreparedRuntime
@@ -76,6 +77,8 @@ def plan_launch(
     runtime: PreparedRuntime | None,
     working_directory: Path,
     base_env: Mapping[str, str],
+    *,
+    extra_binds: Sequence[Path] = (),
 ) -> ProcessLaunch:
     """Translate a prepared runtime or the coordinator's interpreter into a launch."""
     if runtime is None or (
@@ -90,7 +93,7 @@ def plan_launch(
         )
         return ProcessLaunch((sys.executable,), {}, bootstrap)
 
-    activation = runtime.activate(base_env=base_env)
+    activation = runtime.activate(base_env=base_env, extra_binds=extra_binds)
     paths = activation.extra_sys_path
     if runtime.environment.provider == "existing":
         paths = tuple(dict.fromkeys((*paths, *sys.path)))

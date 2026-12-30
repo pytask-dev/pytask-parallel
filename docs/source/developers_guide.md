@@ -122,4 +122,3 @@ Keep these controller details in the adapter. A general engine interface for pro
 would let adapters publish the task, attempt, external ID and state before the final
 result exists. Preserve worker duration separately from elapsed submission time, which
 also includes polling and file transfer.
->>>>>>> e150582 (feat: run experimental tasks as Slurm jobs with PySlurm)

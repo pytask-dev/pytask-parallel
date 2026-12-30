@@ -227,15 +227,17 @@ def run(allocation: Path, work_root: Path) -> None:  # noqa: C901, PLR0912, PLR0
     stop_file = allocation / "stop"
     stop_file.parent.mkdir(parents=True, exist_ok=True)
     state = _State(allocation)
-    state.start()
     stop_requested = Event()
     closing = [False]
-    previous_handlers = _install_stop_handlers(stop_requested, closing)
+    previous_handlers: list[tuple[int, Any]] = []
     completed = 0
     reason = "stopped"
     last_activity = time.monotonic()
     with owned_sessions():
         try:
+            previous_handlers = _install_stop_handlers(stop_requested, closing)
+            state.start()
+            last_activity = time.monotonic()
             while True:
                 if stop_requested.is_set():
                     reason = "signal"

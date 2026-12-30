@@ -327,6 +327,7 @@ class PriorJob:
     path: Path
     created_at: float
     array_task_id: int | None = None
+    diagnostic: str | None = None
 
     @property
     def identity(self) -> str:
@@ -343,7 +344,7 @@ class PriorJob:
         return f"{self.number} ({self.identity})"
 
 
-def _unfinished_records(directory: Path) -> dict[str, PriorJob]:  # noqa: C901
+def _unfinished_records(directory: Path) -> dict[str, PriorJob]:  # noqa: C901, PLR0912, PLR0915
     """Read only diagnostic JSON. An interrupted submit may have no numeric ID."""
     records: dict[str, PriorJob] = {}
     try:
@@ -388,9 +389,21 @@ def _unfinished_records(directory: Path) -> dict[str, PriorJob]:  # noqa: C901
         names[meta.name] = current_shape
         if meta.number is not None:
             numbers[meta.name] = meta.number
-        if meta.state in TERMINAL_STATES:
-            continue
-        if record.get("kind") == "allocation" and stopped_state(child)[0] == "valid":
+        diagnostic: str | None = None
+        if record.get("kind") == "allocation":
+            status, teardown_errors, stopped_diagnostic = stopped_state(child)
+            record_error = record.get("error")
+            if isinstance(record_error, str) and record_error.strip():
+                diagnostic = f"Allocation record error: {record_error}"
+            if status == "invalid":
+                diagnostic = stopped_diagnostic or "Invalid stopped marker"
+            elif teardown_errors:
+                diagnostic = "Worker session teardown failed: " + "; ".join(
+                    teardown_errors
+                )
+            if status == "valid" and not teardown_errors and diagnostic is None:
+                continue
+        if meta.state in TERMINAL_STATES and diagnostic is None:
             continue
         item = PriorJob(
             meta.name,
@@ -398,6 +411,7 @@ def _unfinished_records(directory: Path) -> dict[str, PriorJob]:  # noqa: C901
             path,
             meta.created_at,
             meta.array_task_id,
+            diagnostic,
         )
         records[item.identity] = item
     return records
@@ -528,30 +542,40 @@ def _check_records(  # noqa: C901, PLR0912
         )
         raise ExecutionStateUnknownError(msg)
     for identity in terminal:
-        del records[identity]
+        record = records.get(identity)
+        if record is not None and record.diagnostic is None:
+            del records[identity]
 
     accounting_error = None
     if accounting:
         normal_missing = [
             (record.number, record.name, record.created_at)
             for record in records.values()
-            if record.array_task_id is None
+            if record.array_task_id is None and record.diagnostic is None
         ]
         resolved_history: dict[tuple[int | None, str], str] = {}
         if normal_missing:
             resolved_history, accounting_error = history(normal_missing)
         for number, name in resolved_history:
             for identity, record in list(records.items()):
-                if record.name == name and (number is None or record.number == number):
+                if (
+                    record.diagnostic is None
+                    and record.name == name
+                    and (number is None or record.number == number)
+                ):
                     del records[identity]
         array_missing = [
-            record for record in records.values() if record.array_task_id is not None
+            record
+            for record in records.values()
+            if record.array_task_id is not None and record.diagnostic is None
         ]
         if array_missing:
             array_history, array_error = history_array(array_missing)
             accounting_error = accounting_error or array_error
             for identity in array_history:
-                records.pop(identity, None)
+                record = records.get(identity)
+                if record is not None and record.diagnostic is None:
+                    records.pop(identity, None)
     if records:
         record = next(iter(records.values()))
         details = []
@@ -559,6 +583,8 @@ def _check_records(  # noqa: C901, PLR0912
             details.append(f"Controller query failed: {controller_error}.")
         if accounting_error is not None:
             details.append(f"Accounting query failed: {accounting_error}.")
+        if record.diagnostic is not None:
+            details.append(f"{record.diagnostic.rstrip('.')}.")
         detail = f" {' '.join(details)}" if details else ""
         msg = (
             f"Cannot confirm earlier Slurm job {record.display} stopped.{detail} "

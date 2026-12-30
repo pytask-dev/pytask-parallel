@@ -15,6 +15,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import Condition
+from threading import Lock
 from threading import Thread
 from threading import current_thread
 from typing import TYPE_CHECKING
@@ -87,22 +88,21 @@ class SubmissionLimiter:
         self.min_interval = min_interval
         self._clock = clock if clock is not None else time.monotonic
         self._times: deque[float] = deque()
+        self._last: float | None = None
 
     def delay(self, now: float | None = None) -> float:
         """Return seconds until the next submission is allowed."""
         current = self._clock() if now is None else now
+        count_delay = 0.0
         if self.max_submissions is not None:
             while self._times and current - self._times[0] >= self.window:
                 self._times.popleft()
             if len(self._times) >= self.max_submissions:
-                return max(0.0, self._times[0] + self.window - current)
-        if (
-            self.min_interval > 0
-            and self._times
-            and self._times[-1] + self.min_interval > current
-        ):
-            return self._times[-1] + self.min_interval - current
-        return 0.0
+                count_delay = max(0.0, self._times[0] + self.window - current)
+        interval_delay = 0.0
+        if self.min_interval > 0 and self._last is not None:
+            interval_delay = max(0.0, self._last + self.min_interval - current)
+        return max(count_delay, interval_delay)
 
     def can_submit(self, now: float | None = None) -> bool:
         """Report whether one submission is allowed without recording it."""
@@ -111,14 +111,16 @@ class SubmissionLimiter:
     def record(self, now: float | None = None) -> None:
         """Record one completed submission attempt."""
         current = self._clock() if now is None else now
+        self._last = current if self._last is None else max(self._last, current)
+        if self.max_submissions is None:
+            self._times.clear()
+            self._times.append(current)
+            return
         self._times.append(current)
-        if self.max_submissions is None or (len(self._times) > self.max_submissions):
-            while len(self._times) > max(1, self.max_submissions or 1):
-                self._times.popleft()
-        if self.min_interval > 0 and self._times:
-            cutoff = current - max(self.window, self.min_interval) - 1.0
-            while self._times and self._times[0] < cutoff:
-                self._times.popleft()
+        while self._times and current - self._times[0] >= self.window:
+            self._times.popleft()
+        while len(self._times) > self.max_submissions:
+            self._times.popleft()
 
 
 @dataclass
@@ -262,12 +264,26 @@ class SubmissionManager:
             self.condition.notify_all()
 
     def _track_array(self, group: _BatchGroup) -> None:
+        callbacks: list[tuple[SlurmJob, Callable[[Future[TaskResult]], None]]] = []
         with self.condition:
             group.counted_array = True
             group.remaining = len(group.jobs)
             self._active_arrays += 1
-        for job in group.jobs:
-            job.add_done_callback(partial(self._element_done, group))
+        try:
+            for job in group.jobs:
+                callback = partial(self._element_done, group)
+                job.add_done_callback(callback)
+                callbacks.append((job, callback))
+        except BaseException:
+            for job, callback in callbacks:
+                remove_callback = getattr(job, "remove_done_callback", None)
+                if callable(remove_callback):
+                    remove_callback(callback)
+            with self.condition:
+                group.counted_array = False
+                group.remaining = 0
+                self._active_arrays = max(0, self._active_arrays - 1)
+            raise
 
     def _fail_unsubmitted(self, groups: list[_BatchGroup], message: str) -> None:
         jobs: list[SlurmJob] = []
@@ -287,11 +303,15 @@ class SubmissionManager:
     def _next_group_locked(self, now: float) -> tuple[_BatchGroup | None, float | None]:
         wait_until: float | None = None
         limited = not (self._drain or self._closing)
-        for index, candidate in enumerate(list(self._ready)):
+        selected: _BatchGroup | None = None
+        remaining: deque[_BatchGroup] = deque()
+        for candidate in self._ready:
             jobs = [job for job in candidate.jobs if not job.done()]
             candidate.jobs = jobs
             if not jobs:
-                del self._ready[index]
+                continue
+            if selected is not None:
+                remaining.append(candidate)
                 continue
             if (
                 limited
@@ -299,17 +319,33 @@ class SubmissionManager:
                 and self.max_pending_arrays is not None
                 and self._active_arrays >= self.max_pending_arrays
             ):
+                remaining.append(candidate)
                 continue
             delay = self.limiter.delay(now) if limited else 0.0
             if delay > 0:
                 target = now + delay
                 wait_until = target if wait_until is None else min(wait_until, target)
+                remaining.append(candidate)
                 continue
-            del self._ready[index]
+            selected = candidate
             if limited:
                 self.limiter.record(now)
-            return candidate, wait_until
-        return None, wait_until
+        self._ready = remaining
+        return selected, wait_until
+
+    def _uncertain_message(self, error: BaseException | None) -> str:
+        candidate = getattr(self.backend, "_submission_uncertain", None)
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+        if error is not None:
+            return (
+                "Slurm submission could not be confirmed after an unexpected "
+                f"error: {error}. Check job files before retrying."
+            )
+        return (
+            "Slurm submission could not be confirmed; the submission state is "
+            "unknown. Check job files before retrying."
+        )
 
     def _run(self) -> None:  # noqa: C901, PLR0912, PLR0915
         while True:
@@ -366,30 +402,37 @@ class SubmissionManager:
             if group is None:
                 continue
             jobs = tuple(group.jobs)
+            failure_detail: BaseException | None = None
             try:
                 outcome = self.backend._send_group(jobs)  # noqa: SLF001
-            except Exception:
+            except Exception as error:
                 logging.getLogger(__name__).exception(
                     "Unexpected Slurm batch submission failure"
                 )
                 outcome = "ambiguous"
-            pending_groups: list[_BatchGroup] = []
-            message = ""
-            with self.condition:
-                if outcome == "ambiguous":
-                    message = getattr(
-                        self.backend,
-                        "_submission_uncertain",
-                        "Slurm submission state is unknown.",
+                failure_detail = error
+            if outcome == "ok" and len(jobs) > 1:
+                try:
+                    self._track_array(group)
+                except Exception as error:
+                    logging.getLogger(__name__).exception(
+                        "Cannot register Slurm array tracking"
                     )
+                    outcome = "ambiguous"
+                    failure_detail = error
+            if outcome == "ambiguous":
+                pending_groups: list[_BatchGroup] = []
+                with self.condition:
+                    message = self._uncertain_message(failure_detail)
                     self._uncertain = message
+                    self.backend._submission_uncertain = message  # noqa: SLF001
                     pending_groups = [*self._open.values(), *self._ready]
                     self._open.clear()
                     self._ready.clear()
-                elif outcome == "ok" and len(jobs) > 1:
-                    self._track_array(group)
-            if outcome == "ambiguous":
                 self._fail_unsubmitted(pending_groups, message)
+                for job in jobs:
+                    if not job.done():
+                        job.fail(message, unknown=True)
             with self.condition:
                 group.sending = False
                 self._sending = False
@@ -511,6 +554,38 @@ def settle_group_error(jobs: list[SlurmJob], error: BaseException) -> None:
             job.set_exception(error)
 
 
+def _remove_array_logs(paths: Sequence[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            logging.getLogger(__name__).warning(
+                "Cannot remove Slurm array log %s: %s", path, error
+            )
+
+
+def _track_array_logs(jobs: Sequence[SlurmJob], paths: Sequence[Path]) -> None:
+    lock = Lock()
+    remaining = [len(jobs)]
+
+    def done(_future: Future[TaskResult]) -> None:
+        with lock:
+            remaining[0] -= 1
+            if remaining[0] > 0:
+                return
+            for job in jobs:
+                if job.cancelled():
+                    continue
+                if isinstance(job.exception(timeout=0), ExecutionStateUnknownError):
+                    return
+            _remove_array_logs(paths)
+
+    for job in jobs:
+        job.add_done_callback(done)
+
+
 def send_group(backend: SlurmBackend, jobs: Sequence[SlurmJob]) -> str:  # noqa: C901, PLR0912, PLR0915
     """Submit one ordinary job or one array job and settle its futures."""
     backend._submission_uncertain = None  # noqa: SLF001
@@ -526,6 +601,7 @@ def send_group(backend: SlurmBackend, jobs: Sequence[SlurmJob]) -> str:  # noqa:
     array = count > 1
     name = make_job_name(first.directory.name, staged.task_name)
     options = dict(staged.options)
+    array_log_prefix: str | None = None
     if array:
         script = array_script(jobs, staged.process_command, staged.launcher)
         values = {
@@ -535,7 +611,8 @@ def send_group(backend: SlurmBackend, jobs: Sequence[SlurmJob]) -> str:  # noqa:
                 else f"1-{count}"
             )
         }
-        standard_output = str(first.directory / "slurm.log")
+        array_log_prefix = f".pytask-{name}-"
+        standard_output = str(backend.directory / f"{array_log_prefix}%A_%a.log")
     else:
         command = shlex.join(
             [
@@ -561,6 +638,12 @@ def send_group(backend: SlurmBackend, jobs: Sequence[SlurmJob]) -> str:  # noqa:
         if array:
             record["array_task_id"] = index
         records.append(record)
+    extra_description: dict[str, Any] = {}
+    if array:
+        extra_description = {
+            "expand_standard_output": True,
+            "script_directory": str(first.directory),
+        }
     try:
         with SLURM_RPC:
             description = backend.monitor.client.JobSubmitDescription(
@@ -570,6 +653,7 @@ def send_group(backend: SlurmBackend, jobs: Sequence[SlurmJob]) -> str:  # noqa:
                 standard_output=standard_output,
                 environment=dict(staged.environment),
                 is_requeueable=False,
+                **extra_description,
                 **options,
                 **values,
             )
@@ -609,6 +693,12 @@ def send_group(backend: SlurmBackend, jobs: Sequence[SlurmJob]) -> str:  # noqa:
             job.record_state(job_id=number, state="SUBMITTED")
             job.report_state("SUBMITTED")
             backend.monitor.jobs[job.identity] = (job, backend.grace)
+    if array_log_prefix is not None:
+        log_paths = [
+            backend.directory / f"{array_log_prefix}{job.number}_{job.index}.log"
+            for job in jobs
+        ]
+        _track_array_logs(jobs, log_paths)
     for job in jobs:
         job._staged = None  # noqa: SLF001
         if job.requested:

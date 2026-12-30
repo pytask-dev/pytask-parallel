@@ -352,6 +352,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
     if client is not None and valid_jobs:
         rows, controller_error = _controller_rows(client, valid_jobs)
     accounting_error: Exception | None = None
+    accounting_checked: set[int] = set()
     terminal_evidence: dict[int, bool] = {}
     preserved_diagnostic_entries: set[int] = set()
     for entry in valid_jobs:
@@ -399,6 +400,7 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
             continue
         unique_missing.append(entry)
     if accounting and unique_missing:
+        accounting_checked.update(id(entry) for entry in unique_missing)
         db = None
         try:
             db = slurm_cli.get_slurm_db()
@@ -497,9 +499,14 @@ def inspect_jobs(  # noqa: C901, PLR0912, PLR0915
             report["safe_action"] = "clean_or_archive"
     if accounting_error is not None:
         for entry in valid_jobs:
-            reports[id(entry)]["diagnostics"].append(
-                f"Accounting query failed: {accounting_error}"
-            )
+            report = reports[id(entry)]
+            if (
+                id(entry) in accounting_checked
+                and report["classification"] == "uncertain"
+            ):
+                report["diagnostics"].append(
+                    f"Accounting query failed: {accounting_error}"
+                )
     allocation_entries = {
         entry.meta.name: entry
         for entry in valid_jobs

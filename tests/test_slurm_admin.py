@@ -1211,6 +1211,42 @@ def test_inspect_accounting_fallback_matches_number_and_name(tmp_path, monkeypat
     assert items["second"]["classification"] == "terminal_without_result"
 
 
+def test_inspect_accounting_error_only_added_to_unresolved_jobs(tmp_path, monkeypatch):
+    work_dir = tmp_path / "jobs"
+    _job_dir(work_dir, "healthy", name="healthy", number=1, state="SUBMITTING")
+    _job_dir(
+        work_dir,
+        "terminal",
+        name="terminal",
+        number=2,
+        state="SUBMITTING",
+        result=cloudpickle.dumps(_result()),
+    )
+    _job_dir(work_dir, "unresolved", name="unresolved", number=3, state="SUBMITTING")
+    client, db = Mock(), Mock()
+    client.Jobs.load.return_value = {
+        1: SimpleNamespace(name="healthy", state="RUNNING"),
+        2: SimpleNamespace(name="terminal", state="COMPLETED"),
+    }
+    db.Jobs.load.side_effect = RuntimeError("accounting down")
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
+    report = slurm_admin.inspect_jobs(work_dir, client=client, accounting=True)
+    items = _by_folder(report)
+    assert items["healthy"]["classification"] == "active"
+    assert not any(
+        "Accounting query failed" in text for text in items["healthy"]["diagnostics"]
+    )
+    assert items["terminal"]["classification"] == "terminal_with_result"
+    assert not any(
+        "Accounting query failed" in text for text in items["terminal"]["diagnostics"]
+    )
+    assert items["unresolved"]["classification"] == "uncertain"
+    assert any(
+        "Accounting query failed: accounting down" in text
+        for text in items["unresolved"]["diagnostics"]
+    )
+
+
 def test_reconcile_cleanup_failure_reports_error_and_preserves(
     tmp_path, monkeypatch, caplog
 ):

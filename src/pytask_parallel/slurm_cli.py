@@ -452,6 +452,8 @@ class JobSubmitDescription:
         self.script = str(kwargs.pop("script", ""))
         self.working_directory = str(kwargs.pop("working_directory", ""))
         self.standard_output = str(kwargs.pop("standard_output", ""))
+        self.expand_standard_output = bool(kwargs.pop("expand_standard_output", False))
+        script_directory = kwargs.pop("script_directory", None)
         environment = cast("Mapping[str, str] | None", kwargs.pop("environment", None))
         self.environment = dict(environment) if environment is not None else None
         self.is_requeueable = bool(kwargs.pop("is_requeueable", True))
@@ -463,12 +465,15 @@ class JobSubmitDescription:
         if self.standard_output and Path(self.standard_output).is_symlink():
             msg = f"Slurm standard_output must not be a symlink: {self.standard_output}"
             raise ValueError(msg)
-        script_directory = (
-            Path(self.standard_output).parent
-            if self.standard_output
-            else Path(self.working_directory or ".")
-        )
-        self.script_path = script_directory / "job.sh"
+        if script_directory is None:
+            script_path = (
+                Path(self.standard_output).parent
+                if self.standard_output
+                else Path(self.working_directory or ".")
+            )
+        else:
+            script_path = Path(str(script_directory))
+        self.script_path = script_path / "job.sh"
         self._write_script()
 
     def _validate_script_fd(self, fd: int) -> None:
@@ -514,8 +519,10 @@ class JobSubmitDescription:
             "--export=ALL",
         ]
         if self.standard_output:
-            escaped_output = self.standard_output.replace("%", "%%")
-            args.append(f"--output={escaped_output}")
+            output = self.standard_output
+            if not self.expand_standard_output:
+                output = output.replace("%", "%%")
+            args.append(f"--output={output}")
         args.append("--requeue" if self.is_requeueable else "--no-requeue")
         for key, value in self.options.items():
             if value is not None:

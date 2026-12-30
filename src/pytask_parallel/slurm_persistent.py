@@ -183,6 +183,7 @@ class PersistentAllocation:
     completed_since: float | None = None
     failures: list[str] = field(default_factory=list)
     stopped_marker_error: str | None = None
+    retirement_error: str | None = None
 
 
 class PersistentManager:
@@ -226,7 +227,127 @@ class PersistentManager:
             launch.bootstrap.runtime_id,
         )
 
-    def submit(  # noqa: PLR0913, PLR0915, PLR0917
+    def _rejected_job(
+        self,
+        directory: Path,
+        publish: Any,  # noqa: ANN401
+        reason: str,
+    ) -> SlurmJob:
+        remove_directory(directory)
+        job = SlurmJob(
+            self.backend.monitor.client,
+            0,
+            directory,
+            record_filename="task.json",
+        )
+        job.publish = publish
+        job.batcher = self
+        job.submitted = False
+        job.set_exception(ExecutionStateUnknownError(reason))
+        return job
+
+    def _create_task_job(
+        self,
+        allocation: PersistentAllocation,
+        task: PTask,
+        directory: Path,
+        publish: Any,  # noqa: ANN401
+    ) -> SlurmJob:
+        job = SlurmJob(
+            self.backend.monitor.client,
+            0,
+            directory,
+            record_filename="task.json",
+        )
+        job.publish = publish
+        job.running_ids = self.backend.running_ids
+        job.notify_capacity_changed = self.backend.notify_capacity_changed
+        job.accounting = self.backend.accounting
+        job.batcher = self
+        job.submitted = False
+        task_name = make_job_name(directory.name, task.name)
+        record = {
+            "name": task_name,
+            "task": task.name,
+            "state": "QUEUED",
+            "created_at": time.time(),
+            "kind": "persistent_task",
+            "allocation": allocation.name,
+            "allocation_id": allocation.number,
+        }
+        job.record = record
+        write_record(directory, record, filename="task.json")
+        return job
+
+    def _try_submit_idle_locked(
+        self,
+        task: PTask,
+        directory: Path,
+        publish: Any,  # noqa: ANN401
+        key: tuple[Any, ...],
+    ) -> SlurmJob | None:
+        if self._closing or self._uncertain is not None:
+            reason = self._uncertain or "Slurm executor is closed."
+            return self._rejected_job(directory, publish, reason)
+        allocation = self._idle_allocation_locked(key)
+        if allocation is None:
+            return None
+        job = self._create_task_job(allocation, task, directory, publish)
+        try:
+            self._assign(allocation, job)
+        except BaseException as error:  # noqa: BLE001
+            remove_directory(directory)
+            job.set_exception(error)
+        return job
+
+    def _submit_new_allocation(  # noqa: PLR0913, PLR0917
+        self,
+        task: PTask,
+        directory: Path,
+        options: dict[str, Any],
+        environment: dict[str, str],
+        launch: Any,  # noqa: ANN401
+        key: tuple[Any, ...],
+        publish: Any,  # noqa: ANN401
+    ) -> SlurmJob:
+        allocation = None
+        created_allocation = False
+        try:
+            allocation = self._prepare_allocation(options, environment, launch, key)
+            created_allocation = True
+            job = self._create_task_job(allocation, task, directory, publish)
+            outcome, error = self._submit_allocation(allocation)
+            if outcome == "definite":
+                remove_directory(directory)
+                self._discard_unused_allocation(allocation)
+                job.set_exception(error)
+                return job
+            if outcome == "ambiguous":
+                message = (
+                    "Slurm allocation submission could not be confirmed: "
+                    f"{error}. Allocation {allocation.name!r} may still be "
+                    f"running. Job files: {allocation.directory}"
+                )
+                with self._lock:
+                    self._uncertain = message
+                    allocation.closed = True
+                job.set_exception(ExecutionStateUnknownError(message))
+                return job
+            try:
+                self._assign(allocation, job)
+            except BaseException as error:  # noqa: BLE001
+                remove_directory(directory)
+                job.set_exception(error)
+                return job
+            else:
+                return job
+        except BaseException:
+            remove_directory(directory)
+            if created_allocation and allocation is not None:
+                self._discard_unused_allocation(allocation)
+            raise
+
+    def submit(  # noqa: PLR0913, PLR0917
         self,
         task: PTask,
         argument: PTask,
@@ -238,95 +359,56 @@ class PersistentManager:
     ) -> SlurmJob:
         """Assign a staged task to an idle allocation or start one."""
         del argument
-        with self._submit_lock:
-            with self._lock:
-                if self._closing or self._uncertain is not None:
-                    reason = self._uncertain or "Slurm executor is closed."
-                    remove_directory(directory)
-                    job = SlurmJob(
-                        self.backend.monitor.client,
-                        0,
-                        directory,
-                        record_filename="task.json",
-                    )
-                    job.publish = publish
-                    job.batcher = self
-                    job.submitted = False
-                    job.set_exception(ExecutionStateUnknownError(reason))
+        resources = tuple(
+            sorted(
+                (str(name), value) for name, value in get_task_resources(task).items()
+            )
+        )
+        key = self._key(options, resources, environment, launch.process_command, launch)
+        limiter = self._limiter
+        try:
+            while True:
+                with self._lock:
+                    job = self._try_submit_idle_locked(task, directory, publish, key)
+                if job is not None:
                     return job
-            resources = tuple(
-                sorted(
-                    (str(name), value)
-                    for name, value in get_task_resources(task).items()
-                )
-            )
-            key = self._key(
-                options, resources, environment, launch.process_command, launch
-            )
-            allocation = None
-            created_allocation = False
-            try:
-                allocation = self._idle_allocation(key)
-                created_allocation = allocation is None
-                if allocation is None:
-                    allocation = self._prepare_allocation(
-                        options, environment, launch, key
-                    )
-                job = SlurmJob(
-                    self.backend.monitor.client,
-                    0,
-                    directory,
-                    record_filename="task.json",
-                )
-                job.publish = publish
-                job.running_ids = self.backend.running_ids
-                job.notify_capacity_changed = self.backend.notify_capacity_changed
-                job.accounting = self.backend.accounting
-                job.batcher = self
-                job.submitted = False
-                task_name = make_job_name(directory.name, task.name)
-                record = {
-                    "name": task_name,
-                    "task": task.name,
-                    "state": "QUEUED",
-                    "created_at": time.time(),
-                    "kind": "persistent_task",
-                    "allocation": allocation.name,
-                    "allocation_id": allocation.number,
-                }
-                job.record = record
-                write_record(directory, record, filename="task.json")
-                if not allocation.submitted:
-                    self._acquire_submission_slot()
-                    outcome, error = self._submit_allocation(allocation)
-                    if outcome == "definite":
-                        remove_directory(directory)
-                        self._discard_unused_allocation(allocation)
-                        job.set_exception(error)
-                        return job
-                    if outcome == "ambiguous":
-                        message = (
-                            "Slurm allocation submission could not be confirmed: "
-                            f"{error}. Allocation {allocation.name!r} may still be "
-                            f"running. Job files: {allocation.directory}"
+                wait = 0.0
+                with self._submit_lock:
+                    with self._lock:
+                        job = self._try_submit_idle_locked(
+                            task, directory, publish, key
                         )
-                        with self._lock:
-                            self._uncertain = message
-                            allocation.closed = True
-                        job.set_exception(ExecutionStateUnknownError(message))
+                    if job is not None:
                         return job
-                try:
-                    self._assign(allocation, job)
-                except BaseException as error:  # noqa: BLE001
-                    remove_directory(directory)
-                    job.set_exception(error)
-            except BaseException:
-                remove_directory(directory)
-                if created_allocation and allocation is not None:
-                    self._discard_unused_allocation(allocation)
-                raise
-            else:
-                return job
+                    if limiter is not None:
+                        delay = limiter.delay()
+                        if delay > 0:
+                            wait = delay
+                        else:
+                            limiter.record()
+                            return self._submit_new_allocation(
+                                task,
+                                directory,
+                                options,
+                                environment,
+                                launch,
+                                key,
+                                publish,
+                            )
+                    else:
+                        return self._submit_new_allocation(
+                            task,
+                            directory,
+                            options,
+                            environment,
+                            launch,
+                            key,
+                            publish,
+                        )
+                time.sleep(wait)
+        except BaseException:
+            remove_directory(directory)
+            raise
 
     def _can_reuse_allocation(
         self, allocation: PersistentAllocation, *, key: tuple[Any, ...] | None = None
@@ -350,12 +432,17 @@ class PersistentManager:
             and completed >= self.max_tasks
         )
 
+    def _idle_allocation_locked(
+        self, key: tuple[Any, ...]
+    ) -> PersistentAllocation | None:
+        for allocation in self._allocations:
+            if self._can_reuse_allocation(allocation, key=key):
+                return allocation
+        return None
+
     def _idle_allocation(self, key: tuple[Any, ...]) -> PersistentAllocation | None:
         with self._lock:
-            for allocation in self._allocations:
-                if self._can_reuse_allocation(allocation, key=key):
-                    return allocation
-        return None
+            return self._idle_allocation_locked(key)
 
     def _prepare_allocation(
         self,
@@ -486,14 +573,37 @@ class PersistentManager:
                 "task": job.directory.name,
                 "created_at": time.time(),
             }
-            _write_json(
-                allocation.directory / "inbox" / f"{job.directory.name}.json",
-                assignment,
-            )
+            assignment_name = f"{job.directory.name}.json"
+            inbox_path = allocation.directory / "inbox" / assignment_name
+            _write_json(inbox_path, assignment)
+            try:
+                job.number = allocation.number or 0
+                job.record_state(allocation_id=allocation.number, state="QUEUED")
+                try:
+                    job.report_state("SUBMITTED")
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Cannot publish progress for persistent task %s",
+                        job.number,
+                        exc_info=True,
+                    )
+            except BaseException:
+                try:
+                    inbox_path.unlink()
+                except OSError:
+                    # The worker may already have claimed the handoff. Preserve
+                    # the assignment and payload as an ambiguous but live task.
+                    allocation.current = job
+                    logging.getLogger(__name__).warning(
+                        "Persistent task %s assignment could not be rolled back "
+                        "after bookkeeping failure",
+                        job.number,
+                        exc_info=True,
+                    )
+                    return
+                allocation.current = None
+                raise
             allocation.current = job
-            job.number = allocation.number or 0
-            job.record_state(allocation_id=allocation.number, state="QUEUED")
-            job.report_state("SUBMITTED")
 
     def cancel_job(self, job: SlurmJob) -> bool:
         """Request cooperative cancellation for one task on its allocation."""
@@ -701,6 +811,12 @@ class PersistentManager:
                 reason += f" ({job.cancel_error})"
             self._fail_task(allocation, job, reason, unknown=True)
             allocation.retired = True
+            allocation.retirement_error = (
+                "Slurm allocation retired after unconfirmed task cancellation: "
+                f"{reason}"
+            )
+            if allocation.job is not None:
+                allocation.job.record_state(error=allocation.retirement_error)
 
     def _fail_task(
         self,
@@ -724,6 +840,12 @@ class PersistentManager:
         error: str | None = None,
     ) -> None:
         allocation.closed = True
+        if allocation.retired:
+            clean = False
+            retirement = allocation.retirement_error or (
+                "Slurm allocation retired after unconfirmed task cancellation"
+            )
+            error = f"{retirement}; {error}" if error else retirement
         job = allocation.job
         if job is not None:
             if record_state is not None:

@@ -166,6 +166,43 @@ def test_cli_submit_description_writes_unix_newlines(tmp_path):
         assert stat.S_IMODE((tmp_path / "job.sh").stat().st_mode) == 0o600
 
 
+def test_cli_submit_description_supports_array_output_pattern_and_script_dir(
+    tmp_path,
+):
+    runner = Runner("123;cluster\n", "124;cluster\n")
+    client = SlurmCLI(runner=runner, timeout=4)
+    output_dir = tmp_path / "outputs"
+    script_dir = tmp_path / "script"
+    output_dir.mkdir()
+    script_dir.mkdir()
+    pattern = str(output_dir / "array-%A_%a.log")
+    description = client.JobSubmitDescription(
+        name="example",
+        script="#!/bin/sh\necho hello\n",
+        working_directory=str(tmp_path),
+        standard_output=pattern,
+        expand_standard_output=True,
+        script_directory=str(script_dir),
+        array="1-2",
+    )
+    description.submit()
+    args, _ = runner.calls[0]
+    assert f"--output={pattern}" in args
+    assert (script_dir / "job.sh").read_text(encoding="utf-8") == (
+        "#!/bin/sh\necho hello\n"
+    )
+    assert not (output_dir / "job.sh").exists()
+    literal = client.JobSubmitDescription(
+        name="literal",
+        script="#!/bin/sh\n",
+        working_directory=str(tmp_path),
+        standard_output=str(output_dir / "job-%A.log"),
+    )
+    literal.submit()
+    args, _ = runner.calls[1]
+    assert f"--output={output_dir / 'job-%%A.log'}" in args
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX symlinks")
 def test_cli_submit_description_does_not_follow_symlinked_script(tmp_path):
     victim = tmp_path / "victim"

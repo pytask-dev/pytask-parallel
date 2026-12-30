@@ -24,6 +24,7 @@ from pytask import build
 
 from pytask_parallel import slurm
 from pytask_parallel import slurm_cli
+from pytask_parallel import slurm_submission
 from pytask_parallel.adapters import create_slurm_executor
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
@@ -265,6 +266,156 @@ def test_array_result_and_failure_isolation(tmp_path):
         assert (jobs[1].directory / "job.json").exists()
     finally:
         backend.shutdown()
+
+
+def test_array_logs_live_outside_element_directories_until_array_finishes(tmp_path):
+    client = Mock()
+    submitted: list[dict] = []
+    _submitter(client, submitted)
+    monitor, backend = _backend(tmp_path, client, array_size=2, batch_window=10.0)
+    try:
+        tasks = [_task(tmp_path, f"a{index}") for index in range(2)]
+        jobs = [backend.submit(task, task) for task in tasks]
+        backend.flush()
+        assert len(submitted) == 1
+        description = submitted[0]
+        assert description["expand_standard_output"] is True
+        pattern = description["standard_output"]
+        assert "%A_%a" in pattern
+        assert Path(pattern).parent == tmp_path
+        assert all(Path(pattern).parent != job.directory for job in jobs)
+        log_paths = [
+            Path(pattern.replace("%A", str(job.number)).replace("%a", str(job.index)))
+            for job in jobs
+        ]
+        for path in log_paths:
+            path.write_text("slurm output", encoding="utf-8")
+
+        _write_result(jobs[0].directory, "one")
+        client.Jobs.load.return_value = _rows_for(jobs, {id(jobs[0]): "COMPLETED"})
+        monitor.poll()
+        assert jobs[0].result(timeout=0).stdout == "one"
+        assert not jobs[0].directory.exists()
+        assert jobs[1].directory.exists()
+        assert all(path.exists() for path in log_paths)
+
+        _write_result(jobs[1].directory, "two")
+        client.Jobs.load.return_value = _rows_for(
+            jobs, {id(jobs[0]): "COMPLETED", id(jobs[1]): "COMPLETED"}
+        )
+        monitor.poll()
+        assert jobs[1].result(timeout=0).stdout == "two"
+        assert all(not path.exists() for path in log_paths)
+        assert not list(tmp_path.iterdir())
+    finally:
+        backend.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["progress", "registration"])
+def test_unexpected_batch_submission_failure_settles_group_unknown(tmp_path, failure):
+    client = Mock()
+    submitted: list[dict] = []
+    _submitter(client, submitted)
+    _monitor, backend = _backend(tmp_path, client, array_size=2, batch_window=10.0)
+    try:
+        tasks = [_task(tmp_path, f"a{index}") for index in range(2)]
+        jobs = [backend.submit(task, task) for task in tasks]
+        if failure == "progress":
+
+            def broken_progress(progress):
+                if progress.status is TaskExecutionStatus.SUBMITTED:
+                    msg = "progress callback failed"
+                    raise RuntimeError(msg)
+
+            for job in jobs:
+                job.publish = broken_progress
+        else:
+            for job in jobs:
+                job.add_done_callback = Mock(  # type: ignore[method-assign]
+                    side_effect=RuntimeError("registration callback failed")
+                )
+        backend.flush()
+        _wait_until(lambda: all(job.done() for job in jobs))
+        manager = backend._manager  # noqa: SLF001
+        assert manager is not None
+        assert manager._uncertain is not None  # noqa: SLF001
+        assert "could not be confirmed" in manager._uncertain  # noqa: SLF001
+        assert f"{failure} callback failed" in manager._uncertain  # noqa: SLF001
+        for job in jobs:
+            error = job.exception(timeout=0)
+            assert isinstance(error, ExecutionStateUnknownError)
+            assert "could not be confirmed" in str(error)
+            assert job.directory.exists()
+            assert (job.directory / "job.json").exists()
+        assert len(submitted) == 1
+
+        late_task = _task(tmp_path, "late")
+        late = backend.submit(late_task, late_task)
+        assert isinstance(late.exception(timeout=0), ExecutionStateUnknownError)
+        assert not late.directory.exists()
+        assert len(submitted) == 1
+    finally:
+        backend.shutdown()
+
+
+def test_limiter_enforces_interval_longer_than_submission_window():
+    now = [0.0]
+    limiter = SubmissionLimiter(
+        max_submissions=1,
+        window=5.0,
+        min_interval=20.0,
+        clock=lambda: now[0],
+    )
+    assert limiter.delay() == 0.0
+    limiter.record()
+    assert limiter.delay() == 20.0
+    now[0] = 3.0
+    assert limiter.delay() == 17.0
+    now[0] = 5.0
+    assert limiter.delay() == 15.0
+    assert not limiter.can_submit()
+    now[0] = 19.0
+    assert limiter.delay() == 1.0
+    now[0] = 20.0
+    assert limiter.delay() == 0.0
+    limiter.record()
+    assert limiter.delay() == 20.0
+
+
+def test_next_group_removes_empty_candidates_without_stale_index(tmp_path):
+    manager = slurm_submission.SubmissionManager(
+        Mock(),
+        array_size=2,
+        batch_window=1.0,
+        array_concurrency=None,
+        max_pending_arrays=None,
+        limiter=SubmissionLimiter(),
+    )
+
+    def make_job(name, *, done):
+        job = slurm.SlurmJob(Mock(), 0, tmp_path / name)
+        if done:
+            job.set_result(_result())
+        return job
+
+    empty = slurm_submission._BatchGroup(  # noqa: SLF001
+        ("empty",), 1, jobs=[make_job("empty", done=True)]
+    )
+    first = slurm_submission._BatchGroup(  # noqa: SLF001
+        ("first",), 2, jobs=[make_job("first", done=False)]
+    )
+    second = slurm_submission._BatchGroup(  # noqa: SLF001
+        ("second",), 3, jobs=[make_job("second", done=False)]
+    )
+    manager._ready.extend([empty, first, second])  # noqa: SLF001
+    selected, wait_until = manager._next_group_locked(0.0)  # noqa: SLF001
+    assert selected is first
+    assert wait_until is None
+    assert list(manager._ready) == [second]  # noqa: SLF001
+    selected, wait_until = manager._next_group_locked(0.0)  # noqa: SLF001
+    assert selected is second
+    assert wait_until is None
+    assert list(manager._ready) == []  # noqa: SLF001
 
 
 def test_array_grouped_pending_row_and_progress(tmp_path):

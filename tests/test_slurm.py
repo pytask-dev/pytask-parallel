@@ -1531,6 +1531,85 @@ def task_fit(data=Path("source")): pass
     client.Job.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("record_state", "marker"),
+    [
+        (
+            "COMPLETED",
+            {
+                "reason": "stopped",
+                "tasks_completed": 1,
+                "time": 0,
+                "teardown_errors": ["boom"],
+            },
+        ),
+        (
+            "RUNNING",
+            {
+                "reason": "stopped",
+                "tasks_completed": 1,
+                "time": 0,
+                "teardown_errors": ["boom"],
+            },
+        ),
+        ("COMPLETED", {"reason": "stopped", "tasks_completed": "invalid", "time": 0}),
+    ],
+)
+def test_restart_blocks_uncertain_persistent_allocation(
+    tmp_path, monkeypatch, record_state, marker
+):
+    client, db = Mock(), Mock()
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    monkeypatch.setattr(slurm_cli, "_get_slurm_db", lambda: db)
+    folder = tmp_path / "alloc"
+    folder.mkdir(mode=0o700)
+    (folder / "job.json").write_text(
+        json.dumps(
+            {
+                "name": "alloc",
+                "task": "allocation",
+                "state": record_state,
+                "job_id": 700,
+                "kind": "allocation",
+            }
+        )
+    )
+    (folder / "stopped").write_text(json.dumps(marker))
+    client.Jobs.load.return_value = {
+        700: SimpleNamespace(name="alloc", state="COMPLETED")
+    }
+    db.Jobs.load.return_value = {700: SimpleNamespace(name="alloc", state="COMPLETED")}
+    with pytest.raises(ExecutionStateUnknownError, match=r"teardown|marker"):
+        slurm.check_previous_jobs(tmp_path, accounting=True)
+    assert folder.exists()
+    db.Jobs.load.assert_not_called()
+
+
+def test_restart_blocks_allocation_record_error(tmp_path, monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
+    folder = tmp_path / "alloc"
+    folder.mkdir(mode=0o700)
+    (folder / "job.json").write_text(
+        json.dumps(
+            {
+                "name": "alloc",
+                "task": "allocation",
+                "state": "COMPLETED",
+                "job_id": 700,
+                "kind": "allocation",
+                "error": "worker session teardown failed",
+            }
+        )
+    )
+    client.Jobs.load.return_value = {
+        700: SimpleNamespace(name="alloc", state="COMPLETED")
+    }
+    with pytest.raises(ExecutionStateUnknownError, match="Allocation record error"):
+        slurm.check_previous_jobs(tmp_path, accounting=False)
+    assert folder.exists()
+
+
 def test_restart_ignores_valid_stopped_persistent_allocation(tmp_path, monkeypatch):
     client = Mock()
     monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)

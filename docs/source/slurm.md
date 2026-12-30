@@ -210,8 +210,12 @@ The batch script maps `SLURM_ARRAY_TASK_ID` with an explicit shell `case` statem
 the corresponding private payload directory; an unexpected index exits with an error.
 Each element has its own `job.json` with `array_task_id` and `array_size`, its own
 future, result file, cancellation request identity (`JOBID_INDEX` in progress reports)
-and its own payload and result directory. The first element directory also holds the
-shared `job.sh` and Slurm `slurm.log`; it is cleaned with that element's result.
+and its own payload and result directory. The first element directory holds the shared
+`job.sh` until that element's result is collected. Slurm stdout/stderr uses per-element
+log files with the `%A_%a` pattern directly below `work_dir`, outside all removable
+element directories, so later elements can keep writing after earlier elements finish.
+The array log files are removed together only after every element finishes; ambiguous
+submission or unknown execution states preserve them with the diagnostic directories.
 
 Monitoring queries the controller by array parent ID and resolves either exact element
 rows or compressed pending ranges such as `1,3-5:2%2`. A failed, timed out or cancelled
@@ -283,7 +287,7 @@ preserve the allocation directory and its diagnostics. Invalid markers never ove
 active controller state or authorize cleanup.
 
 Each allocation worker keeps one reusable pytask `WorkerSession` per runtime ID and
-`TaskWorker` policy through the shared worker session cache. Worker setup hooks and
+`TaskWorker` policy in the worker-owned `owned_sessions` registry. Worker setup hooks and
 registered cleanup resources/state initialize once per allocation worker process, task
 setup and task teardown hooks run for every task, and shared session state/resources
 persist across tasks in that allocation. On a graceful allocation stop (including idle
@@ -331,8 +335,11 @@ semantics:
 - Cancelling a persistent task writes a `cancel` marker. If the worker has not started
   the task it acknowledges with `cancelled` and the future is cancelled; if the task is
   already running, a completed result still wins. If cancellation is unconfirmed past
-  `result_timeout`, the task fails as unknown, the allocation is retired and preserved.
-  To stop a running task immediately, cancel its allocation with the CLI/admin tools
+  `result_timeout`, the task fails as unknown and the allocation is retired. A retired
+  allocation is never cleaned even if a later clean `stopped` marker appears: its
+  directory and per-task files are preserved and the allocation record stays marked with
+  a cancellation error. To stop a running task immediately, cancel its allocation with
+  the CLI/admin tools
   (the active task then fails as unknown because it was terminated without a result).
 
 Persistent reuse is not beneficial for a handful of tasks, when tasks have heterogeneous
@@ -483,8 +490,11 @@ stay in place. It uses the same evidence as the restart guard:
   file type and removes/archives the whole job directory. New task runs execute fresh
   submissions, and pytask's own skipping rules decide whether a task is up to date.
 - **terminal without result**: the job is definitely terminal (record state, controller,
-  accounting, or a valid allocation `stopped` marker) but has no result. Safe to clean
-  or archive and allow a new run under your policy; check external side effects first.
+  accounting, or a valid allocation `stopped` marker without teardown errors) but has no
+  result. Safe to clean or archive and allow a new run under your policy; check external
+  side effects first. Allocation records with invalid stopped markers, non-empty
+  `teardown_errors` or recorded allocation errors stay uncertain and block restart
+  cleanup even when the controller reports a terminal state.
 - **active**: the controller reports a pending or running job (including array elements
   represented by compressed pending rows). Protect and block it; cancel explicitly only
   after ownership/name verification.
@@ -556,10 +566,12 @@ The backend writes `job.sh` with Unix line endings and mode `0600` via a private
 temporary file and atomic replacement, so pre-existing symlinks are not followed, and
 rejects a pre-existing symlinked `standard_output`. That `job.log` check is best-effort:
 it cannot close a race between validation and the scheduler opening the file, and it
-does not protect output paths whose parent directory is shared or untrusted. The
-backend relies on the private job directory below `work_dir` for this protection. The
-backend removes job files after reading a valid result. Inspect and remove leftover
-directories only after confirming that their jobs have stopped.
+does not protect output paths whose parent directory is shared or untrusted. Single-job
+and allocation output paths live in private job directories below `work_dir`; array
+outputs use hidden `%A_%a` log files directly below `work_dir` and are removed only when
+the array finishes with known states. The backend removes job files after reading a
+valid result. Inspect and remove leftover directories or preserved array logs only
+after confirming that their jobs have stopped.
 ```
 
 ## Resource accounting and migration

@@ -21,6 +21,7 @@ import pytest
 from _pytask import pluginmanager
 from pytask import ExecutionStateUnknownError
 from pytask import Task
+from pytask import TaskExecutionStatus
 from pytask import TaskProgress
 from pytask import TaskResult
 from pytask import TaskWithoutPath
@@ -31,6 +32,7 @@ from pytask_parallel import slurm_cli
 from pytask_parallel import slurm_persistent
 from pytask_parallel import slurm_submission
 from pytask_parallel.slurm import SlurmBackend
+from pytask_parallel.slurm import SlurmJob
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.workers import bootstrap as bootstrap_module
 from pytask_parallel.workers import persistent as persistent_worker
@@ -689,6 +691,276 @@ def test_persistent_prepare_failure_removes_staged_task_directory(
         backend.shutdown()
 
 
+def test_persistent_retired_allocation_survives_clean_stopped_marker(tmp_path):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client, grace=0)
+    try:
+        task = _task(tmp_path, "retired")
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        assert not job.cancel()
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        monitor.poll()
+        with pytest.raises(ExecutionStateUnknownError, match="cancellation"):
+            job.result(timeout=0)
+        assert allocation.retired
+        assert allocation.job is not None
+        assert "unconfirmed" in allocation.job.record["error"]
+
+        (allocation.directory / "stopped").write_text(
+            json.dumps(
+                {
+                    "reason": "stopped",
+                    "tasks_completed": 0,
+                    "time": 0,
+                    "teardown_errors": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "COMPLETED")
+        monitor.poll()
+        assert allocation.closed
+        assert allocation.directory.exists()
+        assert job.directory.exists()
+        record = json.loads((allocation.directory / "job.json").read_text())
+        assert "retired" in record["error"]
+        assert "cancellation" in record["error"]
+        assert not backend._persistent._can_reuse_allocation(allocation)  # noqa: SLF001
+    finally:
+        backend.shutdown()
+
+
+def test_persistent_idle_reuse_not_blocked_by_new_allocation_throttle(  # noqa: PLR0915
+    tmp_path, monkeypatch
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    thread: Thread | None = None
+    release_sleep = Event()
+    try:
+        first_task = _task(tmp_path, "first")
+        first = backend.submit(first_task, first_task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        _write_result(first.directory, "one")
+        monitor.poll()
+        assert first.result(timeout=0).stdout == "one"
+        assert allocation.current is None
+
+        clock = [0.0]
+        limiter = slurm_submission.SubmissionLimiter(
+            max_submissions=1, window=60.0, clock=lambda: clock[0]
+        )
+        limiter.record()
+        backend._persistent._limiter = limiter  # noqa: SLF001
+        sleep_started = Event()
+        sleeps: list[float] = []
+        real_time = slurm_persistent.time
+
+        class FakeTime:
+            @staticmethod
+            def sleep(delay: float) -> None:
+                sleeps.append(delay)
+                sleep_started.set()
+                assert release_sleep.wait(5)
+
+            @staticmethod
+            def monotonic() -> float:
+                return real_time.monotonic()
+
+            @staticmethod
+            def time() -> float:
+                return real_time.time()
+
+        monkeypatch.setattr(slurm_persistent, "time", FakeTime)
+        submitted: list[SlurmJob] = []
+        errors: list[BaseException] = []
+
+        def submit_other() -> None:
+            try:
+                task = _task(tmp_path, "other", cpus=2)
+                submitted.append(backend.submit(task, task))
+            except BaseException as error:  # noqa: BLE001
+                errors.append(error)
+
+        thread = Thread(target=submit_other)
+        thread.start()
+        assert sleep_started.wait(5)
+        reuse_task = _task(tmp_path, "reuse")
+        reused = backend.submit(reuse_task, reuse_task)
+        assert reused.number == 700
+        assert allocation.current is reused
+        assert len(calls) == 1
+        assert len(sleeps) == 1
+
+        clock[0] = 61.0
+        release_sleep.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert errors == []
+        assert len(calls) == 2
+        assert len(submitted) == 1
+        assert submitted[0].number == 701
+        assert allocation.current is reused
+    finally:
+        release_sleep.set()
+        if thread is not None:
+            thread.join(timeout=5)
+        backend.shutdown()
+
+
+def test_persistent_assignment_isolates_progress_callback_failure(
+    tmp_path, monkeypatch, caplog
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+
+    def report_progress(_signature, progress):
+        if progress.status is TaskExecutionStatus.SUBMITTED:
+            msg = "progress boom"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(backend, "report_progress", report_progress)
+    try:
+        with caplog.at_level(logging.WARNING):
+            task = _task(tmp_path, "job")
+            job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        assert allocation.current is job
+        assert not job.done()
+        assert job.directory.exists()
+        assert (allocation.directory / "inbox" / f"{job.directory.name}.json").exists()
+        assert "Cannot publish progress" in caplog.text
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        _write_result(job.directory, "ok")
+        monitor.poll()
+        assert job.result(timeout=0).stdout == "ok"
+        assert allocation.current is None
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            if (
+                allocation.directory.exists()
+                and not (allocation.directory / "stopped").exists()
+            ):
+                (allocation.directory / "stopped").write_text(
+                    json.dumps({"reason": "stopped", "tasks_completed": 1, "time": 0}),
+                    encoding="utf-8",
+                )
+        backend.shutdown()
+
+
+def test_persistent_assignment_rolls_back_failed_record_bookkeeping(
+    tmp_path, monkeypatch
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    _monitor, backend = _backend(tmp_path, client)
+    original_record_state = slurm_persistent.SlurmJob.record_state
+    failed = [False]
+
+    def fail_queued_record_state(job, **fields):
+        if not failed[0] and fields.get("state") == "QUEUED":
+            failed[0] = True
+            msg = "cannot update task record"
+            raise OSError(msg)
+        return original_record_state(job, **fields)
+
+    monkeypatch.setattr(
+        slurm_persistent.SlurmJob, "record_state", fail_queued_record_state
+    )
+    try:
+        task = _task(tmp_path, "job")
+        job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        assert job.done()
+        error = job.exception(timeout=0)
+        assert isinstance(error, OSError)
+        assert "cannot update task record" in str(error)
+        assert allocation.current is None
+        assert not job.directory.exists()
+        assert not (
+            allocation.directory / "inbox" / f"{job.directory.name}.json"
+        ).exists()
+        assert backend._persistent._can_reuse_allocation(allocation)  # noqa: SLF001
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            if (
+                allocation.directory.exists()
+                and not (allocation.directory / "stopped").exists()
+            ):
+                (allocation.directory / "stopped").write_text(
+                    json.dumps({"reason": "stopped", "tasks_completed": 0, "time": 0}),
+                    encoding="utf-8",
+                )
+        backend.shutdown()
+
+
+def test_persistent_assignment_preserves_claimed_handoff_after_failure(
+    tmp_path, monkeypatch
+):
+    client = Mock()
+    calls: list[dict] = []
+    _submitter(client, calls)
+    monitor, backend = _backend(tmp_path, client)
+    real_write_json = slurm_persistent._write_json  # noqa: SLF001
+    original_record_state = slurm_persistent.SlurmJob.record_state
+
+    def claim_assignment(path, value):
+        real_write_json(path, value)
+        if path.parent.name == "inbox":
+            path.replace(path.parent.parent / "claimed" / path.name)
+
+    def fail_queued_record_state(job, **fields):
+        if fields.get("state") == "QUEUED":
+            msg = "record failed after claim"
+            raise OSError(msg)
+        return original_record_state(job, **fields)
+
+    try:
+        with monkeypatch.context() as context:
+            context.setattr(slurm_persistent, "_write_json", claim_assignment)
+            context.setattr(
+                slurm_persistent.SlurmJob,
+                "record_state",
+                fail_queued_record_state,
+            )
+            task = _task(tmp_path, "job")
+            job = backend.submit(task, task)
+        allocation = backend._persistent._allocations[0]  # noqa: SLF001
+        assert allocation.current is job
+        assert not job.done()
+        assert job.directory.exists()
+        assignment = allocation.directory / "claimed" / f"{job.directory.name}.json"
+        assert assignment.exists()
+        assert not (
+            allocation.directory / "inbox" / f"{job.directory.name}.json"
+        ).exists()
+        client.Jobs.load.return_value = _rows(allocation.name, 700, "RUNNING")
+        _write_result(job.directory, "recovered")
+        monitor.poll()
+        assert job.result(timeout=0).stdout == "recovered"
+        assert allocation.current is None
+    finally:
+        for allocation in backend._persistent._allocations:  # noqa: SLF001
+            if (
+                allocation.directory.exists()
+                and not (allocation.directory / "stopped").exists()
+            ):
+                (allocation.directory / "stopped").write_text(
+                    json.dumps({"reason": "stopped", "tasks_completed": 1, "time": 0}),
+                    encoding="utf-8",
+                )
+        backend.shutdown()
+
+
 def test_persistent_limiter_sleep_failure_discards_new_allocation_and_task(
     tmp_path, monkeypatch
 ):
@@ -1053,8 +1325,9 @@ def test_persistent_worker_process_handles_sigterm_and_tears_down(tmp_path):
         process = subprocess.Popen(  # noqa: S603
             argv, cwd=tmp_path, env=calls[0]["environment"]
         )
+        # state.json is written only after the worker installs SIGTERM/SIGINT
+        # handlers, so it is the post-handler readiness marker.
         _wait_for_file(allocation.directory / "state.json")
-        time.sleep(0.2)
         process.terminate()
         process.wait(timeout=5)
         assert process.returncode == 0

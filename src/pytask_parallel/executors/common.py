@@ -20,7 +20,6 @@ from pytask_parallel.orchestration import OrchestratedBackend
 from pytask_parallel.transports import InlineTransport
 
 if TYPE_CHECKING:
-
     from pytask import PTask
     from pytask import Session
     from pytask import TaskResult

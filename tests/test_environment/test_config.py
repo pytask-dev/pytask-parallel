@@ -428,3 +428,16 @@ def test_nested_deployment_policy_selection_and_fallback(tmp_path):
     assert isinstance(workspace, WorkspaceSpec)
     assert "nested-scratch" in workspace.exclude
     assert "nested-scratch/**" in workspace.exclude
+
+
+def test_work_dir_with_glob_metacharacters_is_excluded(tmp_path):
+    write_uv(tmp_path)
+    config = {
+        "root": tmp_path,
+        "_named_executors": {"batch": {"type": "batch", "work_dir": "jobs[1]"}},
+    }
+    register_environment_support(config, "batch", work_dir_option="work_dir")
+    configure_environments(config)
+    workspace = cast("WorkspaceSpec", config["_workspace_spec"])
+    assert glob.escape("jobs[1]") in workspace.exclude
+    assert glob.escape("jobs[1]") + "/**" in workspace.exclude

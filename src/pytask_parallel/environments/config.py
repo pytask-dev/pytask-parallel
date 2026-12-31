@@ -177,7 +177,8 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
                 continue
             rel = relative.as_posix()
             if rel and rel != ".":
-                extra_excludes.extend([rel, f"{rel}/**"])
+                escaped = glob.escape(rel)
+                extra_excludes.extend([escaped, f"{escaped}/**"])
         if extra_excludes:
             workspace = replace(
                 workspace,

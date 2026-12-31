@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import math
 import os
-import shlex
 import shutil
+from collections.abc import Callable
 from collections.abc import Mapping
 from contextlib import ExitStack
 from contextlib import suppress
+from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,7 +19,12 @@ from typing import Any
 from uuid import uuid4
 
 from pytask_parallel.environments.errors import ProvisioningError
-from pytask_parallel.environments.types import digest_json
+from pytask_parallel.environments.remote.service import PreparationHost
+from pytask_parallel.environments.remote.service import SSHConfig
+from pytask_parallel.environments.remote.service import SSHPreparationHost
+from pytask_parallel.environments.remote.service import validate_ssh_config
+from pytask_parallel.environments.types import TargetPlatform
+from pytask_parallel.environments.types import local_target_platform
 from pytask_parallel.executors.dask.backend import DaskSubmission
 from pytask_parallel.executors.dask.worker import BOOTSTRAP_ENV
 from pytask_parallel.executors.dask.worker import ENV_FILE_ENV
@@ -27,24 +32,39 @@ from pytask_parallel.executors.dask.worker import PATH_PREFIXES_ENV
 from pytask_parallel.executors.dask.worker import PRELOAD_MODULE
 from pytask_parallel.executors.dask.worker import STATUS_ENV
 from pytask_parallel.executors.dask.worker import encode_bootstrap
+from pytask_parallel.executors.dask.worker import validate_worker_env_entry
 from pytask_parallel.executors.dask.worker import verify_worker
+from pytask_parallel.transports import Payload
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
 from pytask_parallel.workers.invocation import WorkerInvocation
+from pytask_parallel.workers.preparation import ActivationPlan
+from pytask_parallel.workers.preparation import HostRoles
+from pytask_parallel.workers.preparation import WorkerPreparer
+from pytask_parallel.workers.preparation import quote_remote_command
+from pytask_parallel.workers.preparation import remote_wrapper_content
+from pytask_parallel.workers.preparation import remove_shared_wrapper
+from pytask_parallel.workers.preparation import write_shared_wrapper
 
 if TYPE_CHECKING:
     from pytask import TaskWorker
 
     from pytask_parallel.environments.manager import PreparedRuntime
     from pytask_parallel.environments.manager import RuntimeHandle
+    from pytask_parallel.workers.bootstrap import WorkerBootstrap
 
 _DEFAULT_WORKER_START_TIMEOUT = 60.0
 _MIN_HOSTS = 2
 _MIN_PRINTABLE = 32
+_MAX_PORT = 65535
+_CMD_NOT_FOUND = 127
+_CONTROL_DELETE = 127
 _CODE_DISTRIBUTED = "PYTASK-DASK-SSH-001"
 _CODE_ASYNCSSH = "PYTASK-DASK-SSH-002"
 _CODE_STARTUP = "PYTASK-DASK-SSH-003"
 _CODE_VERIFY = "PYTASK-DASK-SSH-004"
 _CODE_ACTIVATE = "PYTASK-DASK-SSH-005"
+_CODE_TRANSPORT = "PYTASK-DASK-SSH-006"
+_CODE_REMOTE = "PYTASK-DASK-SSH-007"
 
 _START_HINT = (
     "Verify SSH access with connect_options, that asyncssh is installed, that "
@@ -53,6 +73,26 @@ _START_HINT = (
     "pytask, pytask-parallel, cloudpickle and distributed in the remote "
     "environment."
 )
+_REMOTE_START_HINT = (
+    "Verify SSH access with connect_options (OpenSSH-compatible options are "
+    "mapped for remote preparation), that the required provider tools are on the "
+    "remote host PATH, and that workspace synchronization is enabled. Use "
+    "filesystem='shared' only when identical absolute paths are mounted on all "
+    "hosts."
+)
+_REMOTE_CONNECT_KEYS = frozenset(
+    {
+        "client_keys",
+        "connect_timeout",
+        "keepalive_interval",
+        "known_hosts",
+        "login_timeout",
+        "port",
+        "username",
+    }
+)
+_SECRET_CONNECT_KEYS = frozenset({"password", "passphrase"})
+_WORKER_ENV_FILE_NAME = "activation-env"
 
 
 def validate_hosts(value: object) -> tuple[str, ...]:
@@ -167,12 +207,11 @@ def validate_worker_options(  # noqa: C901, PLR0912
     env = options.get("env")
     if env is not None:
         if not isinstance(env, dict) or not all(
-            isinstance(key, str) and key and isinstance(item, str)
-            for key, item in env.items()
+            validate_worker_env_entry(key, item) for key, item in env.items()
         ):
             msg = (
                 "Dask SSH worker_options.env must be a dict of nonempty string keys "
-                "and string values."
+                "without '=' or NUL and string values without NUL."
             )
             raise ValueError(msg)
         options["env"] = dict(env)
@@ -337,12 +376,180 @@ def validate_transport(value: object, config: Mapping[str, Any]) -> str:
     return value
 
 
+def validate_filesystem(value: object) -> str:
+    """Resolve the shared/nonshared filesystem policy without contacting hosts."""
+    if value is None:
+        return "shared"
+    if not isinstance(value, str) or value not in {"shared", "nonshared", "auto"}:
+        msg = (
+            "Dask SSH filesystem must be 'shared', 'nonshared', or 'auto' "
+            "(default: 'shared')."
+        )
+        raise ValueError(msg)
+    return value
+
+
+def validate_remote_store(value: object) -> str | None:
+    """Validate an optional remote store root for nonshared SSH hosts."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        msg = "Dask SSH remote_store must be a nonempty path string or null."
+        raise ValueError(msg)
+    if any(
+        ord(character) < _MIN_PRINTABLE or ord(character) == _CONTROL_DELETE
+        for character in value
+    ):
+        msg = "Dask SSH remote_store must not contain control characters."
+        raise ValueError(msg)
+    return value
+
+
+def _validate_positive_float(value: object, label: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        msg = f"Dask SSH {label} must be a positive number."
+        raise ValueError(msg)
+    return float(value)
+
+
+def ssh_config_for_host(  # noqa: C901, PLR0912, PLR0915
+    host: str,
+    options: Mapping[str, Any],
+    *,
+    helper_python: str = "python3",
+) -> SSHConfig:
+    """Map per-host asyncssh-style connect_options to an OpenSSH SSHConfig."""
+    if not isinstance(options, Mapping):
+        msg = "Dask SSH connect_options entries must be dicts."
+        raise ValueError(msg)  # noqa: TRY004
+    keys = set(options)
+    secret_keys = sorted(keys & _SECRET_CONNECT_KEYS)
+    if secret_keys:
+        names = ", ".join(secret_keys)
+        msg = (
+            f"Dask SSH remote preparation does not support password authentication "
+            f"({names}); use SSH keys or an agent. Credential values are never logged."
+        )
+        raise ProvisioningError(
+            _CODE_REMOTE,
+            msg,
+            phase="config",
+            host=host,
+            remediation=(
+                "Remove password/passphrase from connect_options and configure "
+                "client_keys or an ssh-agent for non-interactive OpenSSH access."
+            ),
+        )
+    unsupported = sorted(keys - _REMOTE_CONNECT_KEYS)
+    if unsupported:
+        names = ", ".join(unsupported)
+        supported = ", ".join(sorted(_REMOTE_CONNECT_KEYS))
+        msg = (
+            f"Dask SSH connect_options key(s) not supported for remote preparation "
+            f"on host {host!r}: {names}. Supported keys: {supported}."
+        )
+        raise ProvisioningError(
+            _CODE_REMOTE,
+            msg,
+            phase="config",
+            host=host,
+            remediation=(
+                "Use supported connect_options keys for nonshared/auto remote "
+                "preparation, or configure filesystem='shared' and let SSHCluster "
+                "consume the original asyncssh options."
+            ),
+        )
+    username = options.get("username")
+    if username is not None and not isinstance(username, str):
+        msg = "Dask SSH connect_options.username must be a string."
+        raise ValueError(msg)
+    port = options.get("port")
+    if port is not None and (
+        isinstance(port, bool)
+        or not isinstance(port, int)
+        or not 1 <= port <= _MAX_PORT
+    ):
+        msg = "Dask SSH connect_options.port must be an integer from 1 to 65535."
+        raise ValueError(msg)
+    identity_file: str | Path | None = None
+    additional_identities: tuple[str | Path, ...] = ()
+    client_keys = options.get("client_keys")
+    if client_keys is not None:
+        if isinstance(client_keys, (str, Path)):
+            items: list[str | Path] = [client_keys]
+        elif isinstance(client_keys, (list, tuple)) and all(
+            isinstance(item, (str, Path)) and str(item) for item in client_keys
+        ):
+            items = list(client_keys)
+        else:
+            msg = (
+                "Dask SSH connect_options.client_keys must be a nonempty path or "
+                "list of paths."
+            )
+            raise ValueError(msg)
+        if not items or not all(str(item) for item in items):
+            msg = "Dask SSH connect_options.client_keys must contain nonempty paths."
+            raise ValueError(msg)
+        identity_file = items[0]
+        additional_identities = tuple(items[1:])
+    known_hosts_file: str | Path | None = None
+    strict = "yes"
+    if "known_hosts" in options:
+        known_hosts = options["known_hosts"]
+        if known_hosts is None:
+            strict = "no"
+        elif isinstance(known_hosts, (str, Path)) and str(known_hosts):
+            known_hosts_file = known_hosts
+            strict = "yes"
+        else:
+            msg = (
+                "Dask SSH connect_options.known_hosts must be a nonempty path or null."
+            )
+            raise ValueError(msg)
+    timeout_value = options.get("connect_timeout", options.get("login_timeout", 10.0))
+    connect_timeout = _validate_positive_float(timeout_value, "connect_timeout")
+    keepalive = options.get("keepalive_interval")
+    server_alive = (
+        _validate_positive_float(keepalive, "keepalive_interval")
+        if keepalive is not None
+        else None
+    )
+    config = SSHConfig(
+        host=host,
+        user=username,
+        port=port,
+        identity_file=identity_file,
+        additional_identity_files=additional_identities,
+        known_hosts_file=known_hosts_file,
+        strict_host_key_checking=strict,
+        connect_timeout=connect_timeout,
+        server_alive_interval=server_alive,
+        helper_python=helper_python,
+    )
+    validate_ssh_config(config)
+    return config
+
+
+def _make_remote_host(
+    host: str,
+    options: Mapping[str, Any],
+    *,
+    helper_python: str = "python3",
+) -> PreparationHost:
+    """Create the production SSH preparation host for one cluster host."""
+    return SSHPreparationHost(
+        ssh_config_for_host(host, options, helper_python=helper_python)
+    )
+
+
 def _quote_remote_command(value: str) -> str:
     """Quote one remote executable path for SSHCluster's shell command."""
-    if not value or any(ord(character) < _MIN_PRINTABLE for character in value):
-        msg = "Dask SSH remote_python must not contain control characters."
-        raise ValueError(msg)
-    return shlex.quote(value)
+    return quote_remote_command(value, min_printable=_MIN_PRINTABLE)
 
 
 def _quote_remote_python(
@@ -353,6 +560,21 @@ def _quote_remote_python(
     return _quote_remote_command(value)
 
 
+def _wrapper_content(
+    argv_prefix: tuple[str, ...],
+    path_prefixes: tuple[str, ...] = (),
+    *,
+    path_separator: str = os.pathsep,
+) -> str:
+    """Build a POSIX wrapper script for compatibility with older tests."""
+    return remote_wrapper_content(
+        argv_prefix,
+        path_prefixes,
+        path_separator=path_separator,
+        activate_code=_CODE_ACTIVATE,
+    )
+
+
 def _write_wrapper(
     argv_prefix: tuple[str, ...],
     store: Path,
@@ -360,77 +582,19 @@ def _write_wrapper(
     *,
     owner_id: str | None = None,
 ) -> Path:
-    """Create a content-addressed POSIX wrapper for multi-token activation."""
-    tokens: list[str] = []
-    for token in argv_prefix:
-        if (
-            not isinstance(token, str)
-            or not token
-            or any(character in "\r\n\0" for character in token)
-        ):
-            code = _CODE_ACTIVATE
-            msg = "Cannot create a Dask SSH worker wrapper for an invalid command."
-            raise ProvisioningError(
-                code,
-                msg,
-                phase="activate",
-                remediation=(
-                    "Check the environment's launch prefix and activate an "
-                    "interpreter or image runtime directly."
-                ),
-            )
-        tokens.append(token)
-    lines = ["#!/bin/sh"]
-    prefixes = [prefix for prefix in path_prefixes if prefix]
-    if prefixes:
-        joined = os.pathsep.join(prefixes)
-        lines.append(f'PATH={shlex.quote(joined)}:"$PATH"')
-        lines.append("export PATH")
-    lines.append("exec " + shlex.join(tokens) + ' "$@"')
-    content = "\n".join(lines) + "\n"
-    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
-    directory = (Path(store) / "dask-ssh" / "wrappers" / digest).resolve()
-    if owner_id:
-        directory = directory / owner_id
-    path = directory / "worker"
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        existing = path.read_text(encoding="utf-8") if path.is_file() else None
-        if existing != content:
-            temporary = directory / f".worker.{os.getpid()}.{uuid4().hex}.tmp"
-            try:
-                temporary.write_text(content, encoding="utf-8", newline="\n")
-                with suppress(OSError):
-                    temporary.chmod(0o700)
-                temporary.replace(path)
-            except BaseException:
-                with suppress(OSError):
-                    temporary.unlink()
-                raise
-        with suppress(OSError):
-            path.chmod(0o700)
-    except OSError as error:
-        code = _CODE_ACTIVATE
-        msg = f"Cannot create Dask SSH worker wrapper in shared store {directory}."
-        raise ProvisioningError(
-            code,
-            msg,
-            phase="activate",
-            details=str(error),
-            remediation=(
-                "Use a shared, writable store location visible at the same path on "
-                "all hosts, or set remote_python explicitly."
-            ),
-        ) from error
-    return path
+    """Create a shared-store wrapper using the shared preparation helper."""
+    return write_shared_wrapper(
+        argv_prefix,
+        store,
+        path_prefixes,
+        owner_id=owner_id,
+        namespace="dask-ssh",
+        activate_code=_CODE_ACTIVATE,
+    )
 
 
 def _remove_wrapper(path: Path) -> None:
-    with suppress(OSError):
-        path.unlink(missing_ok=True)
-    for directory in (path.parent, path.parent.parent, path.parent.parent.parent):
-        with suppress(OSError):
-            directory.rmdir()
+    remove_shared_wrapper(path)
 
 
 def _import_distributed() -> Any:  # noqa: ANN401
@@ -509,7 +673,9 @@ def _create_ssh_cluster(
     distributed: Any,  # noqa: ANN401
     options: dict[str, Any],
     hosts: tuple[str, ...],
-    status_dir: Path,
+    status_dir: Path | str | None,
+    *,
+    status_reader: Callable[[], str | None] | None = None,
 ) -> Any:  # noqa: ANN401
     try:
         # Distributed's SSHCluster cleans up its own resources on failure. Never
@@ -524,7 +690,7 @@ def _create_ssh_cluster(
         code = _CODE_STARTUP
         msg = f"Failed to start Dask SSH cluster on hosts {', '.join(hosts)}: {error}"
         details_parts = [f"Hosts: {', '.join(hosts)}"]
-        status = _status_details(status_dir)
+        status = _read_status_details(status_dir, status_reader)
         if status:
             details_parts.append(status)
         raise ProvisioningError(
@@ -546,16 +712,33 @@ def _create_client(distributed: Any, cluster: Any) -> Any:  # noqa: ANN401
     return client
 
 
-def _status_details(directory: Path | None) -> str | None:
+def _records_from_local(directory: Path | None) -> list[dict[str, Any]]:
     if directory is None or not directory.is_dir():
-        return None
-    lines: list[str] = []
+        return []
+    records: list[dict[str, Any]] = []
     for path in sorted(directory.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(data, dict) or data.get("ok") is True:
+        if isinstance(data, dict):
+            records.append(data)
+    return records
+
+
+def _records_from_remote(
+    targets: tuple[tuple[PreparationHost, Mapping[str, str]], ...],
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for host, handle in targets:
+        records.extend(host.status_records(handle))
+    return records
+
+
+def _format_status_failures(records: list[dict[str, Any]]) -> str | None:
+    lines: list[str] = []
+    for data in records:
+        if data.get("ok") is True:
             continue
         host = data.get("host", "unknown")
         address = data.get("address", "unknown")
@@ -570,13 +753,36 @@ def _status_details(directory: Path | None) -> str | None:
     return "\n\n".join(lines) if lines else None
 
 
+def _status_details(directory: Path | None) -> str | None:
+    return _format_status_failures(_records_from_local(directory))
+
+
+def _remote_status_details(
+    targets: tuple[tuple[PreparationHost, Mapping[str, str]], ...],
+) -> str | None:
+    return _format_status_failures(_records_from_remote(targets))
+
+
+def _read_status_details(
+    status_dir: Path | str | None,
+    status_reader: Callable[[], str | None] | None,
+) -> str | None:
+    if status_reader is not None:
+        return status_reader()
+    if isinstance(status_dir, Path):
+        return _status_details(status_dir)
+    return None
+
+
 def _verify_cluster(  # noqa: C901, PLR0912, PLR0913, PLR0917
     client: Any,  # noqa: ANN401
     runtime_id: str,
     n_workers: int,
     hosts: tuple[str, ...],
-    status_dir: Path,
+    status_dir: Path | str | None,
     timeout: float,
+    *,
+    status_reader: Callable[[], str | None] | None = None,
 ) -> None:
     wait = getattr(client, "wait_for_workers", None)
     if callable(wait):
@@ -584,7 +790,7 @@ def _verify_cluster(  # noqa: C901, PLR0912, PLR0913, PLR0917
             wait(n_workers, timeout=timeout)
         except Exception as error:
             details = [f"Hosts: {', '.join(hosts)}"]
-            status = _status_details(status_dir)
+            status = _read_status_details(status_dir, status_reader)
             if status:
                 details.append(status)
             code = _CODE_VERIFY
@@ -606,7 +812,7 @@ def _verify_cluster(  # noqa: C901, PLR0912, PLR0913, PLR0917
         results = run(verify_worker, runtime_id)
     except Exception as error:
         details = [f"Hosts: {', '.join(hosts)}"]
-        status = _status_details(status_dir)
+        status = _read_status_details(status_dir, status_reader)
         if status:
             details.append(status)
         code = _CODE_VERIFY
@@ -648,7 +854,7 @@ def _verify_cluster(  # noqa: C901, PLR0912, PLR0913, PLR0917
         )
     if failures:
         details = "\n\n".join(failures)
-        status = _status_details(status_dir)
+        status = _read_status_details(status_dir, status_reader)
         if status:
             details = f"{details}\n\n{status}"
         code = _CODE_VERIFY
@@ -663,6 +869,30 @@ def _verify_cluster(  # noqa: C901, PLR0912, PLR0913, PLR0917
             details=details,
             remediation=_START_HINT,
         )
+
+
+@dataclass(frozen=True)
+class SSHTaskTransport:
+    """Task transport policy separate from environment activation."""
+
+    requires_staged: bool = False
+
+    def validate_argument(self, argument: object) -> None:
+        """Reject direct task payloads when only staged transport is valid."""
+        if self.requires_staged and not isinstance(argument, Payload):
+            msg = (
+                "Dask SSH filesystem='nonshared' requires staged task transports "
+                "(inline or named); direct task payloads are not supported because "
+                "coordinator paths are not visible on remote workers."
+            )
+            raise ProvisioningError(
+                _CODE_TRANSPORT,
+                msg,
+                phase="config",
+                remediation=(
+                    "Use transport='inline' or configure a named staged transport."
+                ),
+            )
 
 
 class DaskSSHDeployment:
@@ -683,6 +913,10 @@ class DaskSSHDeployment:
         project_root: Path,
         runtime: RuntimeHandle | None,
         worker_start_timeout: float = _DEFAULT_WORKER_START_TIMEOUT,
+        filesystem: str = "shared",
+        remote_store: str | None = None,
+        existing_runtime: RuntimeHandle | None = None,
+        direct_transport_explicit: bool = False,
     ) -> None:
         self.worker = worker
         self.hosts = hosts
@@ -696,6 +930,10 @@ class DaskSSHDeployment:
         self.project_root = project_root
         self.runtime = runtime
         self.worker_start_timeout = worker_start_timeout
+        self.filesystem = filesystem
+        self.remote_store = remote_store
+        self.existing_runtime = existing_runtime
+        self.direct_transport_explicit = direct_transport_explicit
         self.prepared: PreparedRuntime | None = None
         self.cluster: Any = None
         self.client: Any = None
@@ -703,10 +941,61 @@ class DaskSSHDeployment:
         self.bootstrap: WorkerBootstrap | None = None
         self._invocation: WorkerInvocation | None = None
         self._status_dir: Path | None = None
-        self._wrapper_path: Path | None = None
         self._wrapper_owner = uuid4().hex
+        self._remote_status_dir: str | None = None
+        self._remote_status_targets: tuple[
+            tuple[PreparationHost, Mapping[str, str]], ...
+        ] = ()
+        self._resolved_filesystem: str | None = None
+        self._task_transport = SSHTaskTransport()
+        self._prepared_by_host: dict[str, PreparedRuntime] = {}
+        self._passed_prepared_hosts: dict[str, Any] = {}
+        self._remote_store_root: str | None = None
+        self._preparer: WorkerPreparer | None = None
         self._owned = ExitStack()
         self._closed = False
+
+    def summary(self) -> dict[str, Any]:
+        """Return a redacted host/platform/cache/source-mapping summary."""
+        option_keys: dict[str, list[str]] = {}
+        for index, hostname in enumerate(self.hosts):
+            options = self._connect_options_for_index(index)
+            if hostname not in option_keys:
+                option_keys[hostname] = sorted(str(key) for key in options)
+        bootstrap = self.bootstrap
+        roles = HostRoles.from_hosts(
+            self.hosts, needs_scheduler_runtime=self.remote_python is None
+        )
+        return {
+            "filesystem": self.filesystem,
+            "resolved_filesystem": self._resolved_filesystem,
+            "hosts": list(self.hosts),
+            "worker_hosts": list(dict.fromkeys(self.hosts[1:])),
+            "host_roles": {
+                "scheduler": roles.scheduler,
+                "execution_hosts": list(roles.execution_hosts),
+                "preparation_hosts": list(roles.preparation_hosts),
+            },
+            "connect_option_keys": option_keys,
+            "remote_python": self.resolved_remote_python,
+            "remote_store": self.remote_store,
+            "remote_store_root": self._remote_store_root,
+            "prepared_hosts": self._passed_prepared_hosts,
+            "source_map": dict(bootstrap.source_map) if bootstrap is not None else {},
+            "import_paths": (
+                list(bootstrap.import_paths) if bootstrap is not None else []
+            ),
+            "working_directory": (
+                bootstrap.working_directory if bootstrap is not None else None
+            ),
+            "status_directory": (
+                self._remote_status_dir
+                if self._remote_status_dir is not None
+                else str(self._status_dir)
+                if self._status_dir is not None
+                else None
+            ),
+        }
 
     def _shared_store(self) -> Path:
         if self.runtime is not None:
@@ -736,179 +1025,232 @@ class DaskSSHDeployment:
             ) from error
         return directory
 
-    def _activation(
-        self,
-        status_dir: Path,
-    ) -> tuple[
-        dict[str, str],
-        tuple[str, ...],
-        dict[str, str],
-        Path,
-        tuple[str, ...] | None,
-        tuple[str, ...],
-    ]:
-        if self.runtime is None:
-            paths = (str(self.project_root),)
-            return (
-                {"PYTHONPATH": os.pathsep.join(paths)},
-                paths,
-                {},
-                self.project_root,
-                None,
-                (),
-            )
-        prepared = self.runtime.prepare()
-        self.prepared = prepared
-        activation = prepared.activate(base_env={}, extra_binds=(status_dir,))
-        environment = {
-            str(key): str(value) for key, value in activation.environment.items()
-        }
-        environment.pop("PATH", None)
-        path_prefixes = tuple(
-            str(path) for path in prepared.environment.path_prefixes if str(path)
-        )
-        paths = tuple(str(path) for path in activation.extra_sys_path)
-        source_map = dict(activation.source_map)
-        working_directory = Path(activation.working_directory)
-        if prepared.environment.provider == "existing":
-            if self.remote_python is None:
-                msg = (
-                    "The existing environment does not provide a remote Python "
-                    "interpreter; set remote_python explicitly."
-                )
-                raise ProvisioningError(
-                    _CODE_ACTIVATE,
-                    msg,
-                    phase="activate",
-                    remediation=(
-                        "Set remote_python to the interpreter available at the same "
-                        "path on every SSH host."
-                    ),
-                )
-        elif (
-            prepared.environment.launch_prefix == ()
-            and prepared.environment.executable is None
-        ):
-            code = _CODE_ACTIVATE
-            msg = (
-                "The prepared environment did not provide a launch command or "
-                "interpreter for Dask SSH workers."
-            )
-            raise ProvisioningError(
-                code,
-                msg,
-                phase="activate",
-                remediation=(
-                    "Prepare an environment with an interpreter, or set "
-                    "remote_python explicitly."
-                ),
-            )
-        return (
-            environment,
-            paths,
-            source_map,
-            working_directory,
-            tuple(activation.argv_prefix),
-            path_prefixes,
-        )
+    def _connect_options_for_index(self, index: int) -> Mapping[str, Any]:
+        if isinstance(self.connect_options, list):
+            return self.connect_options[index]
+        return self.connect_options
 
-    def _resolve_remote_python(
-        self,
-        argv_prefix: tuple[str, ...] | None,
-        path_prefixes: tuple[str, ...],
-    ) -> str | list[str]:
-        if self.remote_python is not None:
-            resolved: str | list[str] = self.remote_python
-        else:
-            if argv_prefix is None:
-                msg = (
-                    "Dask SSH requires remote_python when no prepared environment "
-                    "provides an interpreter."
-                )
-                raise ProvisioningError(
-                    _CODE_ACTIVATE,
-                    msg,
-                    phase="activate",
-                    remediation=(
-                        "Set remote_python to the interpreter available at the same "
-                        "path on every SSH host, or configure an environment."
-                    ),
-                )
-            if len(argv_prefix) == 1:
-                resolved = argv_prefix[0]
+    def _build_remote_hosts(self) -> dict[str, PreparationHost]:
+        hosts: dict[str, PreparationHost] = {}
+        seen_options: dict[str, Mapping[str, Any]] = {}
+        for index, hostname in enumerate(self.hosts):
+            options = self._connect_options_for_index(index)
+            if isinstance(self.remote_python, list):
+                helper_python = self.remote_python[index]
+            elif isinstance(self.remote_python, str):
+                helper_python = self.remote_python
             else:
-                wrapper = _write_wrapper(
-                    argv_prefix,
-                    self._shared_store(),
-                    path_prefixes,
-                    owner_id=self._wrapper_owner,
-                )
-                self._wrapper_path = wrapper
-                resolved = str(wrapper)
-        quoted = _quote_remote_python(resolved)
-        self.resolved_remote_python = quoted
-        return quoted
+                helper_python = "python3"
+            if hostname in hosts:
+                if seen_options[hostname] != options:
+                    msg = (
+                        f"Host {hostname!r} appears multiple times in hosts with "
+                        "different connect_options; one preparation host cannot use "
+                        "two option sets."
+                    )
+                    raise ProvisioningError(
+                        _CODE_REMOTE,
+                        msg,
+                        phase="config",
+                        host=hostname,
+                        remediation=(
+                            "Use identical connect_options for repeated hosts or "
+                            "list distinct host entries."
+                        ),
+                    )
+                continue
+            hosts[hostname] = _make_remote_host(
+                hostname, options, helper_python=helper_python
+            )
+            seen_options[hostname] = options
+        return hosts
 
-    def _build_bootstrap(  # noqa: PLR0913, PLR0917
+    @staticmethod
+    def _same_platform(local: TargetPlatform, remote: TargetPlatform) -> bool:
+        if local.os.lower() != remote.os.lower():
+            return False
+        if local.arch.lower() != remote.arch.lower():
+            return False
+        if local.libc and remote.libc and local.libc != remote.libc:
+            return False
+        return (
+            local.python_implementation.lower() == remote.python_implementation.lower()
+        )
+
+    def _hosts_share_filesystem(
         self,
-        paths: tuple[str, ...],
-        source_map: dict[str, str],
-        working_directory: Path,
-        environment: dict[str, str],
-        argv_prefix: tuple[str, ...] | None,
-        path_prefixes: tuple[str, ...],
-        quoted_remote: str | list[str],
-    ) -> WorkerBootstrap:
-        if self.runtime is None or self.prepared is None:
-            key = digest_json(
-                (
-                    "dask-ssh",
-                    "existing",
-                    str(self.project_root),
-                    list(paths),
-                    quoted_remote,
+        hosts: Mapping[str, PreparationHost],
+        *,
+        paths: tuple[Path, ...] | None = None,
+    ) -> bool:
+        probe_paths = paths if paths is not None else (self.project_root,)
+        for probe_root in probe_paths:
+            token = uuid4().hex
+            sentinel = probe_root / f".pytask-shared-probe-{uuid4().hex}"
+            remote_paths: list[str] = []
+            try:
+                probe_root.mkdir(parents=True, exist_ok=True)
+                sentinel.write_text(token, encoding="utf-8")
+                remote_text = sentinel.as_posix()
+                if (
+                    len(remote_text) >= 3  # noqa: PLR2004
+                    and remote_text[1] == ":"
+                    and remote_text[0].isalpha()
+                ):
+                    remote_text = "/" + remote_text
+                remote_paths.append(remote_text)
+                for host in hosts.values():
+                    if not host.probe_shared(remote_paths, token):
+                        return False
+            except OSError as error:
+                msg = (
+                    "Dask SSH filesystem='auto' cannot verify a shared filesystem "
+                    f"by writing a probe in {probe_root}."
                 )
-            )
-            return WorkerBootstrap(
-                key,
-                paths,
-                {},
-                str(working_directory),
-                replace_paths=False,
-            )
-        prepared = self.prepared
-        key = digest_json(
-            (
-                prepared.environment.key,
-                str(prepared.workspace.root),
-                argv_prefix or (),
-                environment,
-                path_prefixes,
-                list(paths),
-                source_map,
-                str(working_directory),
-                quoted_remote,
-            )
+                raise ProvisioningError(
+                    _CODE_REMOTE,
+                    msg,
+                    phase="config",
+                    details=str(error),
+                    remediation=(
+                        "Set filesystem='shared' or filesystem='nonshared' "
+                        "explicitly, or make the project and store directories "
+                        "writable for auto detection."
+                    ),
+                ) from error
+            finally:
+                with suppress(OSError):
+                    sentinel.unlink()
+        return True
+
+    def _detect_auto_filesystem(self, hosts: Mapping[str, PreparationHost]) -> str:
+        runtime_handle = self.runtime or self.existing_runtime
+        environment_remote_store = (
+            getattr(runtime_handle.environment, "remote_store", None)
+            if runtime_handle is not None
+            else None
         )
-        return WorkerBootstrap(
-            key,
-            paths,
-            source_map,
-            str(working_directory),
-            replace_paths=False,
+        if self.remote_store is not None or environment_remote_store is not None:
+            # An explicit remote store is only used by the nonshared path.
+            return "nonshared"
+        if runtime_handle is None:
+            msg = (
+                "Dask SSH filesystem='auto' requires a runtime handle to probe "
+                "remote hosts."
+            )
+            raise ProvisioningError(_CODE_REMOTE, msg, phase="config")
+        local = local_target_platform()
+        for host in hosts.values():
+            if not self._same_platform(local, host.describe().target):
+                return "nonshared"
+        environment = runtime_handle.environment
+        store_root = Path(environment.store)
+        if not store_root.is_absolute():
+            store_root = Path(environment.root) / store_root
+        store_root = store_root.resolve()
+        probe_paths = [self.project_root.resolve()]
+        if store_root not in probe_paths:
+            probe_paths.append(store_root)
+        return (
+            "shared"
+            if self._hosts_share_filesystem(hosts, paths=tuple(probe_paths))
+            else "nonshared"
         )
 
-    def _worker_options(
+    def _merged_worker_environment(
         self,
         bootstrap: WorkerBootstrap,
         environment: dict[str, str],
         path_prefixes: tuple[str, ...],
-        status_dir: Path,
+        status_dir: Path | str,
+        *,
+        path_separator: str | None = None,
+    ) -> dict[str, str]:
+        options = dict(self.worker_options)
+        user_env = options.get("env") or {}
+        merged_env: dict[str, str] = {
+            str(key): str(value) for key, value in user_env.items()
+        }
+        separator = path_separator or os.pathsep
+        merged_env.update(
+            {key: value for key, value in environment.items() if key != "PYTHONPATH"}
+        )
+        activation_pythonpath = environment.get("PYTHONPATH")
+        if activation_pythonpath:
+            parts = [part for part in activation_pythonpath.split(separator) if part]
+            user_pythonpath = merged_env.get("PYTHONPATH")
+            if user_pythonpath:
+                parts.extend(
+                    part
+                    for part in user_pythonpath.split(separator)
+                    if part and part not in parts
+                )
+            if parts:
+                merged_env["PYTHONPATH"] = separator.join(parts)
+        if path_prefixes:
+            merged_env[PATH_PREFIXES_ENV] = separator.join(path_prefixes)
+        else:
+            merged_env.pop(PATH_PREFIXES_ENV, None)
+        merged_env[BOOTSTRAP_ENV] = encode_bootstrap(bootstrap)
+        merged_env[STATUS_ENV] = str(status_dir)
+        merged_env.pop(ENV_FILE_ENV, None)
+        return merged_env
+
+    def _write_worker_environment_file(self, setup: ActivationPlan) -> str:
+        merged_env = self._merged_worker_environment(
+            setup.bootstrap,
+            setup.environment,
+            setup.path_prefixes,
+            setup.status_dir,
+            path_separator=setup.path_separator,
+        )
+        payload = {
+            key: value
+            for key, value in merged_env.items()
+            if key not in {BOOTSTRAP_ENV, STATUS_ENV, ENV_FILE_ENV}
+        }
+        data = (
+            json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        env_file = Path(setup.status_dir) / _WORKER_ENV_FILE_NAME
+        try:
+            descriptor = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            with suppress(OSError):
+                env_file.chmod(0o600)
+        except OSError as error:
+            with suppress(OSError):
+                env_file.unlink(missing_ok=True)
+            msg = f"Cannot write Dask SSH worker environment file {env_file}."
+            raise ProvisioningError(
+                _CODE_ACTIVATE,
+                msg,
+                phase="activate",
+                details=str(error),
+                remediation=(
+                    "Use a shared, writable store location visible at the same "
+                    "path on all hosts."
+                ),
+            ) from error
+        return str(env_file)
+
+    def _worker_options(  # noqa: PLR0913
+        self,
+        bootstrap: WorkerBootstrap,
+        environment: dict[str, str],
+        path_prefixes: tuple[str, ...],
+        status_dir: Path | str,
+        *,
+        path_separator: str | None = None,
+        environment_file: str | None = None,
     ) -> dict[str, Any]:
         options = dict(self.worker_options)
         user_preload = options.pop("preload", None)
         user_preload_argv = options.pop("preload_argv", None)
-        user_env = options.pop("env", None) or {}
+        options.pop("env", None)
         preloads = [PRELOAD_MODULE]
         argvs: list[list[str]] = [[]]
         if user_preload is not None:
@@ -930,47 +1272,25 @@ class DaskSSHDeployment:
         options["preload"] = preloads
         if any(argvs[1:]) or user_preload_argv is not None:
             options["preload_argv"] = argvs
-        merged_env: dict[str, str] = {
-            str(key): str(value) for key, value in user_env.items()
-        }
-        merged_env.update(
-            {key: value for key, value in environment.items() if key != "PYTHONPATH"}
+        merged_env = self._merged_worker_environment(
+            bootstrap,
+            environment,
+            path_prefixes,
+            status_dir,
+            path_separator=path_separator,
         )
-        activation_pythonpath = environment.get("PYTHONPATH")
-        if activation_pythonpath:
-            parts = [part for part in activation_pythonpath.split(os.pathsep) if part]
-            user_pythonpath = merged_env.get("PYTHONPATH")
-            if user_pythonpath:
-                parts.extend(
-                    part
-                    for part in user_pythonpath.split(os.pathsep)
-                    if part and part not in parts
-                )
-            if parts:
-                merged_env["PYTHONPATH"] = os.pathsep.join(parts)
-        env_file = status_dir / "worker-env.json"
-        payload = {
-            key: value
-            for key, value in merged_env.items()
-            if key not in {BOOTSTRAP_ENV, PATH_PREFIXES_ENV, STATUS_ENV, ENV_FILE_ENV}
+        reserved = {BOOTSTRAP_ENV, PATH_PREFIXES_ENV, STATUS_ENV}
+        worker_env = {
+            key: value for key, value in merged_env.items() if key in reserved
         }
-        env_file.write_text(
-            json.dumps(payload, sort_keys=True, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        with suppress(OSError):
-            env_file.chmod(0o600)
-        control_env = {ENV_FILE_ENV: str(env_file)}
-        if path_prefixes:
-            control_env[PATH_PREFIXES_ENV] = os.pathsep.join(path_prefixes)
-        control_env[BOOTSTRAP_ENV] = encode_bootstrap(bootstrap)
-        control_env[STATUS_ENV] = str(status_dir)
-        options["env"] = control_env
+        if environment_file is not None:
+            worker_env[ENV_FILE_ENV] = environment_file
+        options["env"] = worker_env
         options["n_workers"] = self.per_host_workers
         return options
 
-    def __enter__(self) -> DaskSubmission:
-        """Prepare runtime and lazily start one owned SSH cluster and client."""
+    def __enter__(self) -> DaskSubmission:  # noqa: C901, PLR0912, PLR0915
+        """Prepare runtime and start one owned SSH cluster within this context."""
         if self._closed:
             msg = "Cannot initialize a closed Dask SSH executor."
             raise RuntimeError(msg)
@@ -978,34 +1298,96 @@ class DaskSSHDeployment:
             if self._invocation is None:
                 msg = "Dask SSH deployment has no worker invocation."
                 raise RuntimeError(msg)
-            return DaskSubmission(self.client, self._invocation)
+            return DaskSubmission(
+                self.client,
+                self._invocation,
+                self._task_transport.validate_argument,
+            )
         distributed = _import_distributed()
         _import_asyncssh(distributed)
         _validate_worker_class(distributed, self.worker_class)
-        status_dir: Path | None = None
+        local_status_dir: Path | None = None
         try:
-            status_dir = self._create_status_dir()
-            (
-                environment,
-                paths,
-                source_map,
-                working_directory,
-                argv_prefix,
-                path_prefixes,
-            ) = self._activation(status_dir)
-            quoted_remote = self._resolve_remote_python(argv_prefix, path_prefixes)
-            bootstrap = self._build_bootstrap(
-                paths,
-                source_map,
-                working_directory,
-                environment,
-                argv_prefix,
-                path_prefixes,
-                quoted_remote,
-            )
             with ExitStack() as stack:
+                mode = self.filesystem
+                remote_hosts: dict[str, PreparationHost] | None = None
+                if mode in {"auto", "nonshared"}:
+                    remote_hosts = self._build_remote_hosts()
+                    if mode == "auto":
+                        mode = self._detect_auto_filesystem(remote_hosts)
+                self._preparer = WorkerPreparer(
+                    namespace="dask-ssh",
+                    hosts=self.hosts,
+                    project_root=self.project_root,
+                    runtime=self.runtime,
+                    existing_runtime=self.existing_runtime,
+                    remote_python=self.remote_python,
+                    remote_store=self.remote_store,
+                    owner_id=self._wrapper_owner,
+                    user_env=(
+                        self.worker_options.get("env")
+                        if isinstance(self.worker_options.get("env"), Mapping)
+                        else None
+                    ),
+                    activate_code=_CODE_ACTIVATE,
+                    remote_code=_CODE_REMOTE,
+                    remote_start_hint=_REMOTE_START_HINT,
+                )
+                if mode == "nonshared":
+                    if self.direct_transport_explicit:
+                        msg = (
+                            "Dask SSH transport='direct' is not supported with "
+                            "filesystem='nonshared' (or filesystem='auto' resolving "
+                            "to nonshared): coordinator task paths are not visible "
+                            "on remote workers."
+                        )
+                        raise ProvisioningError(  # noqa: TRY301
+                            _CODE_TRANSPORT,
+                            msg,
+                            phase="config",
+                            remediation=(
+                                "Use transport='inline' or a named staged transport, "
+                                "or set filesystem='shared' only for identically "
+                                "mounted shared storage."
+                            ),
+                        )
+                    if remote_hosts is None:
+                        remote_hosts = self._build_remote_hosts()
+                    setup = self._preparer.prepare_nonshared(remote_hosts)
+                    self.prepared = setup.prepared_runtime
+                    self.resolved_remote_python = setup.resolved_remote_python
+                    self._remote_store_root = setup.remote_store_root
+                    self._prepared_by_host = dict(setup.prepared_hosts or {})
+                    self._passed_prepared_hosts = dict(setup.prepared_hosts or {})
+                else:
+                    status_dir = self._create_status_dir()
+                    local_status_dir = status_dir
+                    setup = self._preparer.prepare_shared(status_dir=status_dir)
+                    self.prepared = setup.prepared_runtime
+                    self.resolved_remote_python = setup.resolved_remote_python
+                local_status_dir = setup.local_status_dir
+                self._resolved_filesystem = mode
+                self._task_transport = SSHTaskTransport(
+                    requires_staged=mode == "nonshared"
+                )
+                status_reader: Callable[[], str | None] | None = None
+                if setup.remote_status_targets:
+                    remote_status_targets = setup.remote_status_targets
+                    status_reader = lambda: _remote_status_details(  # noqa: E731
+                        remote_status_targets
+                    )
+                environment_file = (
+                    setup.remote_worker_env_file
+                    if setup.remote_worker_env_file is not None
+                    else self._write_worker_environment_file(setup)
+                )
                 worker_options = self._worker_options(
-                    bootstrap, environment, path_prefixes, status_dir
+                    setup.bootstrap,
+                    setup.environment,
+                    setup.path_prefixes,
+                    str(setup.status_dir),
+                    path_separator=setup.path_separator,
+                    environment_file=environment_file,
                 )
                 cluster_options = {
                     "hosts": list(self.hosts),
@@ -1013,10 +1395,14 @@ class DaskSSHDeployment:
                     "worker_options": worker_options,
                     "scheduler_options": dict(self.scheduler_options),
                     "worker_class": self.worker_class,
-                    "remote_python": quoted_remote,
+                    "remote_python": setup.quoted_remote,
                 }
                 cluster = _create_ssh_cluster(
-                    distributed, cluster_options, self.hosts, status_dir
+                    distributed,
+                    cluster_options,
+                    self.hosts,
+                    setup.status_dir,
+                    status_reader=status_reader,
                 )
                 stack.callback(_close_cluster, cluster)
                 try:
@@ -1037,29 +1423,45 @@ class DaskSSHDeployment:
                 stack.callback(_close_client, client)
                 _verify_cluster(
                     client,
-                    bootstrap.runtime_id,
+                    setup.bootstrap.runtime_id,
                     self.n_workers,
                     self.hosts,
-                    status_dir,
+                    setup.status_dir,
                     self.worker_start_timeout,
+                    status_reader=status_reader,
                 )
-                self._owned = stack.pop_all()
-                self.bootstrap = bootstrap
-                self._invocation = WorkerInvocation(self.worker, bootstrap.runtime_id)
-                self._status_dir = status_dir
+                self.bootstrap = setup.bootstrap
+                self._invocation = WorkerInvocation(
+                    self.worker, setup.bootstrap.runtime_id
+                )
+                self._status_dir = setup.local_status_dir
+                self._remote_status_dir = (
+                    str(setup.status_dir) if setup.remote_status_targets else None
+                )
+                self._remote_status_targets = setup.remote_status_targets
                 self.cluster = cluster
                 self.client = client
+                self._owned = stack.pop_all()
+                logging.getLogger(__name__).debug(
+                    "Dask SSH runtime summary: %s",
+                    json.dumps(self.summary(), sort_keys=True, default=str),
+                )
         except BaseException:
-            if self._wrapper_path is not None:
-                _remove_wrapper(self._wrapper_path)
-                self._wrapper_path = None
-            if status_dir is not None:
-                _remove_status_dir(status_dir)
+            if self._preparer is not None:
+                self._preparer.cleanup()
+            if local_status_dir is not None:
+                _remove_status_dir(local_status_dir)
+            self._remote_status_dir = None
+            self._remote_status_targets = ()
             raise
         if self._invocation is None:
             msg = "Dask SSH deployment has no worker invocation."
             raise RuntimeError(msg)
-        return DaskSubmission(self.client, self._invocation)
+        return DaskSubmission(
+            self.client,
+            self._invocation,
+            self._task_transport.validate_argument,
+        )
 
     def __exit__(
         self,
@@ -1075,12 +1477,13 @@ class DaskSSHDeployment:
         try:
             self._owned.close()
         finally:
+            if self._preparer is not None:
+                self._preparer.cleanup()
             if self._status_dir is not None:
                 _remove_status_dir(self._status_dir)
                 self._status_dir = None
-            if self._wrapper_path is not None:
-                _remove_wrapper(self._wrapper_path)
-                self._wrapper_path = None
+            self._remote_status_dir = None
+            self._remote_status_targets = ()
 
 
 def _close_cluster(cluster: Any) -> None:  # noqa: ANN401

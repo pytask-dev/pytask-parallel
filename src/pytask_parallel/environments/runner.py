@@ -28,6 +28,7 @@ __all__ = [
     "CommandResult",
     "CommandRunner",
     "LocalRunner",
+    "redact_argv",
     "redact_text",
     "tail_file",
 ]
@@ -162,6 +163,11 @@ def _redact_argv(argv: Sequence[str]) -> list[str]:
                 continue
         redacted.append(redact_text(argument))
     return redacted
+
+
+def redact_argv(argv: Sequence[str]) -> list[str]:
+    """Return command arguments with sensitive values masked."""
+    return _redact_argv(argv)
 
 
 def _format_command(argv: Sequence[str]) -> str:

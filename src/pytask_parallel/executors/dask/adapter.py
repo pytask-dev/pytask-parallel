@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
+from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.manager import RuntimeHandle
+from pytask_parallel.environments.manager import get_runtime_manager
 from pytask_parallel.environments.manager import resolve_runtime
+from pytask_parallel.environments.types import EnvironmentSpec
+from pytask_parallel.environments.types import WorkspaceSpec
 from pytask_parallel.executors.common import orchestrated
 from pytask_parallel.executors.dask.backend import BorrowedClientDeployment
 from pytask_parallel.executors.dask.backend import DaskBackend
@@ -19,9 +24,12 @@ from pytask_parallel.executors.dask.backend import distributed_invocation
 from pytask_parallel.executors.dask.config import parse_dask_ssh_deployment
 from pytask_parallel.executors.dask.ssh import DaskSSHDeployment
 from pytask_parallel.executors.dask.ssh import split_worker_count
+from pytask_parallel.executors.dask.ssh import ssh_config_for_host
 from pytask_parallel.executors.dask.ssh import validate_connect_options
+from pytask_parallel.executors.dask.ssh import validate_filesystem
 from pytask_parallel.executors.dask.ssh import validate_hosts
 from pytask_parallel.executors.dask.ssh import validate_remote_python
+from pytask_parallel.executors.dask.ssh import validate_remote_store
 from pytask_parallel.executors.dask.ssh import validate_scheduler_options
 from pytask_parallel.executors.dask.ssh import validate_transport
 from pytask_parallel.executors.dask.ssh import validate_worker_class
@@ -106,7 +114,7 @@ def create_dask_executor(  # noqa: C901, PLR0913
     return orchestrated(session, backend, n_workers if local else None, transport)
 
 
-def _create_ssh_deployment(  # noqa: PLR0913
+def _create_ssh_deployment(  # noqa: C901, PLR0913
     session: Session,
     worker: TaskWorker,
     *,
@@ -119,6 +127,8 @@ def _create_ssh_deployment(  # noqa: PLR0913
     n_workers: int | None = None,
     transport: str | None = None,
     environment: str | None = None,
+    filesystem: str | None = None,
+    remote_store: str | None = None,
     worker_start_timeout: float = 60.0,
 ) -> tuple[DaskBackend, int, str]:
     """Validate an SSH deployment and wrap it in the shared Dask backend."""
@@ -130,7 +140,39 @@ def _create_ssh_deployment(  # noqa: PLR0913
     validated_worker_class = validate_worker_class(worker_class)
     validated_timeout = validate_worker_start_timeout(worker_start_timeout)
     total_workers, _, per_host = split_worker_count(n_workers, len(validated_hosts) - 1)
+    validated_filesystem = validate_filesystem(filesystem)
+    validated_remote_store = validate_remote_store(remote_store)
+    if validated_filesystem == "shared" and validated_remote_store is not None:
+        msg = "Dask SSH remote_store requires filesystem='nonshared' or 'auto'."
+        raise ValueError(msg)
+    if validated_filesystem in {"nonshared", "auto"}:
+        for index, hostname in enumerate(validated_hosts):
+            options = (
+                validated_connect[index]
+                if isinstance(validated_connect, list)
+                else validated_connect
+            )
+            ssh_config_for_host(hostname, options)
     validated_transport = validate_transport(transport, session.config)
+    if transport is None and validated_filesystem in {"nonshared", "auto"}:
+        validated_transport = "inline"
+    direct_transport_explicit = transport == "direct"
+    if validated_filesystem == "nonshared" and validated_transport == "direct":
+        msg = (
+            "Dask SSH transport='direct' is not supported with "
+            "filesystem='nonshared' because coordinator task paths are not visible "
+            "on remote workers."
+        )
+        msg_0 = "PYTASK-DASK-SSH-006"
+        raise ProvisioningError(
+            msg_0,
+            msg,
+            phase="config",
+            remediation=(
+                "Use transport='inline' or a named staged transport, or use "
+                "filesystem='shared' only for identically mounted shared storage."
+            ),
+        )
     if environment is not None and (
         not isinstance(environment, str) or not environment.strip()
     ):
@@ -141,6 +183,14 @@ def _create_ssh_deployment(  # noqa: PLR0913
     provider = (
         getattr(runtime.environment, "provider", None) if runtime is not None else None
     )
+    environment_remote_store = validate_remote_store(
+        getattr(runtime.environment, "remote_store", None)
+        if runtime is not None
+        else None
+    )
+    if validated_filesystem == "shared" and environment_remote_store is not None:
+        msg = "Dask SSH remote_store requires filesystem='nonshared' or 'auto'."
+        raise ValueError(msg)
     if validated_python is None and (runtime is None or provider == "existing"):
         msg = (
             "Dask SSH requires remote_python when no prepared environment provides "
@@ -150,6 +200,25 @@ def _create_ssh_deployment(  # noqa: PLR0913
             "remote hosts."
         )
         raise ValueError(msg)
+    configured_workspace = session.config.get("_workspace_spec")
+    if not isinstance(configured_workspace, WorkspaceSpec):
+        configured_workspace = WorkspaceSpec(root=root)
+    existing_runtime: RuntimeHandle | None = None
+    if runtime is None and validated_filesystem in {"nonshared", "auto"}:
+        specs = session.config.get("_environments")
+        existing_spec = specs.get("existing") if isinstance(specs, dict) else None
+        if not isinstance(existing_spec, EnvironmentSpec):
+            existing_spec = EnvironmentSpec(
+                name="existing",
+                provider="existing",
+                root=root,
+                store=(root / ".pytask" / "store").resolve(),
+            )
+        existing_runtime = RuntimeHandle(
+            get_runtime_manager(session.config),
+            existing_spec,
+            configured_workspace,
+        )
     deployment = DaskSSHDeployment(
         worker,
         hosts=validated_hosts,
@@ -162,6 +231,10 @@ def _create_ssh_deployment(  # noqa: PLR0913
         per_host_workers=per_host,
         project_root=root,
         runtime=runtime,
+        filesystem=validated_filesystem,
+        remote_store=validated_remote_store,
+        existing_runtime=existing_runtime,
+        direct_transport_explicit=direct_transport_explicit,
         worker_start_timeout=validated_timeout,
     )
     return DaskBackend(deployment), total_workers, validated_transport

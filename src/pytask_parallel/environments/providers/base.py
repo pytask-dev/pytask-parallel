@@ -76,6 +76,7 @@ def spec_from_context(
         source_roots=tuple(source_roots),
         image_uri=context.image_uri,
         image_runtime=context.image_runtime,
+        remote_store=context.remote_store,
     )
 
 

@@ -1176,7 +1176,6 @@ def test_env_file_cannot_override_reserved_control_variables(tmp_path, monkeypat
                 STATUS_ENV: "/evil/status",
                 BOOTSTRAP_ENV: "evil",
                 ENV_FILE_ENV: "/evil/env",
-                PATH_PREFIXES_ENV: "/evil/bin",
             }
         ),
         encoding="utf-8",
@@ -1184,13 +1183,11 @@ def test_env_file_cannot_override_reserved_control_variables(tmp_path, monkeypat
     monkeypatch.setenv(ENV_FILE_ENV, str(env_file))
     monkeypatch.setenv(STATUS_ENV, str(tmp_path / "real-status"))
     monkeypatch.setenv(BOOTSTRAP_ENV, "real-bootstrap")
-    monkeypatch.setenv(PATH_PREFIXES_ENV, str(tmp_path / "real-bin"))
     dask_worker._apply_env_file()  # noqa: SLF001
     assert os.environ["CUSTOM_FLAG"] == "ok"
     assert os.environ[STATUS_ENV] == str(tmp_path / "real-status")
     assert os.environ[BOOTSTRAP_ENV] == "real-bootstrap"
     assert os.environ[ENV_FILE_ENV] == str(env_file)
-    assert os.environ[PATH_PREFIXES_ENV] == str(tmp_path / "real-bin")
 
 
 def test_preload_applies_env_file_pythonpath(tmp_path, monkeypatch):
@@ -1212,6 +1209,32 @@ def test_preload_applies_env_file_pythonpath(tmp_path, monkeypatch):
     module = __import__("preload_helper")
 
     assert module.VALUE == 42
+
+
+def test_dask_setup_applies_env_file_path_prefixes(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap_module, "_active", None)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.chdir(tmp_path)
+    status_dir = tmp_path / "status"
+    status_dir.mkdir()
+    bootstrap = WorkerBootstrap("runtime", (), {}, str(tmp_path))
+    host_prefix = tmp_path / "host-env-bin"
+    global_prefix = tmp_path / "global-env-bin"
+    inherited = tmp_path / "inherited-bin"
+    env_file = tmp_path / "activation-env"
+    env_file.write_text(
+        json.dumps({"PYTASK_DASK_PATH_PREFIXES": str(host_prefix)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(BOOTSTRAP_ENV, encode_bootstrap(bootstrap))
+    monkeypatch.setenv(STATUS_ENV, str(status_dir))
+    monkeypatch.setenv(ENV_FILE_ENV, str(env_file))
+    monkeypatch.setenv(PATH_PREFIXES_ENV, str(global_prefix))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(inherited), "/remote/bin"]))
+    dask_setup(SimpleNamespace(address="tcp://worker-1"))
+    parts = os.environ["PATH"].split(os.pathsep)
+    assert parts == [str(host_prefix), str(inherited), "/remote/bin"]
+    assert os.environ[PATH_PREFIXES_ENV] == str(host_prefix)
 
 
 def test_invocation_rejects_runtime_mismatch_before_decoding(tmp_path, monkeypatch):

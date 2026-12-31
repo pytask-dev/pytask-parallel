@@ -129,12 +129,18 @@ The experimental adapter serializes standalone task definitions by value. Instal
 imported packages and pytask-parallel on workers. Dask uses contextual Python stream
 capture, so native output goes to worker logs.
 
-For SSH hosts with a shared filesystem, use the named `dask` executor with
-`deployment.type = "ssh"`. It starts a distributed SSHCluster and Nanny workers lazily,
-optionally activates a provisioned environment, defaults to direct shared-filesystem
-transport, and installs a worker preload that initializes the runtime before task
-decoding. See [Dask SSH clusters](dask.md#ssh-clusters-with-shared-storage-experimental)
-for configuration, worker counts, `remote_python`, transports and diagnostics.
+For SSH clusters, use the named `dask` executor with `deployment.type = "ssh"`. It
+starts a distributed SSHCluster and Nanny workers lazily, optionally activates a
+provisioned environment, and installs a worker preload that initializes the runtime
+before task decoding. The default `filesystem = "shared"` mode preserves shared-storage
+preparation and direct transport; `filesystem = "nonshared"` or `"auto"` uses a
+high-level remote preparation helper over SSH that streams a direct per-build project
+copy and runs the normal local environment implementation on Linux workers (including
+from macOS/Windows coordinators), maps traceback sources, and defaults to staged task
+transport. Dask Nanny workers keep their process alive across tasks and run each task
+through the base `TaskWorker.run` contract. See
+[Dask SSH clusters](dask.md#ssh-clusters-with-shared-storage-experimental) for
+configuration, helper requirements, `remote_python`, transports and diagnostics.
 
 ## Coiled Functions
 

@@ -178,6 +178,7 @@ class ResolveContext:
     target: TargetPlatform | None
     image_uri: str | None = None
     image_runtime: ImageRuntime = "apptainer"
+    remote_store: str | None = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +195,7 @@ class EnvironmentSpec:
     source_roots: tuple[str, ...] = (".",)
     image_uri: str | None = None
     image_runtime: ImageRuntime = "apptainer"
+    remote_store: str | None = None
 
     def with_target(self, target: TargetPlatform | None) -> EnvironmentSpec:
         """Return a copy with a resolved target."""

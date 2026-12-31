@@ -103,20 +103,27 @@ If you want to run the tasks in your project on a cluster managed by coiled read
 Otherwise, follow the instructions in
 [dask's guide](https://docs.dask.org/en/stable/deploying.html).
 
-## SSH clusters with shared storage (experimental)
+(ssh-clusters-with-shared-storage-experimental)=
+
+## SSH clusters: shared and nonshared hosts (experimental)
 
 Use the named experimental `dask` executor with a nested `deployment.type = "ssh"` to
 start a {class}`distributed.SSHCluster` lazily on the first submitted task. All Dask
-destinations (local, external address/client, and SSH) share one submission backend for
+destinations (local, external address/client and SSH) share one submission backend for
 serialization, task keys, futures, cancellation and result handling. Each deployment
-supplies its client and invocation through an explicit ownership context: locally
-created clusters and address clients are closed by the backend, while a caller-owned
-client (passed directly or as `client = "current"`) is never closed. The first entry in
-`hosts` runs the scheduler; every remaining entry runs one or more Dask Nanny workers.
-All machines must mount the project directory, the configured environment store and any
-declared task inputs or products at the same absolute paths. Coordinator and workers
-must also run on compatible operating systems and Python platforms. Provisioning and SSH
-are never attempted while configuring executors or reporting capacity.
+supplies its client and invocation through an explicit ownership context: owned clusters
+and address clients are closed by the backend, while caller-owned clients (passed
+directly or as `client = "current"`) are never closed.
+
+The first entry in `hosts` runs the scheduler; every remaining entry runs one or more
+Dask Nanny workers. Shared and execution host roles are explicit: only configured
+preparation hosts receive environment/workspace preparation, while worker hosts execute
+tasks. In shared mode, all machines must mount the project directory, the configured
+environment store and any declared task inputs or products at the same absolute paths.
+Coordinator and workers must also run on compatible operating systems and Python
+platforms. In nonshared mode, remote hosts need only be reachable over SSH and provide
+the required preparation tools. Provisioning, helper capability checks, workspace
+uploads and SSH are never attempted while configuring executors or reporting capacity.
 
 Install the optional `distributed` and `asyncssh` packages on the coordinator. Remote
 interpreters must contain `distributed`, `pytask` 0.7.2 or newer, `pytask-parallel` and
@@ -129,35 +136,81 @@ execution-engine = true
 
 [tool.pytask.ini_options.executors.cluster]
 type = "dask"
-n_workers = 4                              # total workers and admission limit
-transport = "direct"                       # direct | inline | named transport
+n_workers = 4                               # total workers and admission limit
+transport = "direct"                        # shared default; staged for nonshared/auto
 
 [tool.pytask.ini_options.executors.cluster.deployment]
 type = "ssh"
 hosts = ["login1", "node1", "node2"]
-connect_options = { username = "alice" }
+connect_options = { username = "alice", known_hosts = "/home/alice/.ssh/known_hosts" }
+filesystem = "shared"                       # shared | nonshared | auto
 remote_python = "/shared/venv/bin/python"   # optional with a prepared environment
+remote_store = "~/.scratch/pytask-store"    # optional; nonshared/auto only
 worker_options = { nthreads = 1 }
 worker_class = "distributed.Nanny"
 worker_start_timeout = 60                  # seconds for workers to become ready
 ```
 
 - `hosts` is a nonempty list of host strings with a scheduler host followed by at least
-  one worker host. `connect_options` is one asyncssh options dict for all hosts or one
-  dict per entry in `hosts`. Configure host key verification for production hosts;
-  `known_hosts = null` disables verification and should be limited to isolated tests.
+  one worker host. `connect_options` is one dict for all hosts or one dict per entry in
+  `hosts`. For `filesystem = "shared"`, options are passed unchanged to asyncssh. For
+  `nonshared`/`auto`, the supported OpenSSH-mapped subset is `username`, `port`,
+  `client_keys` (a path or list of paths), `known_hosts` (path or `null`),
+  `connect_timeout`, `login_timeout` and `keepalive_interval`; password/passphrase
+  authentication and unsupported asyncssh options are rejected with
+  `PYTASK-DASK-SSH-007` rather than silently ignored. Credential values are never
+  logged. Host key checking defaults to strict `StrictHostKeyChecking=yes`; configure a
+  pinned `known_hosts` file (or a trusted default OpenSSH known_hosts file) for
+  production hosts. Passing `known_hosts = null` explicitly disables host key
+  verification and is intended only for isolated test infrastructure, never for
+  untrusted networks. Control characters are rejected in identity, known_hosts,
+  control-path and home paths.
+- `filesystem = "shared"` is the default and preserves the shared-storage behavior:
+  coordinator and workers mount the project, store and declared task paths at identical
+  absolute paths and run compatible OS/Python platforms. The coordinator prepares the
+  environment in the original project directory; no remote host is probed during
+  construction. `direct` transport remains the default and direct or staged payloads are
+  supported.
+- `filesystem = "nonshared"` uses a high-level preparation helper on each remote
+  preparation host (`python -m pytask_parallel._remote`). The coordinator streams a
+  direct copy of the project (and a local `.sif` image if needed) over SSH; the helper
+  runs the normal local environment/workspace implementation (providers, persistent
+  native uv/Pixi environments inside the per-build workspace, activation and wrappers)
+  and returns the prepared runtime/source-map/status/env-file paths. Remote paths are
+  used in activation, `WorkerBootstrap` and `source_map`, so a macOS or Windows
+  coordinator can prepare and distribute a workspace to Linux workers. `remote_store`
+  overrides the remote store root (also configurable via the environment table's
+  `remote_store`); otherwise it derives a per-user `~/.pytask/store` on each host.
+  Nonshared hosts need a POSIX login shell, OpenSSH, the required provider tools (`uv`,
+  `pixi` or the image runtime) and a compatible Python interpreter with
+  `pytask-parallel` installed for the helper. The helper interpreter defaults to
+  `remote_python` when configured, otherwise `python3`; protocol version mismatches fail
+  with `PYTASK-REMOTE-201`. No project archive, manifest, content digest or remote cache
+  is created.
+- `filesystem = "auto"` queries helper `describe()` lazily and selects `shared` only
+  when every host has a compatible OS, architecture, libc and Python implementation and
+  can see coordinator-created sentinel files at the same project and configured
+  environment store paths. Otherwise it selects `nonshared`; configuring `remote_store`
+  also selects `nonshared` so the explicit store is never silently ignored. Auto
+  defaults to staged `inline` transport because nonshared paths are not visible on
+  workers; explicit `transport = "direct"` is rejected at initialization if auto
+  resolves to nonshared.
 - `n_workers` is the total number of Nanny workers and the executor's fixed admission
   limit. It must be a positive integer that divides evenly across the worker hosts, so
   each worker host starts `n_workers // (len(hosts) - 1)` Nannies. It defaults to one
   worker per worker host. Set `n_workers` on the executor, not in `worker_options`.
 - `remote_python` is the Python executable on the SSH hosts, as one string for all hosts
-  or a list matching `hosts` (including the scheduler entry). It is required when no
-  prepared environment supplies an interpreter, including `environment = "existing"`;
-  the coordinator's `sys.executable` is never assumed to exist on remote hosts. With a
-  managed environment, the interpreter is derived from the environment activation. Use
-  an absolute remote path or a command name on the remote `PATH`; a leading `~` is
-  rejected because remote shells do not expand it in the quoted command. Values are
-  shell-quoted before SSHCluster uses them.
+  or a list matching `hosts` (including the scheduler entry). With a managed environment
+  in shared mode it is derived from activation; with a managed environment in nonshared
+  mode it is derived from the remote activation returned by the helper (multi-token
+  launch prefixes such as container images or Pixi get a POSIX wrapper written by the
+  helper in the remote store). It is required when no prepared environment supplies an
+  interpreter, including `environment = "existing"`; the coordinator's `sys.executable`
+  is never assumed to exist remotely. When set for nonshared preparation, it is also the
+  default helper interpreter; otherwise `python3` is invoked with a compatible
+  `pytask-parallel` installation. Use an absolute remote path or a command name on the
+  remote `PATH`; a leading `~` is rejected because remote shells do not expand it in the
+  quoted command. Values are shell-quoted before SSHCluster uses them.
 - `worker_class` defaults to `distributed.Nanny`. A custom value must name an importable
   `distributed.Nanny` subclass so crashed workers restart with the same runtime and
   preload. Other worker classes are rejected. The class must be importable both in the
@@ -171,11 +224,12 @@ worker_start_timeout = 60                  # seconds for workers to become ready
   are prepended to a user `PYTHONPATH`. Only the runtime's environment delta and
   explicit user variables are sent, not the coordinator's unrelated environment or
   credentials. Those environment values are written to a private (mode `0600`)
-  activation-env file in the shared store and loaded by the pytask worker preload; only
-  structural bootstrap, path-prefix, status-directory and env-file-path variables are
-  placed in `worker_options.env`. Other `worker_options` and `scheduler_options` values
-  are still serialized into the remote `dask_spec --spec` command line, so do not place
-  secrets in them; prefer SSH keys or an agent for authentication.
+  activation-env file in the shared or remote store and loaded by the pytask worker
+  preload; only structural bootstrap, path-prefix, status-directory and env-file-path
+  variables are placed in `worker_options.env`. Other `worker_options` and
+  `scheduler_options` values are still serialized into the remote `dask_spec --spec`
+  command line, so do not place secrets in them; prefer SSH keys or an agent for
+  authentication.
 - `worker_start_timeout` defaults to 60 seconds and bounds how long initialization waits
   for the requested number of Dask workers to register before raising
   `ProvisioningError`.
@@ -184,18 +238,43 @@ worker_start_timeout = 60                  # seconds for workers to become ready
 
 A `dask` executor with `deployment.type = "ssh"` resolves its environment policy from
 that deployment configuration and defaults to `environment = "auto"`; local and external
-Dask deployments leave environment provisioning to the caller. If the project contains a
-single `uv.lock` or `pixi.lock` and manifest, the first submission prepares that native
-environment once per build in the shared project and exposes the same shared project and
-environment paths to the workers. Native environments persist in the project and workers
-run in the original project directory at the same absolute path on every host. An image
-environment creates a small POSIX wrapper script in the shared store that runs the
-activated container command and forwards arguments to the Nanny command. Use
-`environment = "existing"` on the executor to opt out of provisioning; then set
-`remote_python` explicitly. The worker preload prepares the runtime and verifies the
-required shared paths before any task data is unpickled. Workers keep the remote
-interpreter's own `sys.path` and prepend the project import roots, so task modules and
-project helpers import on the remote hosts. Traceback source paths are identity mapped.
+Dask deployments leave provisioning to the caller. If the project contains a single
+`uv.lock` or `pixi.lock` and manifest, the first submission prepares the native
+environment once per build. In shared mode the coordinator prepares in the original
+project directory and exposes the same shared project and environment paths to workers;
+workers run in the original project directory. In nonshared mode each remote preparation
+host receives a direct per-build copy of the project over SSH, prepares the native
+environment inside that copy, and runs workers from the synced project path. Neither
+mode creates source snapshots, archives, content digests or remote caches. An image or
+multi-token environment creates a POSIX wrapper script that runs the activated command
+and forwards arguments to the Nanny command; in shared mode the wrapper lives in the
+shared store, while in nonshared mode it is written into each remote store. Use
+`environment = "existing"` on the executor to opt out of managed provisioning and set
+`remote_python` explicitly.
+
+Worker preloads prepare and verify the runtime and required packages before any task
+data is unpickled. Workers keep the remote interpreter's own `sys.path` and prepend the
+project import roots. `WorkerBootstrap` identity includes the build-scoped environment
+identity, workspace path, remote store/host worker set and target platform, activation
+environment/paths, source map and working directory, so incompatible hosts cannot share
+a runtime id. Traceback frames are remapped through `source_map` (coordinator original
+paths to remote workspace paths); coordinator-side source lookup falls back to original
+project files when a worker path is not locally available.
+
+### Remote workspace synchronization and source maps
+
+Nonshared hosts receive a direct streamed project copy without archives, manifests,
+content hashes or cached source trees. The coordinator streams directories, files and
+safe relative symlinks to the helper, which validates paths and writes the copy under
+`<remote_store>/dask-ssh/workspaces/<run_id>/project`. Internal `.git`, `.pytask`,
+`.pixi`, `.venv`, `__pycache__` and tool-cache directories are skipped. `source_map`
+maps coordinator paths (including macOS and Windows paths) to POSIX remote workspace
+paths for nested/relative files with traversal guards; `map_source_path`,
+`unmap_source_path` and `source_map_candidates` are pure lexical helpers. The helper
+also creates a private status directory and `activation-env` file for the build. Cleanup
+removes the synced workspace (including its native environments), status directory, any
+temporary image build directory and any per-build wrapper on shutdown or startup
+failure.
 
 The backend never replaces the remote `PATH` with the coordinator's path. Activation
 path prefixes are passed separately and prepended inside the worker (and inside
@@ -209,14 +288,20 @@ runtime and package verification, followed by user preload `dask_setup` hooks.
 
 ### Transports
 
-`transport` defaults to `"direct"` for this shared-filesystem executor: tasks read and
-write declared paths directly on the shared filesystem at their original paths. Set
+`transport` defaults to `"direct"` for `filesystem = "shared"`: tasks read and write
+declared paths directly on the shared filesystem at their original paths. Set
 `transport = "inline"` to stage declared inputs and products through pytask's inline
 transport using temporary worker directories, or set it to a named transport configured
 under `[tool.pytask.ini_options.transports]` (for example a `shared` mount map with an
-`inline` literal fallback or a named fallback). Direct and staged tasks both travel
-through `WorkerInvocation`, which checks runtime identity before deserializing task
-bytes or staged payloads.
+`inline` literal fallback or a named fallback). For `filesystem = "nonshared"` and
+`"auto"`, the default is `"inline"`: declared inputs and products are staged through
+pytask's transport machinery into temporary worker directories and restored on the
+coordinator. Named transports configured under `[tool.pytask.ini_options.transports]`
+also work, but explicit `transport = "direct"` is rejected with `PYTASK-DASK-SSH-006`
+because coordinator paths are not visible on nonshared workers. Direct and staged tasks
+both travel through `WorkerInvocation`, which checks runtime identity before
+deserializing task bytes or staged payloads. Project synchronization is independent of
+task input/product transport.
 
 ### Reusable worker processes
 
@@ -226,29 +311,56 @@ any task is decoded. Each task invocation runs through `WorkerInvocation`, which
 runtime identity before decoding task bytes or staged payloads and calls pytask's base
 `TaskWorker.run` contract in that worker process. There is no core worker session cache,
 worker lifecycle hook registry or setup/teardown resource layer; the backend owns
-process lifetime and direct and staged tasks both use the same invocation path. Dask
-keeps the worker process alive between tasks, and a restarted worker starts a fresh
-process that reruns the preload.
+process lifetime and direct and staged tasks both use the same invocation path. A
+restarted worker starts a fresh process that reruns the preload.
+
+### Multi-host behavior
+
+In nonshared/auto mode, worker hosts must present a consistent preparation target,
+activation environment contract, source map, remote store root and workspace path so one
+cluster runtime can serve them; host-local per-build environment roots are normalized
+during comparison and each host receives its own activation env file with its own
+activation `PATH` prefixes. Incompatible worker hosts fail with `PYTASK-DASK-SSH-007`
+before cluster creation and name the offending hosts. Use homogeneous worker hosts or
+separate `dask` executors with SSH deployments for heterogeneous platforms. The
+scheduler host is probed and, when no explicit `remote_python` is supplied for a managed
+environment, prepared for its own interpreter entry.
 
 ### Diagnostics and limits
 
 Workers run with `distributed.Nanny`, so a crashed worker is restarted with the same
 bootstrap and activation environment; the restarted worker reruns the preload and
-recovers. Each worker publishes a small preload status record under the shared store
-(`dask-ssh/status/<build-id>`) during startup. Startup and verification failures raise a
-structured `ProvisioningError` that includes the configured hosts, worker addresses,
-preload failure tails when available, and a remediation hint; the build stops on the
-first provisioning error instead of retrying every task. Status directories and
-generated activation wrappers are removed on clean shutdown and after failed
-initialization.
+recovers. Each worker publishes a small preload status record under the shared store's
+`dask-ssh/status/<build-id>` directory during startup; shared mode uses the shared
+store, while nonshared mode reads status records from each remote worker host over SSH.
+Startup and verification failures raise a structured `ProvisioningError` that includes
+the configured hosts, worker addresses, preload failure tails when available, and a
+remediation hint; the build stops on the first provisioning error instead of retrying
+every task. Status directories and generated shared activation wrappers are removed on
+clean shutdown and after failed initialization.
+
+Remote-specific failures preserve structured diagnostics: `PYTASK-REMOTE-200`
+connect/command failures, `PYTASK-REMOTE-201` helper unavailability/version/invalid
+response errors, `PYTASK-REMOTE-203` upload/write failures and `PYTASK-REMOTE-206`
+remote path/store validation issues. Helper-side provider errors retain their
+`PYTASK-ENV-*` and `PYTASK-STORE-*` codes with the remote log path in details.
+`PYTASK-DASK-SSH-006` reports transport rejections and `PYTASK-DASK-SSH-007` reports
+remote configuration or multi-host consistency problems.
 
 The executor closes its owned client and SSHCluster on shutdown or partial startup
-failure; a second shutdown is safe, and caller-owned clients are never closed.
-Failed-startup cleanup never inspects or stops process-global distributed LoopRunner
-loops, so unrelated clients keep running. Tests exercise the backend with distributed's
-`LocalCluster` and a fake SSHCluster harness without requiring external SSH hosts. Live
-SSH hosts require `asyncssh` and a correctly configured SSH server; the test suite does
-not contact external machines. Multi-token activation wrappers are POSIX shell scripts,
-so image environments require POSIX remote workers. The coordinator and remote hosts
-must share compatible path semantics and mount the project and store at identical
-absolute paths; mounts are not verified over the network.
+failure; a second shutdown is safe, and caller-owned clients are never closed. Failed
+startup never inspects or stops process-global distributed LoopRunner loops, so
+unrelated clients keep running. Nonshared status directories, activation env files and
+wrappers are created by the remote helper and removed through its cleanup operation on
+shutdown or failed startup; multi-host diagnostics redact environment values. Tests
+exercise the backend with distributed's `LocalCluster`, a fake SSHCluster/client harness
+and the real remote helper subprocess, plus opt-in live SSH tests in
+`tests/test_dask_ssh_live.py`. No unit test contacts external machines. Live SSH hosts
+require `asyncssh`, a working OpenSSH client and server configuration; multi-token
+activation wrappers are POSIX shell scripts, so image environments require POSIX remote
+workers. Nonshared remote hosts need provider tools and a compatible helper Python
+interpreter with `pytask-parallel` installed; task code is cloudpickled, so use a
+compatible remote worker Python version (in practice the same minor version as the
+coordinator). Nonshared remote project copies, native environments and image build
+directories are per-build and removed by cleanup; no remote cache persists. Shared mode
+assumes identical absolute paths without verifying mounts over the network.

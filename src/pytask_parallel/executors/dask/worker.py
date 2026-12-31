@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import importlib
 import json
+import logging
 import os
 import socket
 import sys
@@ -32,6 +33,18 @@ PRELOAD_MODULE = "pytask_parallel.executors.dask.worker"
 REQUIRED_PACKAGES = ("cloudpickle", "distributed", "pytask", "pytask_parallel")
 
 _BOOTSTRAP_VERSION = 1
+
+
+def validate_worker_env_entry(key: object, value: object) -> bool:
+    """Return whether an environment name/value pair is safe for os.environ."""
+    return (
+        isinstance(key, str)
+        and bool(key)
+        and "=" not in key
+        and "\x00" not in key
+        and isinstance(value, str)
+        and "\x00" not in value
+    )
 
 
 def encode_bootstrap(bootstrap: WorkerBootstrap) -> str:
@@ -134,6 +147,34 @@ def _read_bootstrap() -> WorkerBootstrap:
     return decode_bootstrap(raw)
 
 
+def _apply_env_file() -> None:
+    """Load activation and user environment variables from a private file."""
+    path_value = os.environ.get(ENV_FILE_ENV)
+    if not path_value:
+        return
+    path = Path(path_value)
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        msg = f"Cannot load pytask worker environment file {path}."
+        raise RuntimeError(msg) from error
+    if not isinstance(data, dict) or not all(
+        validate_worker_env_entry(key, value) for key, value in data.items()
+    ):
+        msg = f"Invalid pytask worker environment file {path}."
+        raise RuntimeError(msg)
+    reserved = {BOOTSTRAP_ENV, STATUS_ENV, ENV_FILE_ENV}
+    for key, value in data.items():
+        if key in reserved:
+            continue
+        try:
+            os.environ[key] = value
+        except (OSError, ValueError) as error:
+            msg = f"Cannot apply pytask worker environment file {path}."
+            raise RuntimeError(msg) from error
+
+
 def _apply_path_prefixes() -> None:
     """Prepend activation path prefixes to the inherited worker PATH."""
     raw = os.environ.get(PATH_PREFIXES_ENV)
@@ -155,13 +196,14 @@ def _apply_path_prefixes() -> None:
 
 def dask_setup(worker: object) -> None:
     """Initialize pytask's runtime in the worker process before task decoding."""
-    _apply_path_prefixes()
     status_dir_value = os.environ.get(STATUS_ENV)
     status_dir = Path(status_dir_value) if status_dir_value else None
     host = socket.gethostname()
     address = _worker_address(worker)
     runtime_id: str | None = None
     try:
+        _apply_env_file()
+        _apply_path_prefixes()
         bootstrap = _read_bootstrap()
         runtime_id = bootstrap.runtime_id
         _check_shared_paths(bootstrap)
@@ -216,32 +258,6 @@ def verify_worker(runtime_id: str) -> dict[str, Any]:
     }
 
 
-def _apply_env_file() -> None:
-    """Apply non-command-line activation environment from a private file."""
-    raw_path = os.environ.get(ENV_FILE_ENV)
-    if not raw_path:
-        return
-    try:
-        data = json.loads(Path(raw_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError) as error:
-        msg = f"Cannot read {ENV_FILE_ENV} ({raw_path}): {error}"
-        raise RuntimeError(msg) from error
-    if not isinstance(data, dict) or not all(
-        isinstance(key, str) and key and isinstance(value, str)
-        for key, value in data.items()
-    ):
-        msg = f"Invalid {ENV_FILE_ENV} payload in {raw_path}."
-        raise RuntimeError(msg)
-    reserved = {BOOTSTRAP_ENV, PATH_PREFIXES_ENV, STATUS_ENV, ENV_FILE_ENV}
-    for key, value in data.items():
-        if "\x00" in key or "\x00" in value:
-            msg = f"Invalid environment entry in {raw_path}."
-            raise RuntimeError(msg)
-        if key in reserved:
-            continue
-        os.environ[key] = value
-
-
 def _prepare_preload_environment() -> None:
     """Make project imports and activation tools available to user preloads."""
     _apply_env_file()
@@ -263,4 +279,14 @@ def _prepare_preload_environment() -> None:
                 sys.path.insert(0, path)
 
 
-_prepare_preload_environment()
+def _initialize_preload_environment() -> None:
+    """Apply import-time preload setup without masking dask_setup diagnostics."""
+    try:
+        _prepare_preload_environment()
+    except Exception as error:  # noqa: BLE001
+        logging.getLogger(__name__).debug(
+            "Deferred Dask worker preload environment initialization: %s", error
+        )
+
+
+_initialize_preload_environment()

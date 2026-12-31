@@ -30,6 +30,7 @@ from pytask_parallel.config import EXTERNAL_DASK_ERROR
 from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.event_loop import EventLoopRunner
+from pytask_parallel.executors import register_executors as register_optional_executors
 from pytask_parallel.remote import Executor
 from pytask_parallel.remote import OrchestratedBackend
 from pytask_parallel.transport import InlineTransport
@@ -69,6 +70,7 @@ def register_executors(config: dict[str, Any]) -> None:
     config["executors"].register(
         "dask", create_dask_executor, shared_memory=False, exclusive_process=False
     )
+    register_optional_executors(config)
     for kind in ParallelBackend:
         if kind not in {ParallelBackend.NONE, ParallelBackend.DASK}:
             backend = registry.registry.get(kind)
@@ -83,13 +85,16 @@ def register_executors(config: dict[str, Any]) -> None:
 
 @hookimpl
 def pytask_unconfigure(session: Session) -> None:
-    """Discard custom builders registered by the project."""
+    """Discard custom builders and per-build runtime state."""
+    from pytask_parallel.executors import unconfigure  # noqa: PLC0415
+
     registry.reset()
+    keep_environment_builds = unconfigure(session)
     manager = session.config.pop("_environment_manager", None)
     if manager is not None:
         close = getattr(manager, "close", None)
         if callable(close):
-            close()
+            close(cleanup=not keep_environment_builds)
     runner = session.config.pop("_remote_runner", None)
     if runner is not None:
         runner.shutdown()

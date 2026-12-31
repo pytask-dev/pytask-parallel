@@ -11,6 +11,8 @@ from pytask import is_experimental_execution
 from pytask_parallel import execute
 from pytask_parallel import logging
 from pytask_parallel.backends import ParallelBackend
+from pytask_parallel.executors import normalize_instance
+from pytask_parallel.executors import prepare_post_parse
 
 EXTERNAL_DASK_ERROR = "Remove n_workers when using a Dask client or address."
 
@@ -71,6 +73,7 @@ def pytask_post_parse(config: dict[str, Any]) -> None:
         from pytask_parallel.environments.config import configure_environments  # noqa: PLC0415
         from pytask_parallel.transports import configure_transports  # noqa: PLC0415
 
+        prepare_post_parse(config)
         if isinstance(config["_named_executors"], dict):
             configure_transports(config)
 
@@ -105,7 +108,10 @@ def _normalize_instances(named: dict[str, Any]) -> dict[str, Any]:
     """Normalize our own types without editing user or third-party settings."""
     result = named.copy()
     for name, spec in named.items():
-        if isinstance(spec, dict) and spec.get("type") == "asyncio":
+        normalized = normalize_instance(spec) if isinstance(spec, dict) else None
+        if normalized is not None:
+            result[name] = normalized
+        elif isinstance(spec, dict) and spec.get("type") == "asyncio":
             value = spec.get("n_workers", "auto")
             result[name] = {
                 **spec,

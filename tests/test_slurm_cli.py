@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from pytask_parallel.slurm_cli import SlurmCLI
-from pytask_parallel.slurm_cli import SlurmCommandError
-from pytask_parallel.slurm_cli import SlurmSubmissionError
+from pytask_parallel.executors.slurm.cli import SlurmCLI
+from pytask_parallel.executors.slurm.cli import SlurmCommandError
+from pytask_parallel.executors.slurm.cli import SlurmSubmissionError
 
 
 class Runner:

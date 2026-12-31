@@ -29,12 +29,12 @@ from pytask import build
 
 from pytask_parallel import adapters
 from pytask_parallel import slurm
-from pytask_parallel import slurm_cli
-from pytask_parallel.executors import slurm as slurm_adapters
+from pytask_parallel.executors.slurm import adapter as slurm_adapters
+from pytask_parallel.executors.slurm import cli as slurm_cli
 from pytask_parallel.executors.slurm import create_slurm_executor
+from pytask_parallel.executors.slurm.cli import SlurmCommandError
+from pytask_parallel.executors.slurm.cli import SlurmSubmissionError
 from pytask_parallel.slurm import SlurmJob
-from pytask_parallel.slurm_cli import SlurmCommandError
-from pytask_parallel.slurm_cli import SlurmSubmissionError
 
 
 class FakeRPCError(RuntimeError):

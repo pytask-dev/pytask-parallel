@@ -235,7 +235,7 @@ Without `--yes`, the CLI prompts for confirmation. `--all` selects every valid r
 The API exposes the same operations as `SlurmBackend.inspect_jobs()`,
 `SlurmBackend.reconcile(action=...)`,
 `SlurmBackend.cancel_jobs([...], dry_run=..., yes=...)` and the module functions in
-`pytask_parallel.slurm_admin`.
+`pytask_parallel.executors.slurm.admin`.
 
 ## Restart after an interruption
 

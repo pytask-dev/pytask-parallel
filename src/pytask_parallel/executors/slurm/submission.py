@@ -27,13 +27,13 @@ from pytask import ExecutionStateUnknownError
 from pytask import TaskExecutionStatus
 from pytask import TaskProgress
 
-from pytask_parallel.slurm_cli import SLURM_RPC
-from pytask_parallel.slurm_cli import SlurmSubmissionError
-from pytask_parallel.slurm_cli import make_job_name
-from pytask_parallel.slurm_monitor import SlurmJob
-from pytask_parallel.slurm_options import job_options
-from pytask_parallel.slurm_recovery import remove_directory
-from pytask_parallel.slurm_recovery import write_record
+from pytask_parallel.executors.slurm.cli import SLURM_RPC
+from pytask_parallel.executors.slurm.cli import SlurmSubmissionError
+from pytask_parallel.executors.slurm.cli import make_job_name
+from pytask_parallel.executors.slurm.monitor import SlurmJob
+from pytask_parallel.executors.slurm.options import job_options
+from pytask_parallel.executors.slurm.recovery import remove_directory
+from pytask_parallel.executors.slurm.recovery import write_record
 from pytask_parallel.workers.bootstrap import plan_launch
 from pytask_parallel.workers.serialization import write_invocation
 
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
     from pytask import PTask
 
-    from pytask_parallel.slurm_backend import SlurmBackend
+    from pytask_parallel.executors.slurm.backend import SlurmBackend
 
 
 class SubmissionLimiter:

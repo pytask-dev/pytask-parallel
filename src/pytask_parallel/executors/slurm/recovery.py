@@ -23,16 +23,16 @@ from typing import cast
 from pytask import ExecutionStateUnknownError
 from pytask import console
 
-from pytask_parallel import slurm_cli
-from pytask_parallel.slurm_cli import SLURM_RPC
-from pytask_parallel.slurm_cli import normalize_job_name
-from pytask_parallel.slurm_cli import same_job_name
+from pytask_parallel.executors.slurm import cli as slurm_cli
+from pytask_parallel.executors.slurm.cli import SLURM_RPC
+from pytask_parallel.executors.slurm.cli import normalize_job_name
+from pytask_parallel.executors.slurm.cli import same_job_name
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Sequence
 
-    from pytask_parallel.slurm_cli import SlurmDatabase
+    from pytask_parallel.executors.slurm.cli import SlurmDatabase
 
 
 FAILED_STATES = frozenset(
@@ -330,7 +330,7 @@ def check_previous_jobs(
     validate_work_dir(directory)
     try:
         if reconcile == "clean":
-            from pytask_parallel.slurm_admin import reconcile_jobs  # noqa: PLC0415
+            from pytask_parallel.executors.slurm.admin import reconcile_jobs  # noqa: PLC0415
 
             report = reconcile_jobs(
                 directory,

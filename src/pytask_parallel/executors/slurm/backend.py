@@ -10,10 +10,10 @@ from typing import Any
 from pytask import Capacity
 from pytask import Resources
 
-from pytask_parallel.slurm_recovery import ensure_private_directory
-from pytask_parallel.slurm_submission import SubmissionLimiter
-from pytask_parallel.slurm_submission import SubmissionQueue
-from pytask_parallel.slurm_submission import submit_task
+from pytask_parallel.executors.slurm.recovery import ensure_private_directory
+from pytask_parallel.executors.slurm.submission import SubmissionLimiter
+from pytask_parallel.executors.slurm.submission import SubmissionQueue
+from pytask_parallel.executors.slurm.submission import submit_task
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,8 +25,8 @@ if TYPE_CHECKING:
 
     from pytask_parallel.environments.manager import PreparedRuntime
     from pytask_parallel.environments.manager import RuntimeHandle
-    from pytask_parallel.slurm_monitor import SlurmJob
-    from pytask_parallel.slurm_monitor import SlurmMonitor
+    from pytask_parallel.executors.slurm.monitor import SlurmJob
+    from pytask_parallel.executors.slurm.monitor import SlurmMonitor
 
 
 class SlurmBackend:
@@ -118,7 +118,7 @@ class SlurmBackend:
 
     def inspect_jobs(self, *, accounting: bool | None = None) -> dict[str, Any]:
         """Inspect job records below this backend's work directory."""
-        from pytask_parallel.slurm_admin import inspect_jobs  # noqa: PLC0415
+        from pytask_parallel.executors.slurm.admin import inspect_jobs  # noqa: PLC0415
 
         return inspect_jobs(
             self.directory,
@@ -133,7 +133,7 @@ class SlurmBackend:
         accounting: bool | None = None,
     ) -> dict[str, Any]:
         """Classify and optionally clean or archive records safely."""
-        from pytask_parallel.slurm_admin import reconcile_jobs  # noqa: PLC0415
+        from pytask_parallel.executors.slurm.admin import reconcile_jobs  # noqa: PLC0415
 
         return reconcile_jobs(
             self.directory,
@@ -152,7 +152,7 @@ class SlurmBackend:
         accounting: bool | None = None,
     ) -> dict[str, Any]:
         """Cancel recorded jobs after controller ownership and name verification."""
-        from pytask_parallel.slurm_admin import cancel_jobs  # noqa: PLC0415
+        from pytask_parallel.executors.slurm.admin import cancel_jobs  # noqa: PLC0415
 
         return cancel_jobs(
             self.directory,

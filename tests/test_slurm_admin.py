@@ -16,9 +16,9 @@ from pytask import cli
 
 from pytask_parallel import adapters
 from pytask_parallel import slurm
-from pytask_parallel import slurm_admin
-from pytask_parallel import slurm_cli
-from pytask_parallel.executors import slurm as slurm_adapters
+from pytask_parallel.executors.slurm import adapter as slurm_adapters
+from pytask_parallel.executors.slurm import admin as slurm_admin
+from pytask_parallel.executors.slurm import cli as slurm_cli
 from pytask_parallel.executors.slurm import create_slurm_executor
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor

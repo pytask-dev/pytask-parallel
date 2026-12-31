@@ -31,14 +31,14 @@ from pytask import Task
 from pytask import TaskWorker
 
 from pytask_parallel import adapters
-from pytask_parallel import slurm_cli
 from pytask_parallel.environments.config import configure_environments
 from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.manager import PreparedRuntime
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import PreparedWorkspace
 from pytask_parallel.environments.types import WorkspaceSpec
-from pytask_parallel.executors import slurm as slurm_adapters
+from pytask_parallel.executors.slurm import adapter as slurm_adapters
+from pytask_parallel.executors.slurm import cli as slurm_cli
 from pytask_parallel.executors.slurm import create_slurm_executor
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmJob

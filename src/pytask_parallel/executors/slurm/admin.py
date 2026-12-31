@@ -11,16 +11,16 @@ import cloudpickle
 from pytask import ExecutionStateUnknownError
 from pytask import TaskResult
 
-from pytask_parallel import slurm_cli
-from pytask_parallel.slurm_cli import same_job_name
-from pytask_parallel.slurm_recovery import TERMINAL_STATES
-from pytask_parallel.slurm_recovery import RecordMeta
-from pytask_parallel.slurm_recovery import history
-from pytask_parallel.slurm_recovery import read_job_record
-from pytask_parallel.slurm_recovery import read_regular_bytes
-from pytask_parallel.slurm_recovery import record_meta
-from pytask_parallel.slurm_recovery import remove_directory
-from pytask_parallel.slurm_recovery import validate_work_dir
+from pytask_parallel.executors.slurm import cli as slurm_cli
+from pytask_parallel.executors.slurm.cli import same_job_name
+from pytask_parallel.executors.slurm.recovery import TERMINAL_STATES
+from pytask_parallel.executors.slurm.recovery import RecordMeta
+from pytask_parallel.executors.slurm.recovery import history
+from pytask_parallel.executors.slurm.recovery import read_job_record
+from pytask_parallel.executors.slurm.recovery import read_regular_bytes
+from pytask_parallel.executors.slurm.recovery import record_meta
+from pytask_parallel.executors.slurm.recovery import remove_directory
+from pytask_parallel.executors.slurm.recovery import validate_work_dir
 
 _TERMINAL_CLASSES = {"terminal_with_result", "terminal_without_result"}
 

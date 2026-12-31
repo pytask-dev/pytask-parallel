@@ -8,7 +8,7 @@ from pytask import hookimpl
 
 from pytask_parallel import build
 from pytask_parallel import config
-from pytask_parallel import slurm_commands
+from pytask_parallel.executors.slurm import commands as slurm_commands
 
 if TYPE_CHECKING:
     from pluggy import PluginManager

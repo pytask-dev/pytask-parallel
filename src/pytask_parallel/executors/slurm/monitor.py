@@ -20,20 +20,20 @@ from pytask import TaskExecutionStatus
 from pytask import TaskProgress
 from pytask import TaskResult
 
-from pytask_parallel import slurm_cli
-from pytask_parallel.slurm_cli import SLURM_RPC
-from pytask_parallel.slurm_cli import same_job_name
-from pytask_parallel.slurm_recovery import FAILED_STATES
-from pytask_parallel.slurm_recovery import TERMINAL_STATES
-from pytask_parallel.slurm_recovery import history
-from pytask_parallel.slurm_recovery import remove_directory
-from pytask_parallel.slurm_recovery import write_record
+from pytask_parallel.executors.slurm import cli as slurm_cli
+from pytask_parallel.executors.slurm.cli import SLURM_RPC
+from pytask_parallel.executors.slurm.cli import same_job_name
+from pytask_parallel.executors.slurm.recovery import FAILED_STATES
+from pytask_parallel.executors.slurm.recovery import TERMINAL_STATES
+from pytask_parallel.executors.slurm.recovery import history
+from pytask_parallel.executors.slurm.recovery import remove_directory
+from pytask_parallel.executors.slurm.recovery import write_record
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from pytask_parallel.slurm_cli import SlurmCLI
+    from pytask_parallel.executors.slurm.cli import SlurmCLI
 
 
 _PROGRESS = {

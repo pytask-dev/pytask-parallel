@@ -13,7 +13,7 @@ _DEFAULT_WORK_DIR = ".pytask/slurm"
 
 
 def _admin():  # noqa: ANN202
-    from pytask_parallel import slurm_admin  # noqa: PLC0415
+    from pytask_parallel.executors.slurm import admin as slurm_admin  # noqa: PLC0415
 
     return slurm_admin
 

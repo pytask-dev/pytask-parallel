@@ -11,8 +11,8 @@ from pytask_parallel.environments.config import expand_configured_path
 from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.manager import resolve_runtime
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.remote import Executor
-from pytask_parallel.remote import OrchestratedBackend
+from pytask_parallel.orchestration import Executor
+from pytask_parallel.orchestration import OrchestratedBackend
 from pytask_parallel.slurm import SlurmBackend
 from pytask_parallel.slurm import SlurmMonitor
 from pytask_parallel.slurm import check_previous_jobs

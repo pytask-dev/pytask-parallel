@@ -108,28 +108,10 @@ def _normalize_instances(named: dict[str, Any]) -> dict[str, Any]:
     """Normalize our own types without editing user or third-party settings."""
     result = named.copy()
     for name, spec in named.items():
-        normalized = normalize_instance(spec) if isinstance(spec, dict) else None
-        if normalized is not None:
-            result[name] = normalized
-        elif isinstance(spec, dict) and spec.get("type") == "asyncio":
-            value = spec.get("n_workers", "auto")
-            result[name] = {
-                **spec,
-                "n_workers": 100 if value == "auto" else worker_count(value),
-            }
-        elif (
-            isinstance(spec, dict)
-            and spec.get("type") == "dask"
-            and ("client" in spec or "address" in spec)
-        ):
-            if "n_workers" in spec:
-                raise ValueError(EXTERNAL_DASK_ERROR)
-            continue
-        elif isinstance(spec, dict) and spec.get("type") in tuple(
-            k.value for k in ParallelBackend
-        ):
-            count = worker_count(spec.get("n_workers", "auto"))
-            result[name] = {**spec, "n_workers": count}
+        if isinstance(spec, dict):
+            normalized = normalize_instance(spec)
+            if normalized is not None:
+                result[name] = normalized
     return result
 
 

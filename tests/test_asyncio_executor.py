@@ -15,9 +15,9 @@ from pytask import TaskWithoutPath
 from pytask import build
 from pytask import cli
 
-from pytask_parallel.asyncio_executor import AsyncioBackend
-from pytask_parallel.asyncio_executor import create_asyncio_executor
 from pytask_parallel.event_loop import EventLoopRunner
+from pytask_parallel.executors.asyncio import AsyncioBackend
+from pytask_parallel.executors.asyncio import create_asyncio_executor
 
 OPT = {"execution-engine": True}
 
@@ -281,7 +281,8 @@ def test_import_and_product_errors_in_fresh_process():
             sys.executable,
             "-c",
             (
-                "from pytask_parallel.asyncio_executor import create_asyncio_executor\n"
+                "from pytask_parallel.executors.asyncio import "
+                "create_asyncio_executor\n"
                 "from tests.test_asyncio_executor import _check_product_error\n"
                 "_check_product_error(SystemExit)\n"
                 "_check_product_error(KeyboardInterrupt)"

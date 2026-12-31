@@ -17,10 +17,10 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 from pytask import apply_task_products
 
-from pytask_parallel.transport import InlineTransport
-from pytask_parallel.transport import _relative
-from pytask_parallel.transport import run_remote_task
-from pytask_parallel.transport import stage_task
+from pytask_parallel.transports import InlineTransport
+from pytask_parallel.transports import _relative
+from pytask_parallel.transports import run_remote_task
+from pytask_parallel.transports import stage_task
 
 
 def test_round_trip(tmp_path):

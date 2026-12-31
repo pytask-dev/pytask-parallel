@@ -11,8 +11,8 @@ from typing import overload
 import cloudpickle
 
 from pytask_parallel.environments.activation import mapped_source_path
-from pytask_parallel.transport import Payload
-from pytask_parallel.transport import run_staged_task
+from pytask_parallel.transports import Payload
+from pytask_parallel.transports import run_staged_task
 from pytask_parallel.workers.bootstrap import require_runtime
 
 if TYPE_CHECKING:
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from pytask import TaskResult
     from pytask import TaskWorker
 
-    from pytask_parallel.transport import RemoteResult
+    from pytask_parallel.transports import RemoteResult
 
 
 _T = TypeVar("_T")

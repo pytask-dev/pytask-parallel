@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import cloudpickle
 
-from pytask_parallel.transport import Payload
+from pytask_parallel.transports import Payload
 from pytask_parallel.utils import prepare_task_for_serialization
 from pytask_parallel.workers.invocation import WorkerInvocation
 from pytask_parallel.workers.pickling import dump_task

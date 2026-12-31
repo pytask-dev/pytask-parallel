@@ -20,10 +20,10 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.remote import Executor
-from pytask_parallel.remote import OrchestratedBackend
-from pytask_parallel.transport import InlineTransport
-from pytask_parallel.transport import run_remote_task
+from pytask_parallel.orchestration import Executor
+from pytask_parallel.orchestration import OrchestratedBackend
+from pytask_parallel.transports import InlineTransport
+from pytask_parallel.transports import run_remote_task
 
 
 @pytest.fixture

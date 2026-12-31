@@ -20,8 +20,8 @@ from pytask import Traceback
 from rich.traceback import Trace
 
 from pytask_parallel.tracebacks import _source_path
-from pytask_parallel.transport import InlineTransport
-from pytask_parallel.transport import stage_task
+from pytask_parallel.transports import InlineTransport
+from pytask_parallel.transports import stage_task
 from pytask_parallel.workers import bootstrap as bootstrap_module
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
 from pytask_parallel.workers.bootstrap import initialize_worker

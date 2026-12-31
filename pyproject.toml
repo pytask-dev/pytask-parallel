@@ -92,7 +92,37 @@ lint.extend-ignore = [
 ]
 lint.per-file-ignores."docs/source/conf.py" = [ "INP001" ]
 lint.per-file-ignores."docs_src/*" = [ "ARG001", "D", "INP001", "S301" ]
+lint.per-file-ignores."infrastructure/*" = [
+  "ANN",
+  "ASYNC240",
+  "C901",
+  "D",
+  "PERF401",
+  "PLR0911",
+  "PLR0912",
+  "PLR0913",
+  "PLR0915",
+  "PLR2004",
+  "PLW2901",
+  "PTH",
+  "S103",
+  "S108",
+  "S603",
+  "SIM105",
+  "T201",
+  "UP017",
+]
 lint.per-file-ignores."tests/*" = [ "ANN", "D", "PLR2004", "S101" ]
+lint.per-file-ignores."tests/test_infrastructure/*" = [
+  "ANN",
+  "D",
+  "PLC0415",
+  "PLR2004",
+  "S101",
+  "S108",
+  "S603",
+  "SLF001",
+]
 lint.isort.force-single-line = true
 lint.pydocstyle.convention = "numpy"
 

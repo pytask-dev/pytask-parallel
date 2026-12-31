@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING
 
 import cloudpickle
 
+from pytask_parallel.executors.isolated.protocol import WorkerFailure
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
 from pytask_parallel.workers.bootstrap import initialize_worker
 from pytask_parallel.workers.invocation import WorkerInvocation
-from pytask_parallel.workers.protocol import WorkerFailure
 from pytask_parallel.workers.serialization import serialize_argument
 
 if TYPE_CHECKING:

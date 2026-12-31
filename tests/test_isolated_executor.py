@@ -26,7 +26,6 @@ from pytask import cli
 from rich.traceback import Trace
 
 import pytask_parallel
-from pytask_parallel import isolated as isolated_module
 from pytask_parallel.config import _normalize_instances
 from pytask_parallel.environments import detection as detection_module
 from pytask_parallel.environments import manager as manager_module
@@ -36,14 +35,15 @@ from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.types import EnvironmentSpec
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.executors.isolated import create_isolated_executor
-from pytask_parallel.isolated import IsolatedBackend
-from pytask_parallel.isolated import _worker_launch_prefix
+from pytask_parallel.executors.isolated import executor as isolated_module
+from pytask_parallel.executors.isolated.executor import IsolatedBackend
+from pytask_parallel.executors.isolated.executor import _worker_launch_prefix
+from pytask_parallel.executors.isolated.protocol import WorkerFailure
+from pytask_parallel.executors.isolated.worker import initialize_worker_directory
+from pytask_parallel.executors.isolated.worker import read_startup_failure
 from pytask_parallel.workers.bootstrap import ProcessLaunch
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
 from pytask_parallel.workers.invocation import WorkerInvocation
-from pytask_parallel.workers.isolated import initialize_worker_directory
-from pytask_parallel.workers.isolated import read_startup_failure
-from pytask_parallel.workers.protocol import WorkerFailure
 from pytask_parallel.workers.serialization import serialize_argument
 from tests._process import process_is_alive
 
@@ -951,7 +951,7 @@ def test_worker_rejects_runtime_mismatch_and_invalid_bootstrap(tmp_path):
     bad.mkdir()
     (bad / "bootstrap.json").write_text('{"version": 999}', encoding="utf-8")
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-m", "pytask_parallel.workers.isolated", str(bad)],
+        [sys.executable, "-m", "pytask_parallel.executors.isolated.worker", str(bad)],
         capture_output=True,
         text=True,
         check=False,
@@ -966,7 +966,12 @@ def test_worker_rejects_runtime_mismatch_and_invalid_bootstrap(tmp_path):
     bootstrap = WorkerBootstrap("runtime-one", (), {}, str(tmp_path))
     initialize_worker_directory(worker_dir, bootstrap)
     process = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-m", "pytask_parallel.workers.isolated", str(worker_dir)],
+        [
+            sys.executable,
+            "-m",
+            "pytask_parallel.executors.isolated.worker",
+            str(worker_dir),
+        ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

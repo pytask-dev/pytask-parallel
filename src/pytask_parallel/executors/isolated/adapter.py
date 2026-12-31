@@ -12,9 +12,9 @@ from pytask_parallel.config import worker_count
 from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.manager import resolve_runtime
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.isolated import IsolatedBackend
-from pytask_parallel.remote import Executor
-from pytask_parallel.remote import OrchestratedBackend
+from pytask_parallel.executors.isolated.executor import IsolatedBackend
+from pytask_parallel.orchestration import Executor
+from pytask_parallel.orchestration import OrchestratedBackend
 
 if TYPE_CHECKING:
     from collections.abc import Callable

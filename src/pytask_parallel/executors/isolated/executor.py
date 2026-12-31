@@ -28,15 +28,15 @@ from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.runner import _terminate_process_tree
 from pytask_parallel.environments.runner import tail_file
 from pytask_parallel.environments.types import digest_json
+from pytask_parallel.executors.isolated.protocol import WorkerFailure
+from pytask_parallel.executors.isolated.worker import initialize_worker_directory
+from pytask_parallel.executors.isolated.worker import read_startup_failure
+from pytask_parallel.executors.isolated.worker import request_stop
+from pytask_parallel.executors.isolated.worker import write_request
 from pytask_parallel.workers.bootstrap import ProcessLaunch
 from pytask_parallel.workers.bootstrap import _is_live_entry
 from pytask_parallel.workers.bootstrap import _removal_roots
 from pytask_parallel.workers.bootstrap import plan_launch
-from pytask_parallel.workers.isolated import initialize_worker_directory
-from pytask_parallel.workers.isolated import read_startup_failure
-from pytask_parallel.workers.isolated import request_stop
-from pytask_parallel.workers.isolated import write_request
-from pytask_parallel.workers.protocol import WorkerFailure
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -527,7 +527,7 @@ class IsolatedBackend:
             *prefix,
             "-P",
             "-m",
-            "pytask_parallel.workers.isolated",
+            "pytask_parallel.executors.isolated.worker",
             str(slot.directory),
         )
         log_path = slot.directory / "worker.log"

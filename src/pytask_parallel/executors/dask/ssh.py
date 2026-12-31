@@ -18,10 +18,9 @@ from typing import TYPE_CHECKING
 from typing import Any
 from uuid import uuid4
 
-from pytask_parallel.executors.dask.backend import DaskSubmission
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.types import digest_json
-from pytask_parallel.workers.bootstrap import WorkerBootstrap
+from pytask_parallel.executors.dask.backend import DaskSubmission
 from pytask_parallel.executors.dask.worker import BOOTSTRAP_ENV
 from pytask_parallel.executors.dask.worker import ENV_FILE_ENV
 from pytask_parallel.executors.dask.worker import PATH_PREFIXES_ENV
@@ -29,6 +28,7 @@ from pytask_parallel.executors.dask.worker import PRELOAD_MODULE
 from pytask_parallel.executors.dask.worker import STATUS_ENV
 from pytask_parallel.executors.dask.worker import encode_bootstrap
 from pytask_parallel.executors.dask.worker import verify_worker
+from pytask_parallel.workers.bootstrap import WorkerBootstrap
 from pytask_parallel.workers.invocation import WorkerInvocation
 
 if TYPE_CHECKING:

@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
-from pytask_parallel.environments.config import register_environment_support
-from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.manager import resolve_runtime
 from pytask_parallel.executors.common import orchestrated
 from pytask_parallel.executors.dask.backend import BorrowedClientDeployment
@@ -29,8 +27,6 @@ from pytask_parallel.executors.dask.ssh import validate_transport
 from pytask_parallel.executors.dask.ssh import validate_worker_class
 from pytask_parallel.executors.dask.ssh import validate_worker_options
 from pytask_parallel.executors.dask.ssh import validate_worker_start_timeout
-from pytask_parallel.orchestration import Executor
-from pytask_parallel.orchestration import OrchestratedBackend
 from pytask_parallel.transports import run_remote_task
 
 if TYPE_CHECKING:
@@ -38,6 +34,10 @@ if TYPE_CHECKING:
 
     from pytask import Session
     from pytask import TaskWorker
+
+    from pytask_parallel.orchestration import Executor
+    from pytask_parallel.orchestration import OrchestratedBackend
+
 
 def create_dask_executor(  # noqa: C901, PLR0913
     session: Session,

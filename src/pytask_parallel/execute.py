@@ -52,8 +52,8 @@ def _get_task_from_dag(session: Session, task_name: str) -> PTask:
 
 
 def _effective_legacy_backend(state: ParallelState) -> ParallelBackend:
-    if isinstance(state.parallel_backend, ParallelBackend):
-        return state.parallel_backend
+    if isinstance(state.backend, ParallelBackend):
+        return state.backend
     msg = "Legacy execution requires a concrete parallel backend."
     raise TypeError(msg)
 

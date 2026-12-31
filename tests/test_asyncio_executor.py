@@ -149,7 +149,7 @@ async def task_good(produces=Path("result")):
     assert isinstance(config, Config)
     state = config.stash[PARALLEL_STATE]
     assert state.n_workers == 100
-    assert state.parallel_backend == "asyncio"
+    assert state.backend == "asyncio"
     assert state.experimental is True
     assert session.config["plugins.parallel.n_workers"] is None
     assert session.config["plugins.parallel.backend"] == "asyncio"

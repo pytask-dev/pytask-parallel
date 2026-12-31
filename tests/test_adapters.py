@@ -52,7 +52,7 @@ def test_experimental_parallel_build(tmp_path, backend):
     expected_backend = (
         backend.value if isinstance(backend, ParallelBackend) else backend
     )
-    assert state.parallel_backend == expected_backend
+    assert state.backend == expected_backend
     assert state.n_workers == 2
     assert state.experimental is True
 

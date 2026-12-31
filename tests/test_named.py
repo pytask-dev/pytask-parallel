@@ -95,14 +95,14 @@ def test_simple_auto(tmp_path, monkeypatch):
     assert isinstance(config, Config)
     state = config.stash[PARALLEL_STATE]
     assert state.n_workers == 4
-    assert state.parallel_backend == "threads"
+    assert state.backend == "threads"
     assert session.config["plugins.parallel.n_workers"] is None
     session = build(paths=tmp_path, experimental=OPT, n_workers="auto")
     config = session.config
     assert isinstance(config, Config)
     state = config.stash[PARALLEL_STATE]
     assert state.n_workers == 4
-    assert state.parallel_backend == "loky"
+    assert state.backend == "loky"
     assert session.config["plugins.parallel.n_workers"] == "auto"
 
 

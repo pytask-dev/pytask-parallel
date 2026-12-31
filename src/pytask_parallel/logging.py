@@ -13,7 +13,7 @@ from pytask_parallel.config import PARALLEL_STATE
 def pytask_log_session_header(session: Session) -> None:
     """Add a note for how many workers are spawned."""
     state = session.config.stash[PARALLEL_STATE]
-    if state.parallel_backend == "asyncio":
+    if state.backend == "asyncio":
         console.print(f"Using {state.n_workers} async slots and one sync worker.")
         return
     console.print(f"Starting {state.n_workers} workers.")

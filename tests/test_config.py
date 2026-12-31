@@ -113,11 +113,11 @@ def test_reading_values_from_legacy_flat_config_file(
         assert session.config["plugins.parallel.backend"] == expected.value
         state = session.config.stash[PARALLEL_STATE]
         if value == ParallelBackend.CUSTOM and session.exit_code == ExitCode.FAILED:
-            assert state.parallel_backend in (expected, config_value)
+            assert state.backend in (expected, config_value)
         elif enabled:
-            assert state.parallel_backend == config_value
+            assert state.backend == config_value
         else:
-            assert state.parallel_backend == expected
+            assert state.backend == expected
 
 
 @pytest.mark.parametrize(
@@ -151,7 +151,6 @@ def test_reading_values_from_canonical_config_file(
     state = session.config.stash[PARALLEL_STATE]
     assert session.exit_code == ExitCode.OK
     assert state.experimental is enabled
-    assert state.backend == state.parallel_backend
     assert state.delay == 0.1
     if configuration_option == "n_workers":
         assert session.config["plugins.parallel.n_workers"] == value
@@ -162,12 +161,12 @@ def test_reading_values_from_canonical_config_file(
             expected_backend = "loky" if enabled else ParallelBackend.LOKY
         else:
             expected_backend = "none" if enabled else ParallelBackend.NONE
-        assert state.parallel_backend == expected_backend
+        assert state.backend == expected_backend
     else:
         expected_backend = ParallelBackend(value)
         assert session.config["plugins.parallel.backend"] == expected_backend.value
         assert session.config["parallel_backend"] == expected_backend.value
-        assert state.parallel_backend == (value if enabled else expected_backend)
+        assert state.backend == (value if enabled else expected_backend)
 
 
 def test_legacy_flat_plugin_keys_warn_deprecation(tmp_path, pytestconfig):
@@ -193,7 +192,7 @@ def test_legacy_flat_plugin_keys_warn_deprecation(tmp_path, pytestconfig):
     assert session.config["parallel_backend"] == ParallelBackend.THREADS.value
     state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == 2
-    assert state.parallel_backend == expected_backend
+    assert state.backend == expected_backend
     messages = [str(record.message) for record in records]
     assert any("plugins.parallel.n_workers" in message for message in messages)
     assert any("plugins.parallel.backend" in message for message in messages)
@@ -409,7 +408,7 @@ def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
         if pytestconfig.getoption("--experimental-execution")
         else ParallelBackend.THREADS
     )
-    assert state.parallel_backend == state.backend == expected
+    assert state.backend == expected
     assert state.delay == 0.1
     assert state.experimental is pytestconfig.getoption("--experimental-execution")
 
@@ -457,7 +456,7 @@ def test_configured_auto_preserved_while_state_has_effective_count(
     state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == 4
     assert state.experimental is experimental
-    assert state.parallel_backend == ("loky" if experimental else ParallelBackend.LOKY)
+    assert state.backend == ("loky" if experimental else ParallelBackend.LOKY)
 
 
 @pytest.mark.parametrize(
@@ -540,7 +539,6 @@ def test_parallel_state_effective_settings(
     assert session.exit_code == ExitCode.OK
     state = session.config.stash[PARALLEL_STATE]
     assert state.n_workers == expected_workers
-    assert state.parallel_backend == expected_backend
     assert state.backend == expected_backend
     assert state.experimental is expected_experimental
 
@@ -591,6 +589,7 @@ def test_config_validate_named_executors_without_runtime_registration(
     monkeypatch.setattr(type(registry), "reset", forbidden)
     monkeypatch.setattr("pytask_parallel.adapters.register_executors", forbidden)
     monkeypatch.setattr("pytask_parallel.transports.configure_transports", forbidden)
+    monkeypatch.setattr("pytask_parallel.config._effective_workers", forbidden)
     path = tmp_path / "pyproject.toml"
     path.write_text(
         textwrap.dedent(
@@ -600,6 +599,9 @@ def test_config_validate_named_executors_without_runtime_registration(
             [tool.pytask.executors.compute]
             type = "dask"
             address = "tcp://scheduler:8786"
+            [tool.pytask.executors.local]
+            type = "threads"
+            n_workers = "auto"
             """
         ),
         encoding="utf-8",
@@ -710,11 +712,11 @@ def test_config_validate_catches_invalid_parallel_combinations(
     [
         ParallelState(
             n_workers=2,
-            parallel_backend=ParallelBackend.THREADS,
+            backend=ParallelBackend.THREADS,
         ),
         ParallelState(
             n_workers=100,
-            parallel_backend="asyncio",
+            backend="asyncio",
             experimental=True,
         ),
     ],
@@ -725,7 +727,7 @@ def test_parallel_state_is_frozen_and_pickleable(state):
     for serializer in (pickle, cloudpickle):
         restored = serializer.loads(serializer.dumps(state))
         assert restored == state
-        assert restored.backend == state.parallel_backend
+        assert restored.backend == state.backend
 
 
 def test_executor_normalization_keeps_original_settings(tmp_path):

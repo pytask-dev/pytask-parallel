@@ -26,6 +26,42 @@ def test_interplay_between_debugging_and_parallel(tmp_path, pdb, n_workers, expe
     assert session.config["n_workers"] == expected
 
 
+@pytest.mark.parametrize(("pdb", "trace"), [(True, False), (False, True)])
+def test_debugging_with_isolated_backend_falls_back_to_sequential(
+    tmp_path, monkeypatch, pdb, trace
+):
+    (tmp_path / "task_example.py").write_text(
+        "def task_example(): pass\n", encoding="utf-8"
+    )
+    if trace:
+        monkeypatch.setattr("pdb.Pdb.cmdloop", lambda self: self.onecmd("continue"))
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        parallel_backend="isolated",
+        pdb=pdb,
+        trace=trace,
+    )
+    assert session.exit_code == ExitCode.OK
+    assert session.config["executor"] == "sequential"
+    assert not session.config.get("_named_executors")
+
+
+@pytest.mark.parametrize(("pdb", "trace"), [(True, False), (False, True)])
+def test_debugging_with_named_executor_still_fails(tmp_path, monkeypatch, pdb, trace):
+    if trace:
+        monkeypatch.setattr("pdb.Pdb.cmdloop", lambda self: self.onecmd("continue"))
+    session = build(
+        paths=tmp_path,
+        experimental={"execution-engine": True},
+        default_executor="iso",
+        executors={"iso": {"type": "isolated", "n_workers": 1}},
+        pdb=pdb,
+        trace=trace,
+    )
+    assert session.exit_code == ExitCode.CONFIGURATION_FAILED
+
+
 @pytest.mark.parametrize(
     ("configuration_option", "value", "exit_code"),
     [

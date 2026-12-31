@@ -8,6 +8,7 @@ import os
 import sys
 from dataclasses import asdict
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -16,12 +17,12 @@ from pytask_parallel.environments.types import digest_json
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
-    from pathlib import Path
 
     from pytask_parallel.environments.manager import PreparedRuntime
 
 
 _VERSION = 1
+_SNAPSHOT_TREE_PARENT_DEPTH = 3
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,106 @@ _lock = Lock()
 _active: WorkerBootstrap | None = None
 
 
+def _normalized_path(value: str | Path, base: Path) -> str:
+    path = Path(value)
+    if not path.is_absolute():
+        path = base / path
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.abspath(str(path)))  # noqa: PTH100 - lexical fallback
+    return os.path.normcase(str(resolved))
+
+
+def _under_root(key: str, roots: set[str]) -> bool:
+    path = Path(key)
+    for root in roots:
+        if key == root:
+            return True
+        try:
+            path.relative_to(root)
+        except ValueError:
+            continue
+        return True
+    return False
+
+
+def _removal_roots(  # noqa: C901
+    source_map: Mapping[str, str],
+    import_paths: Sequence[str],
+    base: Path,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return exact live roots, live source subtrees and protected snapshots."""
+    pairs: list[tuple[str, str]] = []
+    live_exact: set[str] = set()
+    protected: set[str] = set()
+    for original, mapped in source_map.items():
+        if not isinstance(original, str) or not isinstance(mapped, str):
+            continue
+        original_key = _normalized_path(original, base)
+        mapped_key = _normalized_path(mapped, base)
+        if original_key != mapped_key:
+            pairs.append((original_key, mapped_key))
+            live_exact.add(original_key)
+            protected.add(mapped_key)
+            mapped_path = Path(mapped_key)
+            if (
+                mapped_path.name == "tree"
+                and len(mapped_path.parents) >= _SNAPSHOT_TREE_PARENT_DEPTH
+                and mapped_path.parents[1].name == "sources"
+            ):
+                protected.add(os.path.normcase(str(mapped_path.parents[2])))
+    live_subtrees: set[str] = set()
+    for entry in import_paths:
+        key = _normalized_path(entry, base)
+        for original_key, mapped_key in pairs:
+            try:
+                relative = Path(key).relative_to(mapped_key)
+            except ValueError:
+                continue
+            if relative.parts:
+                live_subtrees.add(os.path.normcase(str(Path(original_key) / relative)))
+    for original_key in live_exact:
+        src = Path(original_key) / "src"
+        if src.is_dir():
+            live_subtrees.add(os.path.normcase(str(src.resolve())))
+    return live_exact, live_subtrees, protected
+
+
+def _is_live_entry(
+    key: str,
+    live_exact: set[str],
+    live_subtrees: set[str],
+    protected: set[str],
+) -> bool:
+    if key in live_exact:
+        return True
+    if _under_root(key, protected):
+        return False
+    return _under_root(key, live_subtrees)
+
+
+def _without_live_roots(
+    entries: Sequence[str],
+    removals: tuple[set[str], set[str], set[str]],
+    base: Path,
+) -> list[str]:
+    live_exact, live_subtrees, protected = removals
+    if not live_exact and not live_subtrees:
+        return list(entries)
+    filtered: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry or not Path(entry).is_absolute():
+            # Empty and relative entries would resolve inside the live project
+            # after the worker changes into its working directory.
+            continue
+        key = _normalized_path(entry, base)
+        if _is_live_entry(key, live_exact, live_subtrees, protected):
+            continue
+        filtered.append(entry)
+    return filtered
+
+
 def initialize_worker(bootstrap: WorkerBootstrap) -> None:
     """Bind an owned interpreter once. A different runtime needs a fresh process."""
     global _active  # noqa: PLW0603
@@ -118,13 +219,20 @@ def initialize_worker(bootstrap: WorkerBootstrap) -> None:
         if _active is not None:
             require_runtime(bootstrap.runtime_id)
             return
+        launch_cwd = Path.cwd()
+        removals = _removal_roots(
+            bootstrap.source_map, bootstrap.import_paths, launch_cwd
+        )
         os.chdir(bootstrap.working_directory)
+        filtered_imports = _without_live_roots(
+            bootstrap.import_paths, removals, launch_cwd
+        )
         if bootstrap.replace_paths:
-            sys.path[:] = bootstrap.import_paths
+            sys.path[:] = filtered_imports
         else:
-            # Python -m puts the live cwd ahead of inherited PYTHONPATH entries.
-            priority = dict.fromkeys(bootstrap.import_paths)
-            sys.path[:] = [*priority, *(p for p in sys.path if p not in priority)]
+            priority = dict.fromkeys(filtered_imports)
+            existing = _without_live_roots(sys.path, removals, launch_cwd)
+            sys.path[:] = [*priority, *(p for p in existing if p not in priority)]
         importlib.invalidate_caches()
         if bootstrap.source_map:
             os.environ["PYTASK_SOURCE_MAP"] = json.dumps(bootstrap.source_map)

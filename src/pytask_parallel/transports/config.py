@@ -74,7 +74,9 @@ def _mounts(root: Path, specs: object) -> tuple[tuple[Path, PurePath], ...]:
     return tuple(sorted(result.items(), key=lambda pair: -len(pair[0].parts)))
 
 
-def _resolve_transports(config: dict[str, Any]) -> dict[str, Transport]:
+def _resolve_transports(  # noqa: C901
+    config: dict[str, Any],
+) -> dict[str, Transport]:
     """Resolve named fallback references before provisioning any executors."""
     specs = config.get("transports", {})
     if not isinstance(specs, dict):
@@ -99,9 +101,12 @@ def _resolve_transports(config: dict[str, Any]) -> dict[str, Transport]:
             and spec.get("type") == "shared"
             and spec.keys() <= {"type", "mounts", "fallback"}
         ):
-            fallback = (
-                resolve(spec["fallback"], (*seen, name)) if "fallback" in spec else None
-            )
+            if "fallback" not in spec:
+                fallback = None
+            elif spec["fallback"] == "inline":
+                fallback = InlineTransport()
+            else:
+                fallback = resolve(spec["fallback"], (*seen, name))
             resolved[name] = SharedTransport(
                 _mounts(config["root"], spec.get("mounts")), fallback
             )
@@ -110,8 +115,9 @@ def _resolve_transports(config: dict[str, Any]) -> dict[str, Transport]:
             raise ValueError(msg)
         return resolved[name]
 
-    if "direct" in specs:
-        msg = "The transport name 'direct' is reserved."
+    reserved = next((name for name in ("direct", "inline") if name in specs), None)
+    if reserved is not None:
+        msg = f"The transport name {reserved!r} is reserved."
         raise ValueError(msg)
     for name in specs:
         resolve(name)
@@ -127,7 +133,7 @@ def configure_transports(config: dict[str, Any]) -> None:
                 msg = "Only Coiled and Dask executors support named transports."
                 raise ValueError(msg)
             name = spec["transport"]
-            if name == "direct":
+            if name in {"direct", "inline"}:
                 continue
             if not isinstance(name, str) or name not in resolved:
                 msg = f"Unknown transport {name!r}."

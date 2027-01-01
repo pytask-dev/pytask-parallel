@@ -241,7 +241,7 @@ def task_staged(source=Path("input.txt"), produces=Path("output.txt")):
         fields = dict(item.split("=", 1) for item in identity.split("|"))
         assert fields["os"] == "Linux"
         assert fields["exe"] == remote_python
-        assert fields["cwd"].startswith(remote_store + "/dask-ssh/workspaces/")
+        assert fields["cwd"] == f"{remote_store}/projects/{tmp_path.name}"
         assert fields["par"].startswith("/")
         assert (tmp_path / "output.txt").read_text(encoding="utf-8") == (
             input_text.upper()
@@ -289,7 +289,7 @@ def _ssh_command(
 
 
 @pytest.mark.skipif(bool(SKIP_REASON), reason=SKIP_REASON or "live SSH unavailable")
-def test_live_dask_ssh_nonshared_cache_replacement_and_cancellation(  # noqa: C901, PLR0915
+def test_live_dask_ssh_nonshared_persistent_workspace_and_cancellation(  # noqa: C901, PLR0915
     tmp_path: Path,
 ) -> None:
     assert LIVE_ENV is not None
@@ -377,7 +377,7 @@ def test_live_dask_ssh_nonshared_cache_replacement_and_cancellation(  # noqa: C9
             first_fields = first_output.read_text(encoding="utf-8").split("|")
             assert first_fields[0] == "Linux"
             assert first_fields[1] == remote_python
-            assert first_fields[2].startswith(remote_store + "/dask-ssh/workspaces/")
+            assert first_fields[2] == f"{remote_store}/projects/project"
             summary_first = executor1.backend.worker_backend.summary()
             assert summary_first["resolved_filesystem"] == "nonshared"
             assert any(
@@ -395,6 +395,11 @@ def test_live_dask_ssh_nonshared_cache_replacement_and_cancellation(  # noqa: C9
             pytask_unconfigure(session1)
 
         first_output.unlink()
+        persistent = _ssh_command(
+            env,
+            f"test -f {shlex.quote(remote_store + '/projects/project/helper.py')}",
+        )
+        assert persistent.returncode == 0
         second_output = root / "second.txt"
         session2, executor2 = make_executor()
         try:
@@ -407,7 +412,7 @@ def test_live_dask_ssh_nonshared_cache_replacement_and_cancellation(  # noqa: C9
             ).result(120)
             assert result.exc_info is None
             second_fields = second_output.read_text(encoding="utf-8").split("|")
-            assert second_fields[2].startswith(remote_store + "/dask-ssh/workspaces/")
+            assert second_fields[2] == first_fields[2]
             summary_second = executor2.backend.worker_backend.summary()
             assert any(
                 item["workspace_root"]

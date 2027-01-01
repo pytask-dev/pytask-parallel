@@ -15,6 +15,7 @@ from pytask import Session
 from pytask import TaskResult
 
 from pytask_parallel.environments.manager import RuntimeManager
+from pytask_parallel.environments.remote.protocol import resolve_remote_workspace
 from pytask_parallel.environments.remote.service import HostDescription
 from pytask_parallel.environments.remote.service import PreparationRequest
 from pytask_parallel.environments.remote.service import RemotePreparedRuntime
@@ -188,8 +189,11 @@ class FakePreparationHost:
         elif not configured.startswith("/"):
             configured = posixpath.join("/home/tester", configured)
         store_root = posixpath.normpath(self.store_override or configured)
-        workspace = (
-            f"{store_root}/{request.namespace}/workspaces/{request.run_id}/project"
+        workspace = resolve_remote_workspace(
+            store_root,
+            request.project_root,
+            request.remote_workspace,
+            "/home/tester",
         )
         provider = str(request.environment.get("provider", "uv"))
         name = str(request.environment.get("name", "project"))
@@ -205,7 +209,7 @@ class FakePreparationHost:
         else:
             env_root = f"{workspace}/.pytask/envs/{name}"
             launch_python = f"{env_root}/bin/python"
-        status = f"{store_root}/{request.namespace}/status/{request.run_id}"
+        status = f"{store_root}/runs/{request.run_id}/status"
         argv_prefix = (
             tuple(self.argv_prefix)
             if self.argv_prefix is not None
@@ -213,10 +217,7 @@ class FakePreparationHost:
         )
         wrapper: str | None = None
         if request.create_wrapper and len(argv_prefix) > 1:
-            wrapper = (
-                f"{store_root}/{request.namespace}/wrappers/"
-                f"{request.owner_id}/{request.run_id}/worker"
-            )
+            wrapper = f"{store_root}/runs/{request.run_id}/wrappers/worker"
         remote_python = wrapper or argv_prefix[0]
         environment = {"PYTHONPATH": workspace}
         if provider != "existing":
@@ -245,10 +246,8 @@ class FakePreparationHost:
             remote_store_root=store_root,
             cleanup_handle={
                 "store_root": store_root,
-                "namespace": request.namespace,
+                "workspace_root": workspace,
                 "run_id": request.run_id,
-                "owner_id": request.owner_id,
-                "build_id": self.build_id,
             },
         )
 

@@ -74,6 +74,7 @@ class PreparationRequest:
     local_image: Path | None = None
     timeout: float = 1800.0
     cancel: Event | None = None
+    remote_workspace: str | None = None
 
 
 @dataclass(frozen=True)
@@ -279,3 +280,89 @@ def _normalize_remote_store(value: str | None, home: str) -> str:
             remediation="Use an absolute POSIX path for remote_store.",
         )
     return normalized
+
+
+def _default_project_name(project_root: str | Path) -> str:
+    """Derive a safe deterministic project directory name from the project root."""
+    raw = Path(project_root).name
+    safe = "".join(
+        character if character.isalnum() or character in "._-" else "_"
+        for character in raw
+    )
+    return safe if safe not in {"", ".", ".."} else "project"
+
+
+def _normalize_remote_workspace(value: str, home: str) -> str:
+    text = value.replace("\\", "/")
+    if text == "~":
+        text = home
+    elif text.startswith("~/"):
+        text = posixpath.join(home, text[2:])
+    elif not text.startswith("/"):
+        text = posixpath.join(home, text)
+    if any(part == ".." for part in text.split("/")):
+        msg = f"Invalid remote workspace path {value!r}."
+        raise ProvisioningError(
+            _CODE_PATH,
+            msg,
+            phase="config",
+            remediation="Use an absolute POSIX path without '..' components.",
+        )
+    normalized = posixpath.normpath(text)
+    if (
+        not normalized.startswith("/")
+        or normalized.startswith("//")
+        or normalized == "/"
+        or "\x00" in normalized
+        or any(character in "\r\n" for character in normalized)
+    ):
+        msg = f"Invalid remote workspace path {value!r}."
+        raise ProvisioningError(
+            _CODE_PATH,
+            msg,
+            phase="config",
+            remediation="Use an absolute POSIX path for remote_workspace.",
+        )
+    return normalized
+
+
+def resolve_remote_workspace(
+    store_root: str,
+    project_root: str | Path,
+    remote_workspace: str | None,
+    home: str,
+) -> str:
+    """Return the persistent remote project workspace path for one build."""
+    if remote_workspace:
+        if not isinstance(remote_workspace, str):
+            msg = "Remote workspace path must be a string or null."
+            raise ProvisioningError(_CODE_PATH, msg, phase="config")
+        workspace = _normalize_remote_workspace(remote_workspace, home)
+    else:
+        workspace = posixpath.join(
+            store_root, "projects", _default_project_name(project_root)
+        )
+    if workspace == store_root or store_root.startswith(workspace.rstrip("/") + "/"):
+        msg = (
+            f"Remote workspace {workspace} must be a dedicated directory that does "
+            "not contain the remote store root."
+        )
+        raise ProvisioningError(
+            _CODE_PATH,
+            msg,
+            phase="config",
+            remediation="Choose a workspace path outside the remote store root.",
+        )
+    runs_root = posixpath.join(store_root, "runs")
+    if workspace == runs_root or workspace.startswith(runs_root + "/"):
+        msg = (
+            f"Remote workspace {workspace} must not be inside the remote runs "
+            "directory."
+        )
+        raise ProvisioningError(
+            _CODE_PATH,
+            msg,
+            phase="config",
+            remediation="Choose a workspace directory outside <remote_store>/runs.",
+        )
+    return workspace

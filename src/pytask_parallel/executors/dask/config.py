@@ -15,6 +15,7 @@ _DASK_SSH_DEPLOYMENT_FIELDS = frozenset(
         "worker_start_timeout",
         "filesystem",
         "remote_store",
+        "remote_workspace",
     }
 )
 

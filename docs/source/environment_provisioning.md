@@ -92,14 +92,14 @@ additional packages are installed by pytask.
    - the image provider copies a local `.sif` or pulls a remote image into a temporary
      build directory under the configured store.
 
-   Local and shared native environments persist in the project across builds and are
-   never removed by pytask cleanup. Nonshared remote workspaces, including their
-   environments, are build-local and removed with the workspace. A failed fresh
-   preparation removes the partial directory it created; pre-existing environments are
-   left for the package manager to reconcile on the next preparation. Locked commands
-   validate lock freshness and platform compatibility; failures are wrapped with the
-   tool output and redacted for credentials. A requested target must match the
-   preparation host (`PYTASK-ENV-120`).
+   Native uv/Pixi environments persist across builds: in the project directory for
+   local/shared builds and in the persistent remote project workspace for nonshared
+   builds. pytask cleanup never removes these environments; only per-build remote run
+   artifacts are removed. A failed fresh preparation removes the partial directory it
+   created; pre-existing environments are left for the package manager to reconcile on
+   the next preparation. Locked commands validate lock freshness and platform
+   compatibility; failures are wrapped with the tool output and redacted for
+   credentials. A requested target must match the preparation host (`PYTASK-ENV-120`).
 
 1. **Activation** produces offline launch data:
 
@@ -201,21 +201,27 @@ python -m pytask_parallel._remote prepare -
 ```
 
 The sync action first reads one JSON header with the private remote store root,
-namespace, build id and owner id, followed by a framed sequence of project directories,
+workspace root and build run id, followed by a framed sequence of project directories,
 files and safe relative symlinks. Internal `.git`, `.pytask`, `.pixi`, `.venv`,
-`__pycache__` and tool-cache directories are skipped. The helper writes the copy
-directly to a private per-build workspace `workspaces/<run_id>/project` under the remote
-store. No archive, manifest, content digest, source snapshot cache or reuse state is
-created.
+`__pycache__` and tool-cache entries are skipped by the stream and protected from
+deletion. The helper acquires an exclusive workspace lock, clears stale source entries
+and mirrors the project into the persistent workspace. The default workspace is
+`<remote_store>/projects/<project-directory-name>`; the Dask SSH deployment option
+`remote_workspace` selects an explicit POSIX path. No archive, manifest, content digest,
+source snapshot cache or reuse state is created.
 
 The prepare action runs the normal local implementation on the target host:
-`RuntimeManager`, providers (`uv`, `pixi`, `image`, `existing`), the original synced
-workspace, activation planning, source maps, private status directories and wrapper
-scripts. Native uv and Pixi environments live in the synced project's `.pytask/envs` or
-`.pixi` directories for the build. Its response returns runtime metadata, activation
-data, the source map, status and env-file paths and a cleanup handle. Each remote host
-is synchronized and prepared independently; environments are not cached across remote
-builds.
+`RuntimeManager`, providers (`uv`, `pixi`, `image`, `existing`), the persistent synced
+workspace, activation planning, source maps, private per-run status directories and
+wrapper scripts. Native uv and Pixi environments live in the workspace's `.pytask/envs`
+or `.pixi` directories and are reused across builds by the native package managers. Its
+response returns runtime metadata, activation data, the source map, status and env-file
+paths and a cleanup handle under `<remote_store>/runs/<run_id>`. Each remote host is
+synchronized and prepared independently; each host keeps its own persistent workspace
+and native environments across builds. A concurrent build targeting an occupied
+workspace fails immediately with `PYTASK-REMOTE-204`; no leases, reference counting or
+garbage collection are used, and environment cleanup is the user/package manager's
+responsibility.
 
 `PreparationHost` is deliberately small:
 
@@ -247,27 +253,29 @@ a structured error with redacted command/output details.
 
 By default a nonshared host derives a per-user remote store at `~/.pytask/store`;
 configure an absolute or home-relative path with the environment table's `remote_store`
-option or the executor's `remote_store`. A failed sync or preparation removes its
-partial workspace, status directory, wrapper and temporary image build directory.
-Helpers create activation environment files with mode `0600` and remove them together
-with status directories, per-build workspaces, temporary image build directories and
-per-build wrappers on cleanup.
+option or the executor's `remote_store`. Configure an explicit remote project workspace
+with the Dask SSH deployment option `remote_workspace`, or use the deterministic default
+`<remote_store>/projects/<project-directory-name>`. A failed sync or preparation
+releases the workspace lock and removes its partial per-run artifacts while preserving
+the persistent workspace and its environments. Helpers create activation environment
+files with mode `0600` and remove the whole `<remote_store>/runs/<run_id>` directory
+(status, activation env file, wrappers and temporary image build store) on cleanup.
 
 At activation time the helper runs `build_activation` locally and returns the same
 package/executable launch information and source roots that shared preparation uses.
 `source_map` maps coordinator-style original roots (including Windows and macOS paths)
 to the POSIX remote workspace using the pure helpers in `environments.source_map`.
-Workers use the synced remote project copy as their working directory. A multi-token
-launch prefix such as `apptainer exec ... python` or `pixi run ...` is materialized by
-the helper as a POSIX wrapper under the remote namespace; the coordinator receives only
-its path.
+Workers use the persistent synced remote project workspace as their working directory. A
+multi-token launch prefix such as `apptainer exec ... python` or `pixi run ...` is
+materialized by the helper as a POSIX wrapper under
+`<remote_store>/runs/<run_id>/wrappers`; the coordinator receives only its path.
 
 The helper receives the user's `worker_options.env` values, merges them with the
 activation environment and writes the resulting payload, including that host's
 activation `PATH` prefixes, to a private `activation-env` file. Dask cluster options
 contain only structural bootstrap, path-prefix, status-dir and env-file-path variables,
 never the activation/user environment values; workers load their own host's env file, so
-per-build environment paths stay host-local.
+host-local environment paths stay host-local.
 
 ### Remote diagnostics
 
@@ -282,6 +290,7 @@ stops the build rather than repeating the failure for every task.
 | `PYTASK-REMOTE-201` | Remote helper missing, version mismatch, invalid response or bad action |
 | `PYTASK-REMOTE-202` | Unexpected helper exception or malformed helper request                 |
 | `PYTASK-REMOTE-203` | Project/image stream, workspace write or remote file operation failed   |
+| `PYTASK-REMOTE-204` | Remote workspace is already locked by another build                     |
 | `PYTASK-REMOTE-206` | Invalid remote path, store root or cleanup component                    |
 
 Helper-side provider errors retain their `PYTASK-ENV-*` and `PYTASK-STORE-*` codes.
@@ -299,8 +308,13 @@ and source-mapping state.
   runtime on the helper host.
 - Hosts serving one executor must have a homogeneous target platform and consistent
   remote store/activation paths. Use separate executors for heterogeneous platforms.
-- Nonshared remote workspaces, native environments and image build directories are
-  per-build and removed on cleanup; no remote source or environment cache is kept.
+- Nonshared remote project workspaces and their native uv/Pixi environments persist
+  across builds; cleanup removes only per-run artifacts under
+  `<remote_store>/runs/<run_id>` (status, activation env file, wrappers and temporary
+  image build store). Concurrent builds for the same workspace fail immediately on the
+  exclusive workspace lock; stale locks after an abrupt process kill are removed
+  manually. No source snapshot, archive, content hash, environment cache or garbage
+  collector is kept.
 - `filesystem = "shared"` assumes identically mounted absolute project and store paths
   and keeps coordinator-side preparation; `filesystem = "nonshared"`/`auto` use the
   helper protocol. `auto` selects shared only when the helper targets match the local

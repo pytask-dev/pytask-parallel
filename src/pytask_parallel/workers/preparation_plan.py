@@ -237,7 +237,7 @@ def worker_signature(
 ) -> tuple[Any, ...]:
     """Compare host-independent runtime contracts across worker hosts.
 
-    Per-build environment directories and activation paths are host-local, so
+    Host-local environment directories and activation paths are normalized, so
     normalize occurrences of the host's environment root before comparing.
     """
     root = runtime.environment_root

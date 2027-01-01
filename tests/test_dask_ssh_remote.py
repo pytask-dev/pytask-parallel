@@ -56,6 +56,7 @@ def _create_ssh_executor(  # noqa: PLR0913
     environment: str | None = None,
     filesystem: Any = None,
     remote_store: Any = None,
+    remote_workspace: Any = None,
     worker_start_timeout: float = 60.0,
 ) -> Any:
     deployment: dict[str, Any] = {
@@ -72,6 +73,8 @@ def _create_ssh_executor(  # noqa: PLR0913
         deployment["filesystem"] = filesystem
     if remote_store is not None:
         deployment["remote_store"] = remote_store
+    if remote_workspace is not None:
+        deployment["remote_workspace"] = remote_workspace
     return create_dask_executor(
         session,
         worker=worker,
@@ -108,6 +111,24 @@ def test_remote_options_validate_filesystem_remote_store_and_transport(tmp_path)
             hosts=["s", "w"],
             filesystem="nonshared",
             remote_store=cast("Any", 123),
+            remote_python=sys.executable,
+        )
+    with pytest.raises(ValueError, match="remote_workspace"):
+        _create_ssh_executor(
+            session,
+            worker=TaskWorker(),
+            hosts=["s", "w"],
+            filesystem="shared",
+            remote_workspace="/srv/projects/research",
+            remote_python=sys.executable,
+        )
+    with pytest.raises(ValueError, match="remote_workspace"):
+        _create_ssh_executor(
+            session,
+            worker=TaskWorker(),
+            hosts=["s", "w"],
+            filesystem="nonshared",
+            remote_workspace=cast("Any", 123),
             remote_python=sys.executable,
         )
     with pytest.raises(ProvisioningError, match="transport='direct'"):
@@ -185,12 +206,13 @@ def test_nonshared_preparation_builds_activation_and_cleans_up(
         assert request.remote_store == "/scratch/store"
         assert request.user_env == {"USER_TOKEN": "secret-user-value"}
         assert request.create_wrapper is True
+        assert request.remote_workspace is None
         assert request.project_root == tmp_path / "project"
         kwargs = install.calls[0]
         env = kwargs["worker_options"]["env"]
-        assert env["PYTASK_DASK_STATUS"].startswith("/scratch/store/dask-ssh/status/")
+        assert env["PYTASK_DASK_STATUS"].startswith("/scratch/store/runs/")
         assert env[ENV_FILE_ENV].endswith("/activation-env")
-        workspace = f"/scratch/store/dask-ssh/workspaces/{request.run_id}/project"
+        workspace = "/scratch/store/projects/project"
         env_root = f"{workspace}/.pytask/envs/project"
         assert env[PATH_PREFIXES_ENV] == f"{env_root}/bin"
         assert "USER_TOKEN" not in json.dumps(kwargs, default=str)
@@ -386,6 +408,7 @@ def test_nonshared_wrapper_for_multitoken_activation(
         environment="project",
         filesystem="nonshared",
         remote_store="/store",
+        remote_workspace="/srv/projects/research",
     )
     try:
         result = executor.submit(TaskWithoutPath(name="t", function=lambda: 1)).result(
@@ -394,8 +417,12 @@ def test_nonshared_wrapper_for_multitoken_activation(
         assert getattr(result, "exc_info", None) is None
         kwargs = install.calls[0]
         remote_python = shlex.split(kwargs["remote_python"])[0]
-        assert remote_python.startswith("/store/dask-ssh/wrappers/")
+        assert remote_python.startswith("/store/runs/")
+        assert remote_python.endswith("/wrappers/worker")
         assert hosts["worker"].prepare_requests[0].create_wrapper is True
+        assert hosts["worker"].prepare_requests[0].remote_workspace == (
+            "/srv/projects/research"
+        )
     finally:
         executor.shutdown(())
         pytask_unconfigure(session)

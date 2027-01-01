@@ -134,11 +134,12 @@ starts a distributed SSHCluster and Nanny workers lazily, optionally activates a
 provisioned environment, and installs a worker preload that initializes the runtime
 before task decoding. The default `filesystem = "shared"` mode preserves shared-storage
 preparation and direct transport; `filesystem = "nonshared"` or `"auto"` uses a
-high-level remote preparation helper over SSH that streams a direct per-build project
-copy and runs the normal local environment implementation on Linux workers (including
-from macOS/Windows coordinators), maps traceback sources, and defaults to staged task
-transport. Dask Nanny workers keep their process alive across tasks and run each task
-through the base `TaskWorker.run` contract. See
+high-level remote preparation helper over SSH that mirrors the project over a direct
+stream into a persistent remote workspace and runs the normal local environment
+implementation on Linux workers (including from macOS/Windows coordinators), reusing
+native uv/Pixi environments across builds, mapping traceback sources, and defaulting to
+staged task transport. Dask Nanny workers keep their process alive across tasks and run
+each task through the base `TaskWorker.run` contract. See
 [Dask SSH clusters](dask.md#ssh-clusters-with-shared-storage-experimental) for
 configuration, helper requirements, `remote_python`, transports and diagnostics.
 

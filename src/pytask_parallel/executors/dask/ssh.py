@@ -389,20 +389,29 @@ def validate_filesystem(value: object) -> str:
     return value
 
 
-def validate_remote_store(value: object) -> str | None:
-    """Validate an optional remote store root for nonshared SSH hosts."""
+def _validate_remote_path_option(value: object, label: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        msg = "Dask SSH remote_store must be a nonempty path string or null."
+        msg = f"Dask SSH {label} must be a nonempty path string or null."
         raise ValueError(msg)
     if any(
         ord(character) < _MIN_PRINTABLE or ord(character) == _CONTROL_DELETE
         for character in value
     ):
-        msg = "Dask SSH remote_store must not contain control characters."
+        msg = f"Dask SSH {label} must not contain control characters."
         raise ValueError(msg)
     return value
+
+
+def validate_remote_store(value: object) -> str | None:
+    """Validate an optional remote store root for nonshared SSH hosts."""
+    return _validate_remote_path_option(value, "remote_store")
+
+
+def validate_remote_workspace(value: object) -> str | None:
+    """Validate an optional explicit remote project workspace path."""
+    return _validate_remote_path_option(value, "remote_workspace")
 
 
 def _validate_positive_float(value: object, label: str) -> float:
@@ -915,6 +924,7 @@ class DaskSSHDeployment:
         worker_start_timeout: float = _DEFAULT_WORKER_START_TIMEOUT,
         filesystem: str = "shared",
         remote_store: str | None = None,
+        remote_workspace: str | None = None,
         existing_runtime: RuntimeHandle | None = None,
         direct_transport_explicit: bool = False,
     ) -> None:
@@ -932,6 +942,7 @@ class DaskSSHDeployment:
         self.worker_start_timeout = worker_start_timeout
         self.filesystem = filesystem
         self.remote_store = remote_store
+        self.remote_workspace = remote_workspace
         self.existing_runtime = existing_runtime
         self.direct_transport_explicit = direct_transport_explicit
         self.prepared: PreparedRuntime | None = None
@@ -979,6 +990,7 @@ class DaskSSHDeployment:
             "connect_option_keys": option_keys,
             "remote_python": self.resolved_remote_python,
             "remote_store": self.remote_store,
+            "remote_workspace": self.remote_workspace,
             "remote_store_root": self._remote_store_root,
             "prepared_hosts": self._passed_prepared_hosts,
             "source_map": dict(bootstrap.source_map) if bootstrap is not None else {},
@@ -1130,8 +1142,12 @@ class DaskSSHDeployment:
             if runtime_handle is not None
             else None
         )
-        if self.remote_store is not None or environment_remote_store is not None:
-            # An explicit remote store is only used by the nonshared path.
+        if (
+            self.remote_store is not None
+            or self.remote_workspace is not None
+            or environment_remote_store is not None
+        ):
+            # Explicit remote store/workspace options are only used by nonshared.
             return "nonshared"
         if runtime_handle is None:
             msg = (
@@ -1324,6 +1340,7 @@ class DaskSSHDeployment:
                     remote_python=self.remote_python,
                     remote_store=self.remote_store,
                     owner_id=self._wrapper_owner,
+                    remote_workspace=self.remote_workspace,
                     user_env=(
                         self.worker_options.get("env")
                         if isinstance(self.worker_options.get("env"), Mapping)

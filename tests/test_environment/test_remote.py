@@ -20,10 +20,10 @@ import pytest
 from pytask_parallel.environments.remote import helper as remote_helper
 from pytask_parallel.environments.remote import service as remote_module
 from pytask_parallel.environments.remote.protocol import PreparationRequest
+from pytask_parallel.environments.remote.protocol import resolve_remote_workspace
 from pytask_parallel.environments.remote.protocol import serialize_environment_spec
 from pytask_parallel.environments.remote.service import SSHConfig
 from pytask_parallel.environments.remote.service import SSHPreparationHost
-from pytask_parallel.environments.remote.workspace import workspace_path
 from pytask_parallel.environments.remote.workspace import write_workspace_stream
 from pytask_parallel.environments.types import EnvironmentSpec
 
@@ -72,7 +72,7 @@ def _run_sync_stream(raw: bytes) -> tuple[int, dict[str, Any]]:
 def _sync_project(project: Path, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     metadata = {
         key: payload[key]
-        for key in ("protocol_version", "store_root", "namespace", "run_id", "owner_id")
+        for key in ("protocol_version", "store_root", "workspace_root", "run_id")
     }
     stream = io.BytesIO()
     write_workspace_stream(project, metadata, stream)
@@ -90,11 +90,13 @@ def _make_request(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
         store=Path(".pytask/store"),
         source_roots=("task.py",),
     )
+    store_root = tmp_path / "remote-store"
     payload = {
         "protocol_version": 1,
         "host_id": "test-host",
         "project_root": str(project),
-        "store_root": str(tmp_path / "remote-store"),
+        "store_root": str(store_root),
+        "workspace_root": str(store_root / "projects" / "project"),
         "environment": serialize_environment_spec(spec),
         "namespace": "dask-ssh",
         "run_id": "run-1",
@@ -107,6 +109,8 @@ def _make_request(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
 
 def test_remote_helper_direct_sync_prepare_and_cleanup(tmp_path):  # noqa: PLR0915
     project, payload = _make_request(tmp_path)
+    store_root = Path(payload["store_root"])
+    workspace_root = Path(payload["workspace_root"])
     (project / "src").mkdir()
     (project / "src" / "mod.py").write_text("VALUE = 2\n", encoding="utf-8")
     (project / "empty").mkdir()
@@ -118,18 +122,18 @@ def test_remote_helper_direct_sync_prepare_and_cleanup(tmp_path):  # noqa: PLR09
     code, response = _sync_project(project, payload)
     assert code == 0, response
     assert response["ok"] is True
-    workspace_root = Path(response["result"]["workspace_root"])
-    assert workspace_root == workspace_path(
-        Path(payload["store_root"]), "dask-ssh", "run-1"
-    )
+    assert workspace_root == store_root / "projects" / "project"
+    assert Path(response["result"]["workspace_root"]) == workspace_root
     assert workspace_root.is_dir()
     assert (workspace_root / "task.py").read_text(encoding="utf-8") == "VALUE = 1\n"
     assert (workspace_root / "src" / "mod.py").read_text(encoding="utf-8") == (
         "VALUE = 2\n"
     )
     assert (workspace_root / "empty").is_dir()
-    for skipped in (".git", ".pytask", ".pixi", ".venv", "__pycache__"):
+    for skipped in (".git", ".pixi", ".venv", "__pycache__"):
         assert not (workspace_root / skipped).exists()
+    assert (workspace_root / ".pytask" / "workspace.lock").is_file()
+    assert not (workspace_root / ".pytask" / "ignored.txt").exists()
 
     code, response = _run_helper("prepare", payload)
     assert code == 0, response
@@ -146,17 +150,8 @@ def test_remote_helper_direct_sync_prepare_and_cleanup(tmp_path):  # noqa: PLR09
     )
     assert env_payload["USER_TOKEN"] == "secret-value"
     assert str(workspace_root) in env_payload["PYTHONPATH"]
-
-    # Re-synchronizing replaces the workspace with current project contents.
-    (project / "task.py").write_text("UPDATED\n", encoding="utf-8")
-    code, response = _sync_project(project, payload)
-    assert code == 0, response
-    assert (workspace_root / "task.py").read_text(encoding="utf-8") == "UPDATED\n"
-    code, response = _run_helper("prepare", payload)
-    assert code == 0, response
-    result = response["result"]
-
     status_dir = Path(result["status_dir"])
+    assert status_dir == store_root / "runs" / "run-1" / "status"
     (status_dir / "worker.json").write_text(
         json.dumps({"ok": False, "message": "failed"}), encoding="utf-8"
     )
@@ -165,24 +160,69 @@ def test_remote_helper_direct_sync_prepare_and_cleanup(tmp_path):  # noqa: PLR09
     assert code == 0
     assert status_response["result"]["records"] == [{"ok": False, "message": "failed"}]
 
-    other_wrapper = (
-        Path(result["remote_store_root"])
-        / "dask-ssh"
-        / "wrappers"
-        / "owner-2"
-        / "worker"
-    )
-    other_wrapper.parent.mkdir(parents=True)
-    other_wrapper.write_text("#!/bin/sh\n", encoding="utf-8")
+    # Persistent internal directories survive cleanup and later mirror syncs.
+    env_marker = workspace_root / ".pytask" / "envs" / "keep.txt"
+    env_marker.parent.mkdir(parents=True)
+    env_marker.write_text("keep", encoding="utf-8")
+    pixi_marker = workspace_root / ".pixi" / "envs" / "keep.txt"
+    pixi_marker.parent.mkdir(parents=True)
+    pixi_marker.write_text("keep", encoding="utf-8")
+    other_run = store_root / "runs" / "other-run" / "status"
+    other_run.mkdir(parents=True)
     code, cleanup_response = _run_helper("cleanup", handle)
     assert code == 0, cleanup_response
     assert cleanup_response["ok"] is True
     assert not status_dir.exists()
-    assert not workspace_root.parent.exists()
-    assert not (
-        Path(result["remote_store_root"]) / "dask-ssh" / "wrappers" / "owner-1"
-    ).exists()
-    assert other_wrapper.is_file()
+    assert not (store_root / "runs" / "run-1").exists()
+    assert workspace_root.is_dir()
+    assert env_marker.read_text(encoding="utf-8") == "keep"
+    assert pixi_marker.read_text(encoding="utf-8") == "keep"
+    assert other_run.is_dir()
+    assert not (workspace_root / ".pytask" / "workspace.lock").exists()
+
+    # A later build reuses the same workspace and deletes stale source files.
+    (project / "stale.py").write_text("stale\n", encoding="utf-8")
+    (project / "task.py").write_text("UPDATED\n", encoding="utf-8")
+    payload2 = {**payload, "run_id": "run-2"}
+    code, response = _sync_project(project, payload2)
+    assert code == 0, response
+    assert (workspace_root / "task.py").read_text(encoding="utf-8") == "UPDATED\n"
+    assert (workspace_root / "stale.py").exists()
+    code, response = _run_helper(
+        "cleanup",
+        {
+            "protocol_version": 1,
+            "store_root": str(store_root),
+            "workspace_root": str(workspace_root),
+            "run_id": "run-2",
+        },
+    )
+    assert code == 0
+    (project / "stale.py").unlink()
+    (project / "added.py").write_text("added\n", encoding="utf-8")
+    payload3 = {**payload, "run_id": "run-3"}
+    code, response = _sync_project(project, payload3)
+    assert code == 0, response
+    assert not (workspace_root / "stale.py").exists()
+    assert (workspace_root / "added.py").read_text(encoding="utf-8") == "added\n"
+    assert env_marker.read_text(encoding="utf-8") == "keep"
+    assert pixi_marker.read_text(encoding="utf-8") == "keep"
+    # A second build cannot use the same workspace while run-3 holds the lock.
+    busy_payload = {**payload, "run_id": "run-4"}
+    code, busy_response = _sync_project(project, busy_payload)
+    assert code == 1
+    assert busy_response["error"]["code"] == "PYTASK-REMOTE-204"
+    code, response = _run_helper(
+        "cleanup",
+        {
+            "protocol_version": 1,
+            "store_root": str(store_root),
+            "workspace_root": str(workspace_root),
+            "run_id": "run-3",
+        },
+    )
+    assert code == 0
+    assert env_marker.read_text(encoding="utf-8") == "keep"
 
 
 def test_remote_helper_sync_preserves_relative_symlinks(tmp_path):
@@ -207,7 +247,7 @@ def test_remote_helper_sync_rejects_unsafe_streams(tmp_path):
     project, payload = _make_request(tmp_path)
     metadata = {
         key: payload[key]
-        for key in ("protocol_version", "store_root", "namespace", "run_id", "owner_id")
+        for key in ("protocol_version", "store_root", "workspace_root", "run_id")
     }
     header = json.dumps(metadata, sort_keys=True).encode("utf-8") + b"\n"
     cases = (
@@ -247,10 +287,9 @@ def test_remote_helper_sync_rejects_unsafe_streams(tmp_path):
         assert code == 1, response
         assert response["ok"] is False
         assert response["error"]["code"] == expected_code
-        run_dir = workspace_path(
-            Path(payload["store_root"]), "dask-ssh", "run-1"
-        ).parent
-        assert not run_dir.exists()
+        workspace_root = Path(payload["workspace_root"])
+        assert not (workspace_root / ".pytask" / "workspace.lock").exists()
+        assert not (Path(payload["store_root"]) / "runs" / "run-1").exists()
 
     # Direct workspace creation also rejects a missing synchronization.
     code, response = _run_helper("prepare", payload)
@@ -288,7 +327,7 @@ def test_remote_helper_image_wrapper_and_cleanup(tmp_path):
     wrapper = Path(result["wrapper_path"])
     assert wrapper.is_file()
     assert wrapper.name == "worker"
-    assert wrapper.parent.name == "run-1"
+    assert wrapper.parent.name == "wrappers"
     content = wrapper.read_text(encoding="utf-8")
     assert content.startswith("#!/bin/sh\n")
     assert "apptainer exec" in content
@@ -304,7 +343,13 @@ def test_remote_helper_image_wrapper_and_cleanup(tmp_path):
         assert wrapper.stat().st_mode & 0o777 == 0o700
     assert "build_id" not in result["cleanup_handle"]
     workspace_root = Path(result["workspace_root"])
-    builds_dir = workspace_root.parent / "runtime-store" / "builds"
+    builds_dir = (
+        Path(result["cleanup_handle"]["store_root"])
+        / "runs"
+        / "run-1"
+        / "store"
+        / "builds"
+    )
     build_dirs = list(builds_dir.iterdir())
     assert len(build_dirs) == 1
     assert build_dirs[0].is_dir()
@@ -314,7 +359,7 @@ def test_remote_helper_image_wrapper_and_cleanup(tmp_path):
     assert code == 0, cleanup_response
     assert not wrapper.exists()
     assert not wrapper.parents[1].exists()
-    assert not workspace_root.parent.exists()
+    assert workspace_root.is_dir()
     assert not builds_dir.exists()
 
 
@@ -362,21 +407,16 @@ def _fake_prepare_result(
     payload: dict[str, Any], *, wrapper: bool = False
 ) -> dict[str, Any]:
     store_root = payload["store_root"]
-    workspace = (
-        f"{store_root}/{payload['namespace']}/workspaces/{payload['run_id']}/project"
-    )
+    workspace = payload.get("workspace_root", f"{store_root}/projects/project")
     provider = payload["environment"]["provider"]
     environment_root = (
         workspace
         if provider == "existing"
         else f"{workspace}/.pytask/envs/{payload['environment']['name']}"
     )
-    status = f"{store_root}/{payload['namespace']}/status/{payload['run_id']}"
+    status = f"{store_root}/runs/{payload['run_id']}/status"
     wrapper_path = (
-        f"{store_root}/{payload['namespace']}/wrappers/"
-        f"{payload['owner_id']}/{payload['run_id']}/worker"
-        if wrapper
-        else None
+        f"{store_root}/runs/{payload['run_id']}/wrappers/worker" if wrapper else None
     )
     return {
         "environment_key": "env-key",
@@ -399,10 +439,8 @@ def _fake_prepare_result(
         "remote_store_root": store_root,
         "cleanup_handle": {
             "store_root": store_root,
-            "namespace": payload["namespace"],
+            "workspace_root": workspace,
             "run_id": payload["run_id"],
-            "owner_id": payload["owner_id"],
-            "build_id": "env-key",
         },
     }
 
@@ -495,20 +533,21 @@ def test_ssh_preparation_host_transport_protocol_and_cleanup(  # noqa: C901, PLR
     )
     runtime = host.prepare(request)
     assert runtime.host_id == host.host_id
-    assert runtime.workspace_root == (
-        "/home/tester/.pytask/store/dask-ssh/workspaces/run-1/project"
-    )
+    assert runtime.workspace_root == ("/home/tester/.pytask/store/projects/project")
     assert sync_inputs
     sync_stream = sync_inputs[0]
     first_line, _, remainder = sync_stream.partition(b"\n")
     metadata = json.loads(first_line.decode("utf-8"))
     assert metadata["store_root"] == "/home/tester/.pytask/store"
-    assert metadata["namespace"] == "dask-ssh"
+    assert metadata["workspace_root"] == "/home/tester/.pytask/store/projects/project"
     assert metadata["run_id"] == "run-1"
     assert b'"path":"task.py"' in remainder
     assert b"VALUE = 1" in remainder
     sent_payload = prepare_payloads[0]
     assert sent_payload["store_root"] == "/home/tester/.pytask/store"
+    assert sent_payload["workspace_root"] == (
+        "/home/tester/.pytask/store/projects/project"
+    )
     assert "archive_path" not in sent_payload
     assert "manifest_path" not in sent_payload
     assert "workspace_digest" not in sent_payload
@@ -525,6 +564,9 @@ def test_ssh_preparation_host_transport_protocol_and_cleanup(  # noqa: C901, PLR
     assert any(" -m pytask_parallel._remote cleanup -" in c[1] for c in calls)
     assert any("rm -rf --" in c[1] for c in calls)
     assert cleanup_payload["store_root"] == "/home/tester/.pytask/store"
+    assert cleanup_payload["workspace_root"] == (
+        "/home/tester/.pytask/store/projects/project"
+    )
     sync_index = next(index for index, call in enumerate(calls) if " sync -" in call[1])
     prepare_index = next(
         index for index, call in enumerate(calls) if " prepare -" in call[1]
@@ -1009,11 +1051,11 @@ def test_remote_helper_failed_prepare_removes_owned_artifacts(tmp_path, monkeypa
     with pytest.raises(remote_helper.ProvisioningError) as exc_info:
         remote_helper.prepare_remote(request)
     assert exc_info.value.code == "PYTASK-DASK-SSH-005"
-    assert not (store_root / "dask-ssh" / "status" / payload["run_id"]).exists()
-    assert not (store_root / "dask-ssh" / "wrappers" / payload["owner_id"]).exists()
-    assert not (store_root / "dask-ssh" / "workspaces" / payload["run_id"]).exists()
-    builds = store_root / "builds"
-    assert not builds.exists() or not list(builds.iterdir())
+    assert not (store_root / "runs" / payload["run_id"]).exists()
+    workspace_root = Path(payload["workspace_root"])
+    assert workspace_root.is_dir()
+    assert (workspace_root / "task.py").is_file()
+    assert not (workspace_root / ".pytask" / "workspace.lock").exists()
 
 
 def test_cleanup_remote_unlinks_symlink_without_following(tmp_path):
@@ -1022,9 +1064,9 @@ def test_cleanup_remote_unlinks_symlink_without_following(tmp_path):
     outside.mkdir()
     sentinel = outside / "sentinel"
     sentinel.write_text("keep", encoding="utf-8")
-    status_root = store_root / "dask-ssh" / "status"
-    status_root.mkdir(parents=True)
-    link = status_root / "run-1"
+    run_dir = store_root / "runs" / "run-1"
+    run_dir.parent.mkdir(parents=True)
+    link = run_dir
     try:
         link.symlink_to(outside, target_is_directory=True)
     except OSError:
@@ -1033,9 +1075,8 @@ def test_cleanup_remote_unlinks_symlink_without_following(tmp_path):
         {
             "protocol_version": 1,
             "store_root": str(store_root),
-            "namespace": "dask-ssh",
+            "workspace_root": str(store_root / "projects" / "project"),
             "run_id": "run-1",
-            "owner_id": "owner-1",
         }
     )
     assert not link.exists()
@@ -1047,7 +1088,7 @@ def test_cleanup_remote_unlinks_symlink_without_following(tmp_path):
 
 def test_cleanup_remote_surfaces_removal_failure(tmp_path, monkeypatch):
     store_root = tmp_path / "store"
-    (store_root / "dask-ssh" / "status" / "run-1").mkdir(parents=True)
+    (store_root / "runs" / "run-1" / "status").mkdir(parents=True)
 
     def fail_remove(path):
         msg = f"cannot remove {path}"
@@ -1059,9 +1100,8 @@ def test_cleanup_remote_surfaces_removal_failure(tmp_path, monkeypatch):
             {
                 "protocol_version": 1,
                 "store_root": str(store_root),
-                "namespace": "dask-ssh",
+                "workspace_root": str(store_root / "projects" / "project"),
                 "run_id": "run-1",
-                "owner_id": "owner-1",
             }
         )
     assert exc_info.value.code == "PYTASK-REMOTE-203"
@@ -1227,7 +1267,7 @@ def test_runtime_from_result_rejects_malformed_fields(tmp_path):
     case["cleanup_handle"]["run_id"] = None
     cases.append(case)
     case = copy.deepcopy(base)
-    case["cleanup_handle"]["build_id"] = 123
+    case["cleanup_handle"]["workspace_root"] = "/"
     cases.append(case)
     case = copy.deepcopy(base)
     case["path_prefixes"] = "/env/bin"
@@ -1263,6 +1303,67 @@ def test_runtime_from_result_rejects_malformed_fields(tmp_path):
         with pytest.raises(remote_module.ProvisioningError) as exc_info:
             remote_module._runtime_from_result(data, "ssh://test")
         assert exc_info.value.code in {"PYTASK-REMOTE-201", "PYTASK-REMOTE-206"}
+
+
+def test_resolve_remote_workspace_default_explicit_and_validation():
+    store = "/home/tester/.pytask/store"
+    assert (
+        resolve_remote_workspace(store, "/home/tester/research", None, "/home/tester")
+        == f"{store}/projects/research"
+    )
+    assert (
+        resolve_remote_workspace(
+            store, "/home/tester/My Project!", None, "/home/tester"
+        )
+        == f"{store}/projects/My_Project_"
+    )
+    assert (
+        resolve_remote_workspace(
+            store, "/home/tester/research", "~/projects/research", "/home/tester"
+        )
+        == "/home/tester/projects/research"
+    )
+    assert (
+        resolve_remote_workspace(
+            store, "/home/tester/research", "/srv/projects/research", "/home/tester"
+        )
+        == "/srv/projects/research"
+    )
+    bad_values = (
+        "/",
+        "//server/share",
+        "../escape",
+        "~/..",
+        store,
+        f"{store}/runs",
+        f"{store}/runs/run-1/project",
+    )
+    for value in bad_values:
+        with pytest.raises(remote_module.ProvisioningError) as exc_info:
+            resolve_remote_workspace(
+                store, "/home/tester/research", value, "/home/tester"
+            )
+        assert exc_info.value.code == "PYTASK-REMOTE-206"
+
+
+def test_remote_helper_explicit_workspace_is_persistent(tmp_path):
+    project, payload = _make_request(tmp_path)
+    explicit = tmp_path / "explicit" / "research"
+    payload["workspace_root"] = str(explicit)
+    code, response = _sync_project(project, payload)
+    assert code == 0, response
+    assert (explicit / "task.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    handle = {
+        "protocol_version": 1,
+        "store_root": payload["store_root"],
+        "workspace_root": str(explicit),
+        "run_id": payload["run_id"],
+    }
+    code, response = _run_helper("cleanup", handle)
+    assert code == 0, response
+    assert (explicit / "task.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert not (explicit / ".pytask" / "workspace.lock").exists()
+    assert not (Path(payload["store_root"]) / "runs" / "run-1").exists()
 
 
 def test_remote_store_rejects_filesystem_root(tmp_path):

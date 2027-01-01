@@ -26,15 +26,17 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   `filesystem = "nonshared"` and `"auto"` for remote platform probing, SSH-side provider
   preparation, direct project synchronization, remote source maps, staged task transport
   and macOS/Windows-to-Linux worker hosts, with separate preparation/execution host
-  roles, per-build wrapper ownership, redacted activation diagnostics and symlink-safe
-  remote ancestors.
+  roles, per-run wrapper/status ownership, redacted activation diagnostics and
+  symlink-safe remote ancestors.
 - Add a high-level remote preparation helper protocol
   (`python -m pytask_parallel._remote`) invoked over SSH, reusing the normal local
   environment and activation implementation on nonshared Linux hosts. The coordinator
-  streams a direct per-build project copy and receives prepared runtime, activation,
-  source-map, private env-file and wrapper data plus structured cleanup/status handles,
-  enabling macOS/Windows coordinators to run managed environments on Linux SSH workers
-  without exposing a remote filesystem abstraction.
+  mirrors the project over a direct stream into a persistent remote project workspace
+  (with protected native uv/Pixi environments reused across builds) and receives
+  prepared runtime, activation, source-map, private env-file and wrapper data plus
+  structured per-run cleanup/status handles, enabling macOS/Windows coordinators to run
+  managed environments on Linux SSH workers without exposing a remote filesystem
+  abstraction.
 
 ## 0.6.0 - 2026-12-26
 

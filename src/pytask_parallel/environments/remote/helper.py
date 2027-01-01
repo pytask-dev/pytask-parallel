@@ -19,8 +19,8 @@ from pytask_parallel.environments.manager import RuntimeManager
 from pytask_parallel.environments.remote.service import REMOTE_PROTOCOL_VERSION
 from pytask_parallel.environments.remote.service import _validate_component
 from pytask_parallel.environments.remote.service import deserialize_environment_spec
+from pytask_parallel.environments.remote.workspace import clear_workspace_sources
 from pytask_parallel.environments.remote.workspace import receive_workspace
-from pytask_parallel.environments.remote.workspace import workspace_path
 from pytask_parallel.environments.store import LocalDirectoryStore
 from pytask_parallel.environments.store import is_link_like
 from pytask_parallel.environments.store import remove_tree
@@ -33,6 +33,9 @@ _STATUS_ENV = "PYTASK_DASK_STATUS"
 _ENV_FILE_ENV = "PYTASK_DASK_ENV_FILE"
 _RESERVED_ENV = {_BOOTSTRAP_ENV, _PATH_PREFIXES_ENV, _STATUS_ENV, _ENV_FILE_ENV}
 _WORKER_ENV_FILE_NAME = "activation-env"
+_LOCK_DIRECTORY = ".pytask"
+_LOCK_FILE = "workspace.lock"
+_CODE_BUSY = "PYTASK-REMOTE-204"
 
 
 def describe() -> dict[str, Any]:
@@ -104,11 +107,7 @@ def _validate_store_ancestors(store_root: Path) -> None:
     for candidate in (store_root, *store_root.parents):
         if candidate == candidate.parent:
             continue
-        try:
-            is_link = candidate.is_symlink()
-        except OSError:
-            continue
-        if is_link:
+        if is_link_like(candidate):
             msg = f"Remote store path {candidate} traverses a symlink."
             msg_0 = "PYTASK-REMOTE-206"
             raise ProvisioningError(
@@ -139,13 +138,182 @@ def _validate_remote_store_root(store_root: Path) -> None:
         ) from error
 
 
-def _cleanup_fields(payload: Mapping[str, Any]) -> tuple[Path, str, str, str]:
+def _workspace_root(payload: Mapping[str, Any]) -> Path:
+    raw = payload.get("workspace_root")
+    if not isinstance(raw, str) or not raw:
+        msg = "Remote workspace_root is missing."
+        msg_0 = "PYTASK-REMOTE-206"
+        raise ProvisioningError(msg_0, msg, phase="config")
+    if os.name == "nt" and Path(raw).is_absolute():
+        path = Path(raw)
+        if (
+            path == path.parent
+            or ".." in path.parts
+            or "\x00" in raw
+            or "\n" in raw
+            or "\r" in raw
+        ):
+            msg = f"Invalid remote workspace root {raw!r}."
+            msg_0 = "PYTASK-REMOTE-206"
+            raise ProvisioningError(msg_0, msg, phase="config")
+        _validate_store_ancestors(path)
+        return path
+    normalized = posixpath.normpath(raw)
+    if (
+        not normalized.startswith("/")
+        or normalized.startswith("//")
+        or normalized == "/"
+        or "\x00" in normalized
+        or "\n" in normalized
+        or "\r" in normalized
+        or ".." in Path(raw).parts
+    ):
+        msg = f"Invalid remote workspace root {raw!r}."
+        msg_0 = "PYTASK-REMOTE-206"
+        raise ProvisioningError(msg_0, msg, phase="config")
+    root = Path(normalized)
+    _validate_store_ancestors(root)
+    return root
+
+
+def _cleanup_fields(
+    payload: Mapping[str, Any],
+) -> tuple[Path, str, Path]:
     store_root = _store_root(payload)
     _validate_remote_store_root(store_root)
-    namespace = _validate_component(payload.get("namespace"), "namespace")
     run_id = _validate_component(payload.get("run_id"), "run id")
-    owner_id = _validate_component(payload.get("owner_id"), "owner id")
-    return store_root, namespace, run_id, owner_id
+    workspace_root = _workspace_root(payload)
+    return store_root, run_id, workspace_root
+
+
+def _ensure_store_root(store_root: Path) -> None:
+    _validate_store_ancestors(store_root)
+    if is_link_like(store_root):
+        msg = f"Remote store root {store_root} is a symlink."
+        msg_0 = "PYTASK-REMOTE-206"
+        raise ProvisioningError(msg_0, msg, phase="store")
+    if store_root.exists():
+        if not store_root.is_dir():
+            msg = f"Remote store root {store_root} is not a directory."
+            msg_0 = "PYTASK-REMOTE-206"
+            raise ProvisioningError(msg_0, msg, phase="store")
+    else:
+        try:
+            store_root.mkdir(mode=0o700, parents=True)
+        except OSError as error:
+            msg = f"Could not create remote store root {store_root}."
+            msg_0 = "PYTASK-REMOTE-203"
+            raise ProvisioningError(
+                msg_0, msg, phase="store", details=str(error)
+            ) from error
+    _validate_remote_store_root(store_root)
+
+
+def _ensure_workspace_dir(workspace_root: Path) -> None:
+    if is_link_like(workspace_root):
+        msg = f"Remote workspace {workspace_root} is a symlink."
+        msg_0 = "PYTASK-REMOTE-206"
+        raise ProvisioningError(msg_0, msg, phase="sync")
+    if workspace_root.exists():
+        if not workspace_root.is_dir():
+            msg = f"Remote workspace {workspace_root} is not a directory."
+            msg_0 = "PYTASK-REMOTE-206"
+            raise ProvisioningError(msg_0, msg, phase="sync")
+    else:
+        try:
+            workspace_root.mkdir(mode=0o700, parents=True)
+        except OSError as error:
+            msg = f"Could not create remote workspace {workspace_root}."
+            msg_0 = "PYTASK-REMOTE-203"
+            raise ProvisioningError(
+                msg_0, msg, phase="sync", details=str(error)
+            ) from error
+    with contextlib.suppress(OSError):
+        workspace_root.chmod(0o700)
+
+
+def _lock_path(workspace_root: Path) -> Path:
+    lock_dir = workspace_root / _LOCK_DIRECTORY
+    if is_link_like(lock_dir):
+        msg = f"Remote workspace lock directory {lock_dir} is a symlink."
+        msg_0 = "PYTASK-REMOTE-206"
+        raise ProvisioningError(msg_0, msg, phase="sync")
+    if lock_dir.exists():
+        if not lock_dir.is_dir():
+            msg = f"Remote workspace lock path {lock_dir} is not a directory."
+            msg_0 = "PYTASK-REMOTE-206"
+            raise ProvisioningError(msg_0, msg, phase="sync")
+    else:
+        try:
+            lock_dir.mkdir(mode=0o700)
+        except OSError as error:
+            msg = f"Could not create remote workspace lock directory {lock_dir}."
+            msg_0 = "PYTASK-REMOTE-203"
+            raise ProvisioningError(
+                msg_0, msg, phase="sync", details=str(error)
+            ) from error
+    return lock_dir / _LOCK_FILE
+
+
+def _acquire_workspace_lock(workspace_root: Path, run_id: str) -> None:
+    lock_path = _lock_path(workspace_root)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except FileExistsError as error:
+        msg = f"Remote workspace {workspace_root} is already in use by another build."
+        raise ProvisioningError(
+            _CODE_BUSY,
+            msg,
+            phase="sync",
+            remediation=(
+                "Wait for the other build to finish, remove a stale workspace lock, "
+                "or configure a distinct remote_workspace."
+            ),
+        ) from error
+    except OSError as error:
+        msg = f"Could not lock remote workspace {workspace_root}."
+        msg_0 = "PYTASK-REMOTE-203"
+        raise ProvisioningError(msg_0, msg, phase="sync", details=str(error)) from error
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            _fchmod(stream, 0o600)
+            stream.write(run_id)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
+        msg = f"Could not record remote workspace lock {lock_path}."
+        msg_0 = "PYTASK-REMOTE-203"
+        raise ProvisioningError(msg_0, msg, phase="sync", details=str(error)) from error
+
+
+def _release_workspace_lock(workspace_root: Path, run_id: str) -> None:
+    lock_path = workspace_root / _LOCK_DIRECTORY / _LOCK_FILE
+    if is_link_like(lock_path) or not lock_path.is_file():
+        return
+    try:
+        owner = lock_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    if owner == run_id:
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
+
+
+def _workspace_synced_for(workspace_root: Path, run_id: str) -> bool:
+    lock_path = workspace_root / _LOCK_DIRECTORY / _LOCK_FILE
+    if is_link_like(lock_path) or not lock_path.is_file():
+        return False
+    try:
+        return lock_path.read_text(encoding="utf-8").strip() == run_id
+    except OSError:
+        return False
+
+
+def _run_root(store_root: Path, run_id: str) -> Path:
+    return store_root / "runs" / run_id
 
 
 def _ensure_private_dir(path: Path, store_root: Path) -> None:
@@ -255,26 +423,25 @@ def _merged_worker_env(
 def prepare_remote(  # noqa: C901, PLR0915
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Prepare workspace and environment on this host and return runtime data."""
+    """Prepare the persistent workspace and environment on this host."""
     _validate_protocol(payload)
     store_root_value = payload.get("store_root")
     if not isinstance(store_root_value, str) or not store_root_value:
         msg = "Remote preparation is missing store_root."
         msg_0 = "PYTASK-REMOTE-206"
         raise ProvisioningError(msg_0, msg, phase="config")
-    if Path(store_root_value).is_symlink():
+    if is_link_like(Path(store_root_value)):
         msg = f"Remote store root {store_root_value} is a symlink."
         msg_0 = "PYTASK-REMOTE-206"
         raise ProvisioningError(msg_0, msg, phase="store")
     store_root = _store_root(payload)
+    workspace_root = _workspace_root(payload)
+    run_id = _validate_component(payload.get("run_id"), "run id")
     project_root = payload.get("project_root", "")
     if not isinstance(project_root, str):
         msg = "Remote preparation project_root must be a string."
         msg_0 = "PYTASK-REMOTE-206"
         raise ProvisioningError(msg_0, msg, phase="config")
-    namespace = _validate_component(payload.get("namespace"), "namespace")
-    run_id = _validate_component(payload.get("run_id"), "run id")
-    owner_id = _validate_component(payload.get("owner_id"), "owner id")
     environment_data = payload.get("environment")
     if not isinstance(environment_data, Mapping):
         msg = "Remote preparation is missing the environment specification."
@@ -286,11 +453,16 @@ def prepare_remote(  # noqa: C901, PLR0915
         msg_0 = "PYTASK-REMOTE-206"
         raise ProvisioningError(msg_0, msg, phase="config")
 
-    store = LocalDirectoryStore(store_root)
-    store.ensure()
-    workspace_root = workspace_path(store_root, namespace, run_id)
-    if is_link_like(workspace_root) or not workspace_root.is_dir():
-        msg = f"Remote workspace {workspace_root} has not been synchronized."
+    _ensure_store_root(store_root)
+    if (
+        is_link_like(workspace_root)
+        or not workspace_root.is_dir()
+        or not _workspace_synced_for(workspace_root, run_id)
+    ):
+        msg = (
+            f"Remote workspace {workspace_root} has not been synchronized for "
+            "this build."
+        )
         msg_0 = "PYTASK-REMOTE-206"
         raise ProvisioningError(
             msg_0,
@@ -299,7 +471,9 @@ def prepare_remote(  # noqa: C901, PLR0915
             remediation="Prepare the host through SSHPreparationHost.",
         )
     target = local_target_platform()
-    runtime_store = workspace_root.parent / "runtime-store"
+    run_root = _run_root(store_root, run_id)
+    status_dir = run_root / "status"
+    runtime_store = run_root / "store"
     spec = deserialize_environment_spec(environment_data)
     spec = replace(
         spec,
@@ -312,7 +486,6 @@ def prepare_remote(  # noqa: C901, PLR0915
     manager = RuntimeManager()
     created_paths: list[Path] = []
     try:
-        status_dir = store_root / namespace / "status" / run_id
         _ensure_private_dir(status_dir, store_root)
         created_paths.append(status_dir)
         prepared_env = manager.ensure_environment(spec, target, workspace)
@@ -353,10 +526,10 @@ def prepare_remote(  # noqa: C901, PLR0915
         wrapper_path: str | None = None
         if create_wrapper and len(argv_prefix) > 1:
             content = _wrapper_content(argv_prefix, path_prefixes)
-            wrapper_owner_dir = store_root / namespace / "wrappers" / owner_id
-            wrapper = wrapper_owner_dir / run_id / "worker"
-            _ensure_private_dir(wrapper.parent, store_root)
-            created_paths.append(wrapper_owner_dir)
+            wrapper_dir = run_root / "wrappers"
+            wrapper = wrapper_dir / "worker"
+            _ensure_private_dir(wrapper_dir, store_root)
+            created_paths.append(wrapper_dir)
             try:
                 fd = os.open(
                     wrapper,
@@ -382,9 +555,8 @@ def prepare_remote(  # noqa: C901, PLR0915
 
         cleanup_handle = {
             "store_root": str(store_root),
-            "namespace": namespace,
+            "workspace_root": str(workspace_root),
             "run_id": run_id,
-            "owner_id": owner_id,
         }
         result = {
             "environment_key": prepared_env.key,
@@ -412,7 +584,8 @@ def prepare_remote(  # noqa: C901, PLR0915
             with contextlib.suppress(Exception):
                 _remove_owned_path(path, store_root)
         with contextlib.suppress(Exception):
-            _remove_owned_path(workspace_root.parent, store_root)
+            _remove_owned_path(run_root, store_root)
+        _release_workspace_lock(workspace_root, run_id)
         raise
     manager.close(cleanup=False)
     return result
@@ -456,73 +629,52 @@ def sync_remote(
     payload: Mapping[str, Any],
     stream: Any,  # noqa: ANN401 - binary stream from stdin
 ) -> dict[str, Any]:
-    """Materialize a directly streamed project tree in this host's store."""
+    """Mirror the streamed project into the persistent remote workspace."""
     _validate_protocol(payload)
     store_root_value = payload.get("store_root")
     if not isinstance(store_root_value, str) or not store_root_value:
         msg = "Remote workspace synchronization is missing store_root."
         msg_0 = "PYTASK-REMOTE-206"
         raise ProvisioningError(msg_0, msg, phase="config")
-    if Path(store_root_value).is_symlink():
+    if is_link_like(Path(store_root_value)):
         msg = f"Remote store root {store_root_value} is a symlink."
         msg_0 = "PYTASK-REMOTE-206"
         raise ProvisioningError(msg_0, msg, phase="store")
     store_root = _store_root(payload)
-    namespace = _validate_component(payload.get("namespace"), "namespace")
     run_id = _validate_component(payload.get("run_id"), "run id")
-    _validate_component(payload.get("owner_id"), "owner id")
-    store = LocalDirectoryStore(store_root)
-    store.ensure()
-    workspace_root = workspace_path(store_root, namespace, run_id)
-    run_dir = workspace_root.parent
-    if is_link_like(workspace_root) or workspace_root.exists():
-        _remove_owned_path(workspace_root, store_root)
-    if is_link_like(run_dir) or run_dir.exists():
-        _remove_owned_path(run_dir, store_root)
-    _ensure_private_dir(workspace_root, store_root)
+    workspace_root = _workspace_root(payload)
+    _ensure_store_root(store_root)
+    _ensure_workspace_dir(workspace_root)
+    _acquire_workspace_lock(workspace_root, run_id)
     try:
+        clear_workspace_sources(workspace_root)
         receive_workspace(workspace_root, stream)
     except BaseException:
-        with contextlib.suppress(Exception):
-            _remove_owned_path(run_dir, store_root)
+        _release_workspace_lock(workspace_root, run_id)
         raise
     return {"workspace_root": str(workspace_root)}
 
 
 def cleanup_remote(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Remove helper-owned build, status and wrapper directories for one build."""
+    """Remove one build's ephemeral run artifacts and release its workspace lock."""
     _validate_protocol(payload)
-    store_root, namespace, run_id, owner_id = _cleanup_fields(payload)
-    build_id = payload.get("build_id")
-    if build_id is not None:
-        build_id = _validate_component(build_id, "build id")
-    status_dir = store_root / namespace / "status" / run_id
-    wrappers_dir = store_root / namespace / "wrappers" / owner_id
-    workspace_run_dir = workspace_path(store_root, namespace, run_id).parent
-    _remove_owned_path(status_dir, store_root)
-    _remove_owned_path(wrappers_dir, store_root)
-    _remove_owned_path(workspace_run_dir, store_root)
-    directories = [
-        status_dir.parent,
-        wrappers_dir.parent,
-        workspace_run_dir.parent,
-        store_root / namespace,
-    ]
-    if isinstance(build_id, str) and build_id:
-        builds_dir = store_root / "builds"
-        _remove_owned_path(builds_dir / build_id, store_root)
-        directories.append(builds_dir)
-    for directory in directories:
+    store_root, run_id, workspace_root = _cleanup_fields(payload)
+    run_root = _run_root(store_root, run_id)
+    _remove_owned_path(run_root, store_root)
+    for directory in (run_root, store_root / "runs"):
         with contextlib.suppress(OSError):
             directory.rmdir()
+    _release_workspace_lock(workspace_root, run_id)
     return {"cleaned": True}
 
 
 def status_remote(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Read helper-owned worker status JSON records for one build."""
     _validate_protocol(payload)
-    store_root, namespace, run_id, _owner_id = _cleanup_fields(payload)
-    status_dir = store_root / namespace / "status" / run_id
+    store_root = _store_root(payload)
+    run_id = _validate_component(payload.get("run_id"), "run id")
+    _workspace_root(payload)
+    status_dir = _run_root(store_root, run_id) / "status"
     records: list[dict[str, Any]] = []
     current = store_root
     if is_link_like(current):

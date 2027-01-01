@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.store import remove_tree
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
 _CODE_UPLOAD = "PYTASK-REMOTE-203"
 _CODE_PATH = "PYTASK-REMOTE-206"
 _CHUNK_SIZE = 1024 * 1024
-_SKIP_DIRECTORIES = frozenset(
+PROTECTED_WORKSPACE_ENTRIES = frozenset(
     {
         ".git",
         ".mypy_cache",
@@ -31,11 +32,6 @@ _SKIP_DIRECTORIES = frozenset(
         "__pycache__",
     }
 )
-
-
-def workspace_path(store_root: Path, namespace: str, run_id: str) -> Path:
-    """Return the private per-build project copy under a remote store."""
-    return Path(store_root) / namespace / "workspaces" / run_id / "project"
 
 
 def _error(
@@ -121,7 +117,7 @@ def write_workspace_stream(  # noqa: C901, PLR0915
     metadata: Mapping[str, Any],
     output: BinaryIO,
 ) -> None:
-    """Stream one project tree directly to a remote helper without an archive."""
+    """Stream one project tree directly to a persistent remote workspace."""
     root = Path(project_root)
     if not root.is_dir():
         msg = f"Project root {root} is not a directory."
@@ -143,7 +139,7 @@ def write_workspace_stream(  # noqa: C901, PLR0915
                 child = Path(entry.path)
                 parts = (*relative, entry.name)
                 relative_text = "/".join(parts)
-                if entry.name in _SKIP_DIRECTORIES:
+                if entry.name in PROTECTED_WORKSPACE_ENTRIES:
                     continue
                 if entry.is_symlink():
                     target = str(child.readlink())
@@ -244,11 +240,33 @@ def _ensure_parent(root: Path, parent: Path) -> None:
             current.chmod(0o700)
 
 
+def clear_workspace_sources(workspace_root: Path) -> None:
+    """Remove stale source entries while protecting persistent internal dirs."""
+    root = Path(workspace_root)
+    if root.is_symlink() or not root.is_dir():
+        msg = f"Remote workspace directory {root} is missing or unsafe."
+        raise _error(_CODE_PATH, msg)
+    try:
+        entries = sorted(os.scandir(root), key=lambda entry: entry.name)
+    except OSError as error:
+        msg = f"Could not read remote workspace {root}."
+        raise _error(_CODE_UPLOAD, msg, details=str(error)) from error
+    for entry in entries:
+        if entry.name in PROTECTED_WORKSPACE_ENTRIES:
+            continue
+        child = Path(entry.path)
+        try:
+            remove_tree(child)
+        except OSError as error:
+            msg = f"Could not remove stale remote workspace entry {child}."
+            raise _error(_CODE_UPLOAD, msg, details=str(error)) from error
+
+
 def receive_workspace(  # noqa: C901, PLR0912, PLR0915
     workspace_root: Path,
     stream: BinaryIO,
 ) -> None:
-    """Validate and write a direct workspace stream below an empty directory."""
+    """Validate and write a direct workspace stream below a workspace root."""
     root = Path(workspace_root)
     if root.is_symlink() or not root.is_dir():
         msg = f"Remote workspace directory {root} is missing or unsafe."
@@ -260,6 +278,9 @@ def receive_workspace(  # noqa: C901, PLR0912, PLR0915
             if kind == "end":
                 return
             parts = _safe_relative_path(header.get("path"))
+            if parts[0] in PROTECTED_WORKSPACE_ENTRIES:
+                msg = f"Remote workspace entry {header.get('path')!r} is protected."
+                raise _error(_CODE_PATH, msg)
             destination = root.joinpath(*parts)
             _ensure_parent(root, destination.parent)
             if destination.exists() or destination.is_symlink():

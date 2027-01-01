@@ -63,6 +63,7 @@ class WorkerPreparer:
         remote_python: str | list[str] | None,
         remote_store: str | None,
         owner_id: str,
+        remote_workspace: str | None = None,
         user_env: Mapping[str, str] | None = None,
         activate_code: str = "PYTASK-DASK-SSH-005",
         remote_code: str = "PYTASK-DASK-SSH-007",
@@ -75,6 +76,7 @@ class WorkerPreparer:
         self.existing_runtime = existing_runtime
         self.remote_python = remote_python
         self.remote_store = remote_store
+        self.remote_workspace = remote_workspace
         self.owner_id = owner_id
         self.user_env = dict(user_env or {})
         self.activate_code = activate_code
@@ -103,7 +105,7 @@ class WorkerPreparer:
         return (self.project_root / ".pytask" / "store").resolve()
 
     def cleanup(self) -> None:
-        """Remove all per-build wrappers and remote status directories."""
+        """Remove all per-run wrappers and remote status directories."""
         while self.local_wrappers:
             remove_shared_wrapper(self.local_wrappers.pop())
         while self._cleanup_targets:
@@ -341,6 +343,7 @@ class WorkerPreparer:
                 owner_id=self.owner_id,
                 user_env=self.user_env,
                 remote_store=self.remote_store or env.remote_store,
+                remote_workspace=self.remote_workspace,
                 create_wrapper=self.remote_python is None,
                 local_image=local_image,
                 timeout=1800.0,

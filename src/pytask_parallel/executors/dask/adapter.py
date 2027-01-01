@@ -30,6 +30,7 @@ from pytask_parallel.executors.dask.ssh import validate_filesystem
 from pytask_parallel.executors.dask.ssh import validate_hosts
 from pytask_parallel.executors.dask.ssh import validate_remote_python
 from pytask_parallel.executors.dask.ssh import validate_remote_store
+from pytask_parallel.executors.dask.ssh import validate_remote_workspace
 from pytask_parallel.executors.dask.ssh import validate_scheduler_options
 from pytask_parallel.executors.dask.ssh import validate_transport
 from pytask_parallel.executors.dask.ssh import validate_worker_class
@@ -114,7 +115,7 @@ def create_dask_executor(  # noqa: C901, PLR0913
     return orchestrated(session, backend, n_workers if local else None, transport)
 
 
-def _create_ssh_deployment(  # noqa: C901, PLR0913
+def _create_ssh_deployment(  # noqa: C901, PLR0913, PLR0915
     session: Session,
     worker: TaskWorker,
     *,
@@ -129,6 +130,7 @@ def _create_ssh_deployment(  # noqa: C901, PLR0913
     environment: str | None = None,
     filesystem: str | None = None,
     remote_store: str | None = None,
+    remote_workspace: str | None = None,
     worker_start_timeout: float = 60.0,
 ) -> tuple[DaskBackend, int, str]:
     """Validate an SSH deployment and wrap it in the shared Dask backend."""
@@ -142,8 +144,12 @@ def _create_ssh_deployment(  # noqa: C901, PLR0913
     total_workers, _, per_host = split_worker_count(n_workers, len(validated_hosts) - 1)
     validated_filesystem = validate_filesystem(filesystem)
     validated_remote_store = validate_remote_store(remote_store)
+    validated_remote_workspace = validate_remote_workspace(remote_workspace)
     if validated_filesystem == "shared" and validated_remote_store is not None:
         msg = "Dask SSH remote_store requires filesystem='nonshared' or 'auto'."
+        raise ValueError(msg)
+    if validated_filesystem == "shared" and validated_remote_workspace is not None:
+        msg = "Dask SSH remote_workspace requires filesystem='nonshared' or 'auto'."
         raise ValueError(msg)
     if validated_filesystem in {"nonshared", "auto"}:
         for index, hostname in enumerate(validated_hosts):
@@ -233,6 +239,7 @@ def _create_ssh_deployment(  # noqa: C901, PLR0913
         runtime=runtime,
         filesystem=validated_filesystem,
         remote_store=validated_remote_store,
+        remote_workspace=validated_remote_workspace,
         existing_runtime=existing_runtime,
         direct_transport_explicit=direct_transport_explicit,
         worker_start_timeout=validated_timeout,

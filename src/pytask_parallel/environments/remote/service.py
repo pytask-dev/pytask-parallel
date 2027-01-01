@@ -38,6 +38,7 @@ from pytask_parallel.environments.remote.protocol import _error_to_dict  # noqa:
 from pytask_parallel.environments.remote.protocol import _normalize_remote_store
 from pytask_parallel.environments.remote.protocol import _validate_component
 from pytask_parallel.environments.remote.protocol import deserialize_environment_spec
+from pytask_parallel.environments.remote.protocol import resolve_remote_workspace
 from pytask_parallel.environments.remote.protocol import serialize_environment_spec
 from pytask_parallel.environments.remote.workspace import write_workspace_stream
 from pytask_parallel.environments.runner import redact_text
@@ -306,13 +307,13 @@ class SSHPreparationHost:
         self,
         request: PreparationRequest,
         store_root: str,
+        workspace_root: str,
     ) -> dict[str, Any]:
         metadata = {
             "protocol_version": REMOTE_PROTOCOL_VERSION,
             "store_root": store_root,
-            "namespace": request.namespace,
+            "workspace_root": workspace_root,
             "run_id": request.run_id,
-            "owner_id": request.owner_id,
         }
         command = self._helper_command("sync")
         try:
@@ -461,19 +462,24 @@ class SSHPreparationHost:
         """Synchronize the project and run remote preparation."""
         description = self.describe()
         store_root = _normalize_remote_store(request.remote_store, description.home)
+        workspace_root = resolve_remote_workspace(
+            store_root,
+            request.project_root,
+            request.remote_workspace,
+            description.home,
+        )
         cleanup_payload = {
             "protocol_version": REMOTE_PROTOCOL_VERSION,
             "store_root": store_root,
-            "namespace": request.namespace,
+            "workspace_root": workspace_root,
             "run_id": request.run_id,
-            "owner_id": request.owner_id,
         }
         cancel = request.cancel
         temp_dir: str | None = None
         try:
             try:
                 temp_dir = self._create_temp_dir(cancel)
-                self._sync_workspace(request, store_root)
+                self._sync_workspace(request, store_root, workspace_root)
                 environment = dict(request.environment)
                 if request.local_image is not None:
                     remote_image = posixpath.join(temp_dir, "image.sif")
@@ -484,10 +490,9 @@ class SSHPreparationHost:
                     "host_id": self.host_id,
                     "project_root": str(request.project_root),
                     "store_root": store_root,
+                    "workspace_root": workspace_root,
                     "environment": environment,
-                    "namespace": request.namespace,
                     "run_id": request.run_id,
-                    "owner_id": request.owner_id,
                     "user_env": {
                         str(key): str(value) for key, value in request.user_env.items()
                     },
@@ -553,18 +558,18 @@ class SSHPreparationHost:
         return bool(result.get("shared"))
 
 
-def _validated_cleanup_store_root(value: object) -> str:
+def _validated_cleanup_path(value: object, label: str) -> str:
     if (
         not isinstance(value, str)
         or not value
         or any(character in "\x00\r\n" for character in value)
     ):
-        msg = "Remote cleanup handle has an invalid store_root."
+        msg = f"Remote cleanup handle has an invalid {label}."
         raise ValueError(msg)
     if os.name == "nt" and Path(value).is_absolute():
         path = Path(value)
         if path == path.parent or ".." in path.parts:
-            msg = "Remote cleanup handle has an invalid store_root."
+            msg = f"Remote cleanup handle has an invalid {label}."
             raise ValueError(msg)
         return value
     normalized = posixpath.normpath(value)
@@ -574,7 +579,7 @@ def _validated_cleanup_store_root(value: object) -> str:
         or normalized == "/"
         or ".." in Path(value).parts
     ):
-        msg = "Remote cleanup handle has an invalid store_root."
+        msg = f"Remote cleanup handle has an invalid {label}."
         raise ValueError(msg)
     return value
 
@@ -641,9 +646,8 @@ def _runtime_from_result(
             raise TypeError(msg)  # noqa: TRY301
         missing_fields = {
             "store_root",
-            "namespace",
+            "workspace_root",
             "run_id",
-            "owner_id",
         } - set(raw_handle)
         if missing_fields:
             msg = (
@@ -652,14 +656,16 @@ def _runtime_from_result(
                 + "."
             )
             raise ValueError(msg)  # noqa: TRY301
-        store_root_value = _validated_cleanup_store_root(raw_handle["store_root"])
+        store_root_value = _validated_cleanup_path(
+            raw_handle["store_root"], "store_root"
+        )
+        workspace_root_value = _validated_cleanup_path(
+            raw_handle["workspace_root"], "workspace_root"
+        )
         cleanup_handle = {
             "store_root": store_root_value,
-            **{
-                key: _validate_component(value, f"cleanup {key}")
-                for key, value in raw_handle.items()
-                if key != "store_root"
-            },
+            "workspace_root": workspace_root_value,
+            "run_id": _validate_component(raw_handle["run_id"], "cleanup run_id"),
         }
         raw_wrapper = data.get("wrapper_path")
         if raw_wrapper is not None and not isinstance(raw_wrapper, str):

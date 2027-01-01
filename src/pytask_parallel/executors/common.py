@@ -92,11 +92,14 @@ def orchestrated(
     """Build an orchestrated executor for the selected transport."""
     resolved = None
     if transport != "direct":
-        resolved = (
-            InlineTransport()
-            if transport is None
-            else session.config["_transports"][transport]
-        )
+        if transport in (None, "inline"):
+            resolved = InlineTransport()
+        else:
+            transports = session.config.get("_transports", {})
+            if not isinstance(transports, dict) or transport not in transports:
+                msg = f"Unknown transport {transport!r}."
+                raise ValueError(msg)
+            resolved = transports[transport]
     return Executor(
         OrchestratedBackend(
             backend, remote_runner(session), session.config["root"], resolved

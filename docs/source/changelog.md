@@ -18,6 +18,11 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   `pixi run --as-is --executable`. ({issue}`246`)
 - Add shared worker bootstrap, runtime identity validation, a process entry point and
   staged-invocation helpers for executor-owned workers. ({pull}`251`)
+- Add Dask SSHCluster deployment for the experimental Dask executor as nested
+  `deployment.type = "ssh"`, with lazy cluster creation, Nanny worker restart, worker
+  preloads, optional environment activation and direct or staged transports. All Dask
+  destinations share one backend for submission, serialization, futures, cancellation
+  and results; borrowed clients are never closed.
 
 ## 0.6.0 - 2026-12-26
 

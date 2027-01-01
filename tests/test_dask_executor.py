@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Any
 from unittest.mock import Mock
 
@@ -206,3 +207,88 @@ def test_direct_backend_receives_task_for_bound_callable(cluster):
         backend.initialize()
         assert backend.submit(task, task).result(10) == "compute result"
         backend.shutdown()
+
+
+def test_normalize_local_named_dask_worker_counts():
+    normalized = _normalize_instances(
+        {
+            "auto_count": {"type": "dask", "n_workers": "auto"},
+            "default_count": {"type": "dask"},
+            "explicit": {"type": "dask", "n_workers": 3},
+        }
+    )
+    auto_count = max((os.cpu_count() or 1) - 1, 1)
+    assert normalized["auto_count"]["n_workers"] == auto_count
+    assert normalized["default_count"]["n_workers"] == auto_count
+    assert normalized["explicit"]["n_workers"] == 3
+
+
+def test_normalize_nested_dask_ssh_config():
+    nested = {
+        "compute": {
+            "type": "dask",
+            "deployment": {
+                "type": "ssh",
+                "hosts": ["sched", "worker"],
+                "connect_options": {"username": "u"},
+                "worker_options": {"nthreads": 1},
+            },
+            "n_workers": 2,
+            "environment": "project",
+            "transport": "inline",
+        }
+    }
+    normalized = _normalize_instances(nested)
+    spec = normalized["compute"]
+    assert spec["deployment"] == {
+        "type": "ssh",
+        "hosts": ["sched", "worker"],
+        "connect_options": {"username": "u"},
+        "worker_options": {"nthreads": 1},
+    }
+    assert spec["n_workers"] == 2
+    assert spec["environment"] == "project"
+    assert spec["transport"] == "inline"
+    assert spec["type"] == "dask"
+
+    for invalid in (
+        {"type": "dask", "deployment": {"type": "ssh", "hosts": [], "bogus": 1}},
+        {"type": "dask", "deployment": {"type": "cloud", "hosts": ["a"]}},
+        {"type": "dask", "deployment": {"type": "ssh"}, "client": "current"},
+        {"type": "dask", "deployment": {"type": "ssh"}},
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            _normalize_instances({"compute": invalid})
+
+
+def test_create_dask_executor_rejects_invalid_nested_deployment(tmp_path):
+    session = Session(config={"root": tmp_path})
+    with pytest.raises(ValueError, match="Unknown Dask deployment"):
+        create_dask_executor(
+            session,
+            worker=TaskWorker(),
+            deployment={"type": "cloud", "hosts": ["sched", "worker"]},
+        )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        create_dask_executor(
+            session,
+            worker=TaskWorker(),
+            deployment={"type": "ssh", "hosts": ["sched", "worker"]},
+            client=object(),
+        )
+    with pytest.raises(ValueError, match="Unknown Dask SSH deployment"):
+        create_dask_executor(
+            session,
+            worker=TaskWorker(),
+            deployment={
+                "type": "ssh",
+                "hosts": ["sched", "worker"],
+                "unexpected": 1,
+            },
+        )
+    with pytest.raises(ValueError, match="requires hosts"):
+        create_dask_executor(
+            session,
+            worker=TaskWorker(),
+            deployment={"type": "ssh", "hosts": []},
+        )

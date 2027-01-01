@@ -129,6 +129,13 @@ The experimental adapter serializes standalone task definitions by value. Instal
 imported packages and pytask-parallel on workers. Dask uses contextual Python stream
 capture, so native output goes to worker logs.
 
+For SSH hosts with a shared filesystem, use the named `dask` executor with
+`deployment.type = "ssh"`. It starts a distributed SSHCluster and Nanny workers lazily,
+optionally activates a provisioned environment, defaults to direct shared-filesystem
+transport, and installs a worker preload that initializes the runtime before task
+decoding. See [Dask SSH clusters](dask.md#ssh-clusters-with-shared-storage-experimental)
+for configuration, worker counts, `remote_python`, transports and diagnostics.
+
 ## Coiled Functions
 
 Install Coiled and replace `@coiled.function` with `@task(executor="compute")` when
@@ -194,8 +201,9 @@ remote = "/mnt/project/data"
 Mount the same storage on both machines before running the build. Resolve relative local
 paths against the project root and use absolute paths on workers. The most specific
 matching mount wins. Workers read and write shared paths directly, so writes can remain
-visible after failure. The fallback handles files outside all mounts. Omit it to reject
-unmapped paths before submission.
+visible after failure. The fallback handles files outside all mounts. It may name
+another configured transport or be the literal `inline` for inline transfer. Omit it to
+reject unmapped paths before submission.
 
 Before writing any files, workers check that every mount used by the task exists as a
 directory. They create product directories below these roots. This check cannot verify

@@ -11,6 +11,7 @@ from pytask import TaskWorker
 from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
 from pytask_parallel.orchestration import OrchestratedBackend
+from pytask_parallel.transports import InlineTransport
 from pytask_parallel.transports import configure_transports
 from pytask_parallel.transports import run_remote_task
 from pytask_parallel.transports import stage_task
@@ -106,6 +107,14 @@ def test_bad_fallback(tmp_path, fallback, match):
     }
     with pytest.raises(ValueError, match=match):
         configure_transports(config)
+
+
+def test_inline_literal_fallback(tmp_path):
+    config = config_for(tmp_path)
+    config["transports"]["cluster"]["fallback"] = "inline"
+    configure_transports(config)
+    shared = config["_transports"]["cluster"]
+    assert isinstance(shared.fallback, InlineTransport)
 
 
 def test_mount_selection(tmp_path):

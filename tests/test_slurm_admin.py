@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,13 +16,13 @@ from pytask import TaskResult
 from pytask import cli
 
 from pytask_parallel import adapters
-from pytask_parallel import slurm
 from pytask_parallel.executors.slurm import adapter as slurm_adapters
 from pytask_parallel.executors.slurm import admin as slurm_admin
 from pytask_parallel.executors.slurm import cli as slurm_cli
 from pytask_parallel.executors.slurm import create_slurm_executor
-from pytask_parallel.slurm import SlurmBackend
-from pytask_parallel.slurm import SlurmMonitor
+from pytask_parallel.executors.slurm.backend import SlurmBackend
+from pytask_parallel.executors.slurm.monitor import SlurmMonitor
+from pytask_parallel.executors.slurm.recovery import check_previous_jobs
 
 
 def _result(text: str = "ok") -> TaskResult:
@@ -217,7 +218,7 @@ def test_startup_clean_reconcile_then_blocks_active(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(slurm_cli, "_get_slurm_client", lambda: client)
     with pytest.raises(ExecutionStateUnknownError, match="Earlier Slurm job 42"):
-        slurm.check_previous_jobs(work_dir, accounting=False, reconcile="clean")
+        check_previous_jobs(work_dir, accounting=False, reconcile="clean")
     assert not safe.exists()
     assert active.exists()
     assert (active / "job.json").exists()
@@ -565,9 +566,7 @@ def test_reconcile_cleanup_failure_reports_error_and_preserves(
 ):
     work_dir = tmp_path / "jobs"
     safe = _job_dir(work_dir, "safe", state="FAILED")
-    monkeypatch.setattr(
-        slurm.shutil, "rmtree", Mock(side_effect=OSError("busy filesystem"))
-    )
+    monkeypatch.setattr(shutil, "rmtree", Mock(side_effect=OSError("busy filesystem")))
     with caplog.at_level(logging.WARNING):
         report = slurm_admin.reconcile_jobs(work_dir, action="clean")
     item = _by_folder(report)["safe"]
@@ -617,7 +616,7 @@ def test_interruption_boundaries_are_classified_and_preserved(tmp_path, monkeypa
     assert items["terminal-no-result"]["classification"] == "terminal_without_result"
 
     with pytest.raises(ExecutionStateUnknownError):
-        slurm.check_previous_jobs(work_dir, accounting=False)
+        check_previous_jobs(work_dir, accounting=False)
     assert after_record.exists()
     assert after_submit.exists()
     assert during.exists()

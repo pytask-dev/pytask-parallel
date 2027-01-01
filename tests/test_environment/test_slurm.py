@@ -40,9 +40,9 @@ from pytask_parallel.environments.types import WorkspaceSpec
 from pytask_parallel.executors.slurm import adapter as slurm_adapters
 from pytask_parallel.executors.slurm import cli as slurm_cli
 from pytask_parallel.executors.slurm import create_slurm_executor
-from pytask_parallel.slurm import SlurmBackend
-from pytask_parallel.slurm import SlurmJob
-from pytask_parallel.slurm import SlurmMonitor
+from pytask_parallel.executors.slurm.backend import SlurmBackend
+from pytask_parallel.executors.slurm.monitor import SlurmJob
+from pytask_parallel.executors.slurm.monitor import SlurmMonitor
 from pytask_parallel.workers.bootstrap import WorkerBootstrap
 
 

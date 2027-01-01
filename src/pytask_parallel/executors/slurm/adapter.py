@@ -11,15 +11,15 @@ from pytask_parallel.environments.config import expand_configured_path
 from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.manager import resolve_runtime
 from pytask_parallel.event_loop import EventLoopRunner
+from pytask_parallel.executors.slurm.backend import SlurmBackend
+from pytask_parallel.executors.slurm.cli import configure_slurm_timeouts
+from pytask_parallel.executors.slurm.cli import reset_slurm_client
+from pytask_parallel.executors.slurm.monitor import SlurmMonitor
+from pytask_parallel.executors.slurm.options import validate_job_options
+from pytask_parallel.executors.slurm.recovery import check_previous_jobs
+from pytask_parallel.executors.slurm.recovery import validate_work_dir
 from pytask_parallel.orchestration import Executor
 from pytask_parallel.orchestration import OrchestratedBackend
-from pytask_parallel.slurm import SlurmBackend
-from pytask_parallel.slurm import SlurmMonitor
-from pytask_parallel.slurm import check_previous_jobs
-from pytask_parallel.slurm import configure_slurm_timeouts
-from pytask_parallel.slurm import reset_slurm_client
-from pytask_parallel.slurm import validate_job_options
-from pytask_parallel.slurm import validate_work_dir
 
 if TYPE_CHECKING:
     from collections.abc import Callable

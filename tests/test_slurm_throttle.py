@@ -13,9 +13,9 @@ from pytask import Task
 from pytask import TaskWorker
 
 from pytask_parallel.executors.slurm import create_slurm_executor
-from pytask_parallel.slurm import SlurmBackend
-from pytask_parallel.slurm import SlurmMonitor
-from pytask_parallel.slurm import SubmissionLimiter
+from pytask_parallel.executors.slurm.backend import SlurmBackend
+from pytask_parallel.executors.slurm.monitor import SlurmMonitor
+from pytask_parallel.executors.slurm.submission import SubmissionLimiter
 
 if TYPE_CHECKING:
     from pathlib import Path

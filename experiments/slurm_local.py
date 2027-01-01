@@ -10,8 +10,8 @@ from unittest.mock import Mock
 from pytask import Task
 from pytask import TaskWorker
 
-from pytask_parallel.slurm import SlurmBackend
-from pytask_parallel.slurm import SlurmMonitor
+from pytask_parallel.executors.slurm.backend import SlurmBackend
+from pytask_parallel.executors.slurm.monitor import SlurmMonitor
 
 
 def main(count: int = 500) -> None:

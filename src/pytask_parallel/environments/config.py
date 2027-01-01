@@ -1,4 +1,4 @@
-"""Parse environment and workspace configuration without side effects."""
+"""Parse environment configuration without side effects."""
 
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ _ENV_KEYS = {
     "store",
     "image",
 }
-_WORKSPACE_KEYS = {"sync", "exclude"}
 _RESERVED_ENVIRONMENTS = {"auto", "existing", "none"}
 _ALLOWED_PROVIDERS = {"auto", "uv", "pixi", "image"}
 
@@ -122,34 +121,19 @@ def _image_settings(spec: dict[str, Any]) -> tuple[str | None, ImageRuntime]:
     return uri, cast("ImageRuntime", runtime)
 
 
-def _parse_workspace(config: dict[str, Any], root: Path) -> WorkspaceSpec:
-    raw = config.get("workspace", {})
-    if not isinstance(raw, dict):
-        msg = "'workspace' must be a table."
-        raise TypeError(msg)
-    unknown = raw.keys() - _WORKSPACE_KEYS
-    if unknown:
-        msg = f"Unknown workspace settings: {sorted(unknown)}."
-        raise ValueError(msg)
-    sync_value = raw.get("sync", True)
-    if type(sync_value) is not bool:
-        msg = "workspace.sync must be a boolean."
-        raise ValueError(msg)
-    return WorkspaceSpec(
-        root=root,
-        sync="auto" if sync_value else "off",
-        exclude=_string_tuple(raw.get("exclude"), "workspace.exclude"),
-    )
-
-
 def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR0912, PLR0915
-    """Validate named environments/workspaces and attach them to config."""
+    """Validate named environments and attach them to config."""
     root = Path(config["root"]).resolve()
+    if "workspace" in config:
+        msg = (
+            "The 'workspace' configuration table is no longer supported; workers "
+            "use the original project root."
+        )
+        raise ValueError(msg)
     raw_specs = config.get("environments", {})
     if not isinstance(raw_specs, dict):
         msg = "'environments' must be a table of named environments."
         raise TypeError(msg)
-    workspace = _parse_workspace(config, root)
     policies = config.get("_environment_policies", {})
     raw_named = config.get("_named_executors")
     if isinstance(raw_named, dict):
@@ -158,32 +142,6 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
             for name, spec in raw_named.items()
         }
         config["_named_executors"] = named
-        extra_excludes: list[str] = []
-        for spec in named.values():
-            if not isinstance(spec, dict):
-                continue
-            policy = resolve_environment_policy(spec, policies)
-            if policy is None or policy.work_dir_option is None:
-                continue
-            value = spec.get(policy.work_dir_option)
-            if not isinstance(value, str) or not value:
-                continue
-            directory = Path(os.path.expandvars(Path(value).expanduser()))
-            if not directory.is_absolute():
-                directory = root / directory
-            try:
-                relative = directory.resolve().relative_to(root)
-            except (OSError, ValueError):
-                continue
-            rel = relative.as_posix()
-            if rel and rel != ".":
-                escaped = glob.escape(rel)
-                extra_excludes.extend([escaped, f"{escaped}/**"])
-        if extra_excludes:
-            workspace = replace(
-                workspace,
-                exclude=(*workspace.exclude, *extra_excludes),
-            )
 
     resolved: dict[str, Any] = {}
     for name, raw in raw_specs.items():
@@ -254,61 +212,12 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
                     executor_name, raw, policy, resolved, default_context
                 )
 
-    workspace = _workspace_with_environment_excludes(workspace, root, resolved)
     config["_environments"] = resolved
-    config["_workspace_spec"] = workspace
+    config["_workspace_spec"] = WorkspaceSpec(root=root)
     _ignore_internal_paths(config, root, resolved)
 
 
-def _workspace_with_environment_excludes(  # noqa: C901
-    workspace: WorkspaceSpec,
-    root: Path,
-    resolved: dict[str, Any],
-) -> WorkspaceSpec:
-    """Exclude configured stores and local images from every snapshot."""
-    try:
-        resolved_root = root.resolve()
-    except OSError:
-        return workspace
-    exclude = list(workspace.exclude)
-    seen = set(exclude)
-
-    def add(pattern: str) -> None:
-        if pattern and pattern != "." and pattern not in seen:
-            seen.add(pattern)
-            exclude.append(pattern)
-
-    for spec in resolved.values():
-        try:
-            store = Path(spec.store).resolve().relative_to(resolved_root)
-        except (OSError, ValueError):
-            pass
-        else:
-            relative = store.as_posix()
-            # The default store lives under the built-in .pytask exclusion.
-            if (
-                relative
-                and relative != ".pytask"
-                and not relative.startswith(".pytask/")
-            ):
-                escaped = glob.escape(relative)
-                add(escaped)
-                add(f"{escaped}/**")
-        image_uri = getattr(spec, "image_uri", None)
-        if spec.provider != "image" or not image_uri or "://" in image_uri:
-            continue
-        try:
-            image = Path(image_uri)
-            if not image.is_absolute():
-                image = spec.root / image
-            relative_image = image.resolve().relative_to(resolved_root).as_posix()
-        except (OSError, ValueError):
-            continue
-        add(glob.escape(relative_image))
-    return replace(workspace, exclude=tuple(exclude))
-
-
-def _ignore_internal_paths(
+def _ignore_internal_paths(  # noqa: C901, PLR0912
     config: dict[str, Any],
     root: Path,
     resolved: dict[str, Any],
@@ -319,18 +228,55 @@ def _ignore_internal_paths(
     else:
         ignore = [str(pattern) for pattern in raw_ignore]
     resolved_root = root.resolve()
-    patterns = [glob.escape(str(resolved_root / ".pytask"))]
+    patterns = [".pytask", ".pytask/**", ".pixi", ".pixi/**"]
+    for directory in (
+        resolved_root / ".pytask",
+        resolved_root / ".pixi",
+    ):
+        escaped = glob.escape(str(directory))
+        patterns.extend([escaped, f"{escaped}/**"])
     for spec in resolved.values():
         try:
-            spec.store.resolve().relative_to(resolved_root)
-        except (OSError, ValueError):
+            store = spec.store.resolve()
+        except OSError:
             continue
-        patterns.append(glob.escape(str(spec.store.resolve())))
+        try:
+            relative = store.relative_to(resolved_root)
+        except ValueError:
+            continue
+        escaped_store = glob.escape(str(store))
+        patterns.extend([escaped_store, f"{escaped_store}/**"])
+        if relative.parts:
+            escaped_relative = glob.escape(relative.as_posix())
+            patterns.extend([escaped_relative, f"{escaped_relative}/**"])
+    named = config.get("_named_executors")
+    policies = config.get("_environment_policies", {})
+    if isinstance(named, dict):
+        for raw in named.values():
+            if not isinstance(raw, dict):
+                continue
+            policy = resolve_environment_policy(raw, policies)
+            if policy is None or policy.work_dir_option is None:
+                continue
+            value = raw.get(policy.work_dir_option)
+            if not isinstance(value, str) or not value:
+                continue
+            directory = Path(os.path.expandvars(Path(value).expanduser()))
+            if not directory.is_absolute():
+                directory = root / directory
+            try:
+                directory = directory.resolve()
+                relative = directory.relative_to(resolved_root)
+            except (OSError, ValueError):
+                continue
+            if not relative.parts:
+                continue
+            escaped_relative = glob.escape(relative.as_posix())
+            patterns.extend([escaped_relative, f"{escaped_relative}/**"])
     expanded: list[str] = []
     for pattern in patterns:
-        for candidate in (pattern, f"{pattern}/**"):
-            if candidate not in ignore and candidate not in expanded:
-                expanded.append(candidate)
+        if pattern not in ignore and pattern not in expanded:
+            expanded.append(pattern)
     ignore.extend(expanded)
     config["ignore"] = ignore
 

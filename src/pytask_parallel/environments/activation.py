@@ -36,27 +36,6 @@ def environment_python(env_root: Path) -> tuple[Path, Path]:
     return default, default.parent
 
 
-def path_prefixes_within(value: str, env_root: Path) -> tuple[Path, ...]:
-    """Return PATH entries that point inside a prepared environment."""
-    prefixes: list[Path] = []
-    try:
-        env_root_resolved = env_root.resolve()
-    except OSError:
-        env_root_resolved = env_root
-    for entry in value.split(os.pathsep):
-        cleaned = entry.strip().strip('"')
-        if not cleaned:
-            continue
-        candidate = Path(cleaned)
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if resolved.is_relative_to(env_root_resolved) and candidate not in prefixes:
-            prefixes.append(candidate)
-    return tuple(prefixes)
-
-
 def _get_case_insensitive(environment: Mapping[str, str], key: str) -> str:
     expected = key.upper()
     for name, value in environment.items():
@@ -141,7 +120,7 @@ def build_activation(
     fallback_python: Path | str | None = None,
     extra_binds: Sequence[Path] = (),
 ) -> Activation:
-    """Combine a prepared environment and source snapshot into launch data."""
+    """Combine a prepared environment and project root into launch data."""
     base = os.environ if base_env is None else base_env
     environment = dict(prepared.environment)
     provider_pythonpath = _pop_case_insensitive(environment, "PYTHONPATH")
@@ -168,9 +147,6 @@ def build_activation(
         environment[_environment_key(base, "PYTHONPATH")] = os.pathsep.join(
             pythonpath_parts
         )
-
-    if workspace.digest:
-        environment["PYTHONDONTWRITEBYTECODE"] = "1"
 
     argv_prefix = prepared.launch_prefix or (
         str(fallback_python if fallback_python is not None else sys.executable),

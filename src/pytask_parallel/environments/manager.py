@@ -1,9 +1,8 @@
-"""Coordinate lazy environment and workspace preparation once per build."""
+"""Coordinate lazy environment preparation once per build."""
 
 from __future__ import annotations
 
 import contextlib
-import glob
 import sys
 import threading
 import time
@@ -11,7 +10,6 @@ from concurrent.futures import Future
 from concurrent.futures import wait
 from dataclasses import dataclass
 from dataclasses import field
-from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
@@ -29,9 +27,7 @@ from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import PreparedWorkspace
 from pytask_parallel.environments.types import TargetPlatform
 from pytask_parallel.environments.types import WorkspaceSpec
-from pytask_parallel.environments.types import WorkspaceSync
 from pytask_parallel.environments.types import local_target_platform
-from pytask_parallel.environments.workspace import snapshot_workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -54,7 +50,7 @@ class _CombinedCancel:
 
 @dataclass(frozen=True)
 class PreparedRuntime:
-    """Prepared environment, source snapshot and their shared launch data."""
+    """Prepared environment and project root with shared launch data."""
 
     environment: PreparedEnvironment
     workspace: PreparedWorkspace
@@ -97,13 +93,10 @@ class RuntimeHandle:
 
 
 class RuntimeManager:
-    """Prepare environments and snapshots lazily for one build."""
+    """Prepare environments lazily for one build."""
 
     def __init__(self) -> None:
         self._stores: dict[Path, LocalDirectoryStore] = {}
-        self._workspace_futures: dict[
-            tuple[object, ...], Future[PreparedWorkspace]
-        ] = {}
         self._environment_futures: dict[
             EnvironmentSpec, Future[PreparedEnvironment]
         ] = {}
@@ -137,54 +130,6 @@ class RuntimeManager:
             msg = "Cannot use a closed runtime manager."
             raise RuntimeError(msg)
 
-    def _workspace_key(
-        self, spec: WorkspaceSpec, store_root: Path
-    ) -> tuple[object, ...]:
-        return (
-            str(spec.root.resolve()),
-            str(store_root.resolve()),
-            spec.sync,
-            spec.respect_gitignore,
-            spec.use_pytaskignore,
-            spec.include,
-            spec.exclude,
-            spec.max_bytes,
-        )
-
-    def ensure_workspace(
-        self, spec: WorkspaceSpec, *, store_root: Path
-    ) -> PreparedWorkspace:
-        """Snapshot the working tree once per build/spec."""
-        key = self._workspace_key(spec, store_root)
-        with self._lock:
-            self._ensure_open()
-            future = self._workspace_futures.get(key)
-            leader = future is None
-            if future is None:
-                future = Future()
-                self._workspace_futures[key] = future
-        if not leader:
-            return future.result()
-        try:
-            if spec.sync == "off":
-                prepared = PreparedWorkspace(
-                    digest="",
-                    root=spec.root,
-                    archive=None,
-                    manifest_path=None,
-                    source_map={},
-                )
-            else:
-                store = self.store(store_root)
-                store.ensure()
-                prepared = snapshot_workspace(spec, store)
-        except BaseException as error:
-            future.set_exception(error)
-            raise
-        else:
-            future.set_result(prepared)
-            return prepared
-
     def _discard_build_dir(
         self, store: LocalDirectoryStore, build_dir: Path
     ) -> str | None:
@@ -199,35 +144,38 @@ class RuntimeManager:
             ]
         return None
 
-    def _prepare_environment(
+    def _prepare_environment(  # noqa: C901
         self,
         provider: Any,  # noqa: ANN401
         spec: EnvironmentSpec,
         target: TargetPlatform,
-        store: LocalDirectoryStore,
         *,
         cancel: Event | None,
     ) -> PreparedEnvironment:
-        try:
-            with self._lock:
-                self._ensure_open()
-                store.ensure()
-                build_dir = store.new_build_dir(prefix="env-")
-                self._owned_builds.append((store, build_dir))
-        except ProvisioningError:
-            raise
-        except (OSError, ValueError) as error:
-            detail = redact_text(f"{type(error).__name__}: {error}")
-            msg = "PYTASK-STORE-300"
-            raise ProvisioningError(
-                msg,
-                f"Could not create an isolated environment build directory: {detail}",
-                phase="store",
-                remediation=(
-                    "Check store permissions and free space, or configure another "
-                    "store path."
-                ),
-            ) from error
+        build_dir: Path | None = None
+        store: LocalDirectoryStore | None = None
+        if spec.provider == "image" or getattr(provider, "needs_build_dir", False):
+            try:
+                store = self.store(self._store_root(spec))
+                with self._lock:
+                    self._ensure_open()
+                    store.ensure()
+                    build_dir = store.new_build_dir(prefix="env-")
+                    self._owned_builds.append((store, build_dir))
+            except ProvisioningError:
+                raise
+            except (OSError, ValueError) as error:
+                detail = redact_text(f"{type(error).__name__}: {error}")
+                msg = "PYTASK-STORE-300"
+                raise ProvisioningError(
+                    msg,
+                    f"Could not create an image build directory: {detail}",
+                    phase="store",
+                    remediation=(
+                        "Check store permissions and free space, or configure another "
+                        "store path."
+                    ),
+                ) from error
         cancel_token = (
             self._shutdown
             if cancel is None
@@ -237,17 +185,20 @@ class RuntimeManager:
             return provider.prepare(
                 spec,
                 target,
-                key=build_dir.name,
+                key=build_dir.name if build_dir is not None else spec.name,
                 build_dir=build_dir,
                 project_root=spec.root,
                 runner=self._runner,
                 cancel=cast("Event", cancel_token),
             )
         except ProvisioningError:
-            self._discard_build_dir(store, build_dir)
+            if store is not None and build_dir is not None:
+                self._discard_build_dir(store, build_dir)
             raise
         except Exception as error:
-            cleanup_detail = self._discard_build_dir(store, build_dir)
+            cleanup_detail = None
+            if store is not None and build_dir is not None:
+                cleanup_detail = self._discard_build_dir(store, build_dir)
             detail = redact_text(f"{type(error).__name__}: {error}")
             if cleanup_detail is not None:
                 detail = f"{detail}\nCleanup failed: {cleanup_detail}"
@@ -260,7 +211,8 @@ class RuntimeManager:
                 remediation="Inspect the package manager output and retry.",
             ) from error
         except BaseException:
-            self._discard_build_dir(store, build_dir)
+            if store is not None and build_dir is not None:
+                self._discard_build_dir(store, build_dir)
             raise
 
     def ensure_environment(
@@ -280,8 +232,6 @@ class RuntimeManager:
             )
 
         env_spec = spec.with_target(target)
-        store_root = self._store_root(env_spec)
-        store = self.store(store_root)
         with self._lock:
             self._ensure_open()
             future = self._environment_futures.get(env_spec)
@@ -292,11 +242,11 @@ class RuntimeManager:
         if not leader:
             return future.result()
         try:
+            provider = provider_for(env_spec.provider)
             prepared = self._prepare_environment(
-                provider_for(env_spec.provider),
+                provider,
                 env_spec,
                 target,
-                store,
                 cancel=cancel,
             )
         except BaseException as error:
@@ -319,36 +269,6 @@ class RuntimeManager:
             return target
         return target()
 
-    def _workspace_with_store_excludes(
-        self, workspace: WorkspaceSpec, store_root: Path
-    ) -> WorkspaceSpec:
-        try:
-            root = workspace.root.resolve()
-            resolved_store = store_root.resolve()
-        except OSError:
-            return workspace
-        if resolved_store == root:
-            msg = (
-                "Environment store must be a dedicated subdirectory, not the "
-                "project root itself."
-            )
-            msg_0 = "PYTASK-ENV-102"
-            raise ProvisioningError(
-                msg_0,
-                msg,
-                phase="config",
-                remediation="Set a store path below the project root.",
-            )
-        if not resolved_store.is_relative_to(root):
-            return workspace
-        relative = glob.escape(resolved_store.relative_to(root).as_posix())
-        extra = [relative, f"{relative}/**"]
-        exclude = (
-            *workspace.exclude,
-            *(item for item in extra if item not in workspace.exclude),
-        )
-        return replace(workspace, exclude=exclude)
-
     def ensure_runtime(
         self,
         environment: EnvironmentSpec,
@@ -358,42 +278,11 @@ class RuntimeManager:
         base_env: Mapping[str, str] | None = None,
         cancel: Event | None = None,
     ) -> PreparedRuntime:
-        """Prepare both source and environment and return launch data."""
+        """Prepare the environment and return launch data for the original project."""
         del base_env
         resolved_target = self.resolve_target(environment, target)
         env_spec = environment.with_target(resolved_target)
-
-        sync: WorkspaceSync = workspace.sync
-        if sync == "auto":
-            sync = "off" if env_spec.provider == "existing" else "snapshot"
-        effective_workspace = replace(workspace, sync=sync)
-        store_root = self._store_root(env_spec)
-        effective_workspace = self._workspace_with_store_excludes(
-            effective_workspace, store_root
-        )
-        if (
-            env_spec.provider == "image"
-            and env_spec.image_uri
-            and "://" not in env_spec.image_uri
-        ):
-            try:
-                root = effective_workspace.root.resolve()
-                image_path = Path(env_spec.image_uri)
-                if not image_path.is_absolute():
-                    image_path = env_spec.root / image_path
-                relative_image = image_path.resolve().relative_to(root).as_posix()
-            except (OSError, ValueError):
-                relative_image = ""
-            else:
-                relative_image = glob.escape(relative_image)
-            if relative_image and relative_image not in effective_workspace.exclude:
-                effective_workspace = replace(
-                    effective_workspace,
-                    exclude=(*effective_workspace.exclude, relative_image),
-                )
-        prepared_workspace = self.ensure_workspace(
-            effective_workspace, store_root=store_root
-        )
+        prepared_workspace = PreparedWorkspace(root=workspace.root)
         prepared_env = self.ensure_environment(
             env_spec,
             resolved_target,
@@ -407,16 +296,13 @@ class RuntimeManager:
         )
 
     def close(self, *, cleanup: bool = True, timeout: float = 30.0) -> None:
-        """Cancel in-flight preparation and optionally remove owned build dirs."""
+        """Cancel in-flight preparation and optionally remove image build dirs."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             self._shutdown.set()
-            futures = [
-                *self._workspace_futures.values(),
-                *self._environment_futures.values(),
-            ]
+            futures = list(self._environment_futures.values())
         deadline = time.monotonic() + max(0.0, timeout)
         for future in futures:
             if future.done():
@@ -428,7 +314,7 @@ class RuntimeManager:
                 raise ProvisioningError(
                     msg,
                     "Timed out waiting for environment preparation to stop; "
-                    "owned build directories were retained.",
+                    "owned image build directories were retained.",
                     phase="store",
                     remediation=(
                         "Wait for the preparation command to finish or terminate it, "
@@ -479,20 +365,15 @@ def get_runtime_manager(config: dict[str, Any]) -> RuntimeManager:
 def resolve_runtime(
     config: dict[str, Any], environment: str | None
 ) -> RuntimeHandle | None:
-    """Attach a lazy environment/workspace request to a remote backend."""
+    """Attach a lazy environment request for one executor."""
+    if environment is None:
+        return None
     workspace = config.get("_workspace_spec")
-    specs = config.get("_environments", {})
-    name = environment
-    if name is None:
-        if not isinstance(workspace, WorkspaceSpec) or workspace.sync != "snapshot":
-            return None
-        name = "existing"
-    spec = specs.get(name) if isinstance(specs, dict) else None
-    if spec is None:
-        msg = f"Unknown environment {name!r}."
-        if name == "existing":
-            return None
-        raise ValueError(msg)
     if not isinstance(workspace, WorkspaceSpec):
-        workspace = WorkspaceSpec(root=config["root"])
+        workspace = WorkspaceSpec(root=Path(config["root"]))
+    specs = config.get("_environments", {})
+    spec = specs.get(environment) if isinstance(specs, dict) else None
+    if spec is None:
+        msg = f"Unknown environment {environment!r}."
+        raise ValueError(msg)
     return RuntimeHandle(get_runtime_manager(config), spec, workspace)

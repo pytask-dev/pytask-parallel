@@ -18,7 +18,6 @@ def test_build_activation_combines_environment_and_source(tmp_path):
     (source / "src").mkdir(parents=True)
     (source / "tasks").mkdir()
     workspace = PreparedWorkspace(
-        digest="abc",
         root=source,
         source_map={"/original": str(source)},
     )
@@ -56,7 +55,7 @@ def test_build_activation_combines_environment_and_source(tmp_path):
 def test_build_activation_preserves_base_key_case_and_existing_pythonpath(tmp_path):
     source = tmp_path / "project"
     source.mkdir()
-    workspace = PreparedWorkspace(digest="", root=source)
+    workspace = PreparedWorkspace(root=source)
     prepared = PreparedEnvironment(
         key="existing",
         provider="existing",
@@ -78,7 +77,7 @@ def test_build_activation_preserves_base_key_case_and_existing_pythonpath(tmp_pa
 def test_build_activation_existing_uses_fallback_python(tmp_path):
     source = tmp_path / "project"
     source.mkdir()
-    workspace = PreparedWorkspace(digest="", root=source)
+    workspace = PreparedWorkspace(root=source)
     prepared = PreparedEnvironment(
         key="existing",
         provider="existing",
@@ -103,7 +102,7 @@ def test_build_activation_existing_uses_fallback_python(tmp_path):
 def test_build_activation_image_uses_launch_prefix(tmp_path):
     source = tmp_path / "project"
     source.mkdir()
-    workspace = PreparedWorkspace(digest="digest", root=source)
+    workspace = PreparedWorkspace(root=source)
     prepared = PreparedEnvironment(
         key="key",
         provider="image",
@@ -128,7 +127,7 @@ def test_build_activation_image_uses_launch_prefix(tmp_path):
 def test_build_activation_uses_source_root_without_source_roots(tmp_path):
     source = tmp_path / "project"
     source.mkdir()
-    workspace = PreparedWorkspace(digest="abc", root=source)
+    workspace = PreparedWorkspace(root=source)
     prepared = PreparedEnvironment(
         key="key",
         provider="uv",

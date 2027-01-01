@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import os
 import sys
 import threading
 import time
@@ -143,26 +141,6 @@ def write_pixi_project(
         (root / "pixi.toml").write_text(manifest, encoding="utf-8")
     if lock is not None:
         (root / "pixi.lock").write_text(lock, encoding="utf-8")
-
-
-def _shell_hook_output(
-    env_root: Path, *, activation_scripts: tuple[str, ...] = ()
-) -> str:
-    bin_dir = env_root / ("Scripts" if IS_WINDOWS else "bin")
-    path_value = os.pathsep.join(
-        [str(env_root), str(bin_dir), str(Path("/outside/bin"))]
-    )
-    return json.dumps(
-        {
-            "environment_variables": {
-                ("Path" if IS_WINDOWS else "PATH"): path_value,
-                "CONDA_PREFIX": str(env_root),
-                "CUSTOM_FLAG": "enabled",
-                "PIXI_PROJECT_ROOT": "/host/project",
-            },
-            "activation_scripts": list(activation_scripts),
-        }
-    )
 
 
 def test_provider_for_returns_expected_implementations() -> None:
@@ -434,7 +412,19 @@ def test_uv_resolve_skips_symlinked_src_outside_project(tmp_path: Path) -> None:
     assert spec.source_roots == (".",)
 
 
-def test_uv_prepare_runs_locked_sync_in_isolated_build_dir(tmp_path: Path) -> None:
+def _create_uv_env(project: Path, name: str) -> tuple[Path, Path, Path]:
+    env_root = project / ".pytask" / "envs" / name
+    bin_dir = env_root / ("Scripts" if IS_WINDOWS else "bin")
+    bin_dir.mkdir(parents=True)
+    (env_root / "pyvenv.cfg").write_text("", encoding="utf-8")
+    env_python = bin_dir / ("python.exe" if IS_WINDOWS else "python")
+    env_python.write_text("", encoding="utf-8")
+    return env_root, bin_dir, env_python
+
+
+def test_uv_prepare_syncs_persistent_env_and_launches_interpreter_directly(
+    tmp_path: Path,
+) -> None:
     project = tmp_path / "project"
     write_uv_project(project, pyproject=MINIMAL_UV_PROJECT, lock=MINIMAL_UV_LOCK)
     provider = UvProvider()
@@ -447,22 +437,17 @@ def test_uv_prepare_runs_locked_sync_in_isolated_build_dir(tmp_path: Path) -> No
             python="3.12",
         )
     ).with_target(target)
-    build_dir = tmp_path / "build"
+    env_root, bin_dir, env_python = _create_uv_env(project, spec.name)
     runner = FakeRunner()
     cancel = threading.Event()
     prepared = provider.prepare(
         spec,
         target,
         key="key123",
-        build_dir=build_dir,
         project_root=project,
         runner=runner,
         cancel=cancel,
     )
-    env_root = build_dir / "env"
-    bin_dir = env_root / ("Scripts" if IS_WINDOWS else "bin")
-    env_python = bin_dir / ("python.exe" if IS_WINDOWS else "python")
-    assert env_root.parent.is_dir()
     assert len(runner.calls) == 1
     sync_call = runner.calls[0]
     assert sync_call["argv"] == [
@@ -477,22 +462,131 @@ def test_uv_prepare_runs_locked_sync_in_isolated_build_dir(tmp_path: Path) -> No
         "--python",
         "3.12",
     ]
-    assert sync_call["cwd"] == project
+    assert sync_call["cwd"] == project.resolve()
     assert sync_call["env"] == {
         "UV_NO_PROGRESS": "1",
-        "UV_PROJECT_ENVIRONMENT": str(env_root),
+        "UV_PROJECT_ENVIRONMENT": str(env_root.resolve()),
     }
-    assert "UV_CACHE_DIR" not in sync_call["env"]
     assert sync_call["cancel"] is cancel
-    assert sync_call["log"] is None
     assert prepared.key == "key123"
     assert prepared.provider == "uv"
-    assert prepared.root == env_root
+    assert prepared.root == env_root.resolve()
     assert prepared.executable == env_python
     assert prepared.path_prefixes == (bin_dir,)
     assert prepared.environment == {"VIRTUAL_ENV": str(env_root)}
+    assert prepared.launch_prefix == (str(env_python),)
     assert prepared.source_roots == spec.source_roots
     assert not hasattr(prepared, "metadata")
+
+
+class PartialEnvRunner(FakeRunner):
+    """Create a partial environment before failing like an interrupted tool."""
+
+    def __init__(
+        self, env_root: Path, *, error: Exception | None = None, output: str = ""
+    ) -> None:
+        super().__init__()
+        self.env_root = env_root
+        self.error = error
+        self.output = output
+
+    def run(self, argv, **kwargs):
+        self.calls.append({"argv": list(argv), **kwargs})
+        self.env_root.mkdir(parents=True, exist_ok=True)
+        (self.env_root / "partial.txt").write_text("partial", encoding="utf-8")
+        if self.error is not None:
+            raise self.error
+        return CommandResult(1, self.output)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        None,
+        ProvisioningError("PYTASK-ENV-131", "cancelled", phase="prepare"),
+    ],
+)
+def test_uv_prepare_cleans_partial_env_after_fresh_failure(
+    tmp_path: Path, error: Exception | None
+) -> None:
+    project = tmp_path / "project"
+    write_uv_project(project, pyproject=MINIMAL_UV_PROJECT, lock=MINIMAL_UV_LOCK)
+    provider = UvProvider()
+    env_selection = EnvironmentSpec(
+        name="demo",
+        provider="uv",
+        root=project,
+        store=tmp_path / "store",
+    )
+    env_root = project / ".pytask" / "envs" / "demo"
+    with pytest.raises(ProvisioningError):
+        provider.prepare(
+            env_selection,
+            local_target_platform(),
+            key="key",
+            project_root=project,
+            runner=PartialEnvRunner(env_root, error=error, output="stale lock"),
+            cancel=threading.Event(),
+        )
+    assert not env_root.exists()
+
+
+def test_uv_prepare_preserves_existing_env_after_failed_sync(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write_uv_project(project, pyproject=MINIMAL_UV_PROJECT, lock=MINIMAL_UV_LOCK)
+    env_root, _, _ = _create_uv_env(project, "demo")
+    marker = env_root / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    spec = EnvironmentSpec(
+        name="demo", provider="uv", root=project, store=tmp_path / "store"
+    )
+    with pytest.raises(ProvisioningError):
+        UvProvider().prepare(
+            spec,
+            local_target_platform(),
+            key="key",
+            project_root=project,
+            runner=FakeRunner(results=[CommandResult(1, "stale lock")]),
+            cancel=threading.Event(),
+        )
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_uv_prepare_refuses_non_venv_directory(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write_uv_project(project, pyproject=MINIMAL_UV_PROJECT, lock=MINIMAL_UV_LOCK)
+    env_root = project / ".pytask" / "envs" / "demo"
+    env_root.mkdir(parents=True)
+    (env_root / "not-venv.txt").write_text("x", encoding="utf-8")
+    spec = EnvironmentSpec(
+        name="demo", provider="uv", root=project, store=tmp_path / "store"
+    )
+    with pytest.raises(ProvisioningError) as exc_info:
+        UvProvider().prepare(
+            spec,
+            local_target_platform(),
+            key="key",
+            project_root=project,
+            runner=FakeRunner(),
+            cancel=threading.Event(),
+        )
+    assert exc_info.value.code == "PYTASK-ENV-102"
+
+
+def test_invalid_environment_name_is_rejected(tmp_path: Path) -> None:
+    spec = EnvironmentSpec(
+        name="bad/name", provider="uv", root=tmp_path, store=tmp_path / "store"
+    )
+    with pytest.raises(ProvisioningError) as exc_info:
+        UvProvider().prepare(
+            spec,
+            local_target_platform(),
+            key="key",
+            project_root=tmp_path,
+            runner=FakeRunner(),
+            cancel=threading.Event(),
+        )
+    assert exc_info.value.code == "PYTASK-ENV-102"
 
 
 @pytest.mark.parametrize(
@@ -512,13 +606,13 @@ def test_uv_selection_flags(
     spec = EnvironmentSpec(
         name="test", provider="uv", root=tmp_path, selection=selection
     )
+    _create_uv_env(tmp_path, "test")
     runner = FakeRunner()
     target = replace(local_target_platform(), python_version="")
     UvProvider().prepare(
         spec,
         target,
         key="key",
-        build_dir=tmp_path / "build",
         project_root=tmp_path,
         runner=runner,
         cancel=threading.Event(),
@@ -595,7 +689,7 @@ def test_pixi_resolve_checks_manifest_and_lock(tmp_path: Path) -> None:
                 selection=Selection(groups=("test",)),
             )
         )
-    assert exc_info.value.code == "PYTASK-ENV-104"
+    assert exc_info.value.code == "PYTASK-ENV-102"
 
     no_lock = tmp_path / "no-lock"
     write_pixi_project(no_lock, manifest=MINIMAL_PIXI_MANIFEST, lock=None)
@@ -627,7 +721,18 @@ def test_pixi_resolve_delegates_manifest_validation_to_tool(tmp_path: Path) -> N
     ).provider == ("pixi")
 
 
-def test_pixi_prepare_copies_context_and_reads_shell_hook(tmp_path: Path) -> None:
+def _create_pixi_env(project: Path, name: str) -> tuple[Path, Path]:
+    env_root = project / ".pixi" / "envs" / name
+    env_root.mkdir(parents=True)
+    python = env_root / "python.exe" if IS_WINDOWS else env_root / "bin" / "python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text("", encoding="utf-8")
+    return env_root, python
+
+
+def test_pixi_prepare_uses_native_run_and_absolute_interpreter(
+    tmp_path: Path,
+) -> None:
     project = tmp_path / "project"
     manifest = MINIMAL_PIXI_MANIFEST
     lock = "version = 7\n"
@@ -641,90 +746,113 @@ def test_pixi_prepare_copies_context_and_reads_shell_hook(tmp_path: Path) -> Non
             selection=Selection(pixi_environment="test"),
         )
     ).with_target(target)
-    build_dir = tmp_path / "build"
-    context_dir = build_dir / "project"
-    env_root = context_dir / ".pixi" / "envs" / "test"
-    runner = FakeRunner(
-        results=[
-            CommandResult(0, "installed"),
-            CommandResult(0, _shell_hook_output(env_root)),
-        ]
-    )
+    env_root, env_python = _create_pixi_env(project, "test")
+    runner = FakeRunner()
     cancel = threading.Event()
     prepared = provider.prepare(
         spec,
         target,
         key="pixi-key",
-        build_dir=build_dir,
         project_root=project,
         runner=runner,
         cancel=cancel,
     )
-    assert (context_dir / "pixi.toml").read_text(encoding="utf-8") == manifest
-    assert (context_dir / "pixi.lock").read_text(encoding="utf-8") == lock
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1
     install_call = runner.calls[0]
     assert install_call["argv"] == ["pixi", "install", "--locked", "-e", "test"]
-    assert install_call["cwd"] == context_dir
+    assert install_call["cwd"] == project.resolve()
     assert install_call["env"] == {"PIXI_NO_PROGRESS": "true"}
     assert install_call["cancel"] is cancel
-    hook_call = runner.calls[1]
-    assert hook_call["argv"] == [
+    assert prepared.provider == "pixi"
+    assert prepared.root == env_root.resolve()
+    assert prepared.executable == env_python
+    assert prepared.path_prefixes == ()
+    assert prepared.environment == {"PIXI_NO_PROGRESS": "true"}
+    assert prepared.launch_prefix == (
         "pixi",
-        "shell-hook",
-        "--json",
-        "--frozen",
-        "--offline",
+        "run",
+        "--as-is",
+        "--executable",
         "-e",
         "test",
-    ]
-    assert hook_call["cwd"] == context_dir
-    assert hook_call["env"] == install_call["env"]
-    expected_default_python = (
-        env_root / "Scripts" / "python.exe"
-        if IS_WINDOWS
-        else env_root / "bin" / "python"
+        "--manifest-path",
+        str((project / "pixi.toml").resolve()),
+        str(env_python),
     )
-    assert prepared.provider == "pixi"
-    assert prepared.root == env_root
-    assert prepared.executable == expected_default_python
-    expected_prefix = env_root / ("Scripts" if IS_WINDOWS else "bin")
-    assert prepared.path_prefixes == (env_root, expected_prefix)
-    assert prepared.environment == {
-        "CONDA_PREFIX": str(env_root),
-        "CUSTOM_FLAG": "enabled",
-    }
     assert prepared.source_roots == spec.source_roots
 
 
-def test_pixi_prepare_rejects_activation_scripts(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        None,
+        ProvisioningError("PYTASK-ENV-131", "cancelled", phase="prepare"),
+    ],
+)
+def test_pixi_prepare_cleans_partial_env_after_fresh_failure(
+    tmp_path: Path, error: Exception | None
+) -> None:
     project = tmp_path / "project"
     write_pixi_project(project, manifest=MINIMAL_PIXI_MANIFEST)
-    build_dir = tmp_path / "build"
-    env_root = build_dir / "project" / ".pixi" / "envs" / "default"
-    runner = FakeRunner(
-        results=[
-            CommandResult(0, ""),
-            CommandResult(
-                0, _shell_hook_output(env_root, activation_scripts=("setup.sh",))
-            ),
-        ]
-    )
     spec = EnvironmentSpec(
         name="demo", provider="pixi", root=project, store=tmp_path / "store"
     )
-    with pytest.raises(ProvisioningError) as exc_info:
+    env_root = project / ".pixi" / "envs" / "default"
+    with pytest.raises(ProvisioningError):
         PixiProvider().prepare(
             spec,
             local_target_platform(),
             key="key",
-            build_dir=build_dir,
             project_root=project,
-            runner=runner,
+            runner=PartialEnvRunner(env_root, error=error, output="install failed"),
             cancel=threading.Event(),
         )
-    assert exc_info.value.code == "PYTASK-ENV-104"
-    assert "activation scripts" in exc_info.value.message.casefold()
+    assert not env_root.exists()
+
+
+def test_pixi_prepare_preserves_existing_env_after_failed_install(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    write_pixi_project(project, manifest=MINIMAL_PIXI_MANIFEST)
+    env_root, _ = _create_pixi_env(project, "default")
+    marker = env_root / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    spec = EnvironmentSpec(
+        name="demo", provider="pixi", root=project, store=tmp_path / "store"
+    )
+    with pytest.raises(ProvisioningError):
+        PixiProvider().prepare(
+            spec,
+            local_target_platform(),
+            key="key",
+            project_root=project,
+            runner=FakeRunner(results=[CommandResult(1, "install failed")]),
+            cancel=threading.Event(),
+        )
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_pixi_prepare_accepts_activation_scripts(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    write_pixi_project(
+        project,
+        manifest=MINIMAL_PIXI_MANIFEST + '\n[activation]\nscripts = ["setup.sh"]\n',
+    )
+    _create_pixi_env(project, "default")
+    spec = EnvironmentSpec(
+        name="demo", provider="pixi", root=project, store=tmp_path / "store"
+    )
+    prepared = PixiProvider().prepare(
+        spec,
+        local_target_platform(),
+        key="key",
+        project_root=project,
+        runner=FakeRunner(),
+        cancel=threading.Event(),
+    )
+    assert prepared.provider == "pixi"
+    assert len(prepared.launch_prefix) > 2
 
 
 def test_uv_pixi_and_image_reject_non_host_target(tmp_path: Path) -> None:
@@ -769,7 +897,7 @@ def test_uv_pixi_and_image_reject_non_host_target(tmp_path: Path) -> None:
         assert runner.calls == []
 
 
-def test_pixi_prepare_pyproject_manifest_and_fallback_prefix(
+def test_pixi_prepare_pyproject_manifest_uses_project_manifest(
     tmp_path: Path,
 ) -> None:
     project = tmp_path / "project"
@@ -781,9 +909,8 @@ def test_pixi_prepare_pyproject_manifest_and_fallback_prefix(
         encoding="utf-8",
     )
     (project / "pixi.lock").write_text("version = 7\n", encoding="utf-8")
-    build_dir = tmp_path / "build"
-    env_root = build_dir / "project" / ".pixi" / "envs" / "default"
-    runner = FakeRunner(results=[CommandResult(0, ""), CommandResult(0, "{}\n")])
+    env_root, env_python = _create_pixi_env(project, "default")
+    runner = FakeRunner()
     spec = EnvironmentSpec(
         name="demo", provider="pixi", root=project, store=tmp_path / "store"
     )
@@ -791,21 +918,19 @@ def test_pixi_prepare_pyproject_manifest_and_fallback_prefix(
         spec,
         local_target_platform(),
         key="key",
-        build_dir=build_dir,
         project_root=project,
         runner=runner,
         cancel=threading.Event(),
     )
-    context_dir = build_dir / "project"
-    assert (context_dir / "pyproject.toml").is_file()
-    assert not (context_dir / "pixi.toml").exists()
+    assert not (project / "pixi.toml").exists()
     assert runner.calls[0]["argv"] == ["pixi", "install", "--locked", "-e", "default"]
-    assert prepared.executable == env_root / ("Scripts" if IS_WINDOWS else "bin") / (
-        "python.exe" if IS_WINDOWS else "python"
-    )
-    fallback = env_root / ("Scripts" if IS_WINDOWS else "bin")
-    assert prepared.path_prefixes == (fallback,)
-    assert prepared.environment == {}
+    assert prepared.executable == env_python
+    assert "--manifest-path" in prepared.launch_prefix
+    manifest_arg = prepared.launch_prefix[
+        prepared.launch_prefix.index("--manifest-path") + 1
+    ]
+    assert manifest_arg == str((project / "pyproject.toml").resolve())
+    assert prepared.root == env_root.resolve()
 
 
 def test_pixi_prepare_errors(tmp_path: Path) -> None:
@@ -822,43 +947,12 @@ def test_pixi_prepare_errors(tmp_path: Path) -> None:
             spec,
             target,
             key="key",
-            build_dir=tmp_path / "build",
             project_root=project,
             runner=FakeRunner(results=[CommandResult(1, "install failed")]),
             cancel=threading.Event(),
         )
     assert exc_info.value.code == "PYTASK-ENV-130"
     assert "install failed" in (exc_info.value.details or "")
-
-    with pytest.raises(ProvisioningError) as exc_info:
-        provider.prepare(
-            spec,
-            target,
-            key="key",
-            build_dir=tmp_path / "build",
-            project_root=project,
-            runner=FakeRunner(
-                results=[CommandResult(0, ""), CommandResult(1, "hook failed")]
-            ),
-            cancel=threading.Event(),
-        )
-    assert exc_info.value.code == "PYTASK-ENV-133"
-    assert "hook failed" in (exc_info.value.details or "")
-
-    with pytest.raises(ProvisioningError) as exc_info:
-        provider.prepare(
-            spec,
-            target,
-            key="key",
-            build_dir=tmp_path / "build",
-            project_root=project,
-            runner=FakeRunner(
-                results=[CommandResult(0, ""), CommandResult(0, "not json")]
-            ),
-            cancel=threading.Event(),
-        )
-    assert exc_info.value.code == "PYTASK-ENV-133"
-    assert "not json" in (exc_info.value.details or "")
 
     missing = FakeRunner(
         results=[CommandResult(127, "Failed to start 'pixi': not found")]
@@ -868,7 +962,6 @@ def test_pixi_prepare_errors(tmp_path: Path) -> None:
             spec,
             target,
             key="key",
-            build_dir=tmp_path / "build",
             project_root=project,
             runner=missing,
             cancel=threading.Event(),
@@ -883,7 +976,6 @@ def test_pixi_prepare_errors(tmp_path: Path) -> None:
             spec,
             target,
             key="key",
-            build_dir=tmp_path / "build",
             project_root=no_lock_project,
             runner=FakeRunner(),
             cancel=threading.Event(),

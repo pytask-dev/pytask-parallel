@@ -1,14 +1,10 @@
-"""Local filesystem store for source snapshots and temporary build directories."""
+"""Local scratch store for temporary image build directories."""
 
 from __future__ import annotations
 
-import errno
 import os
 import stat
 import tempfile
-import threading
-import time
-from contextlib import contextmanager
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,39 +14,6 @@ from pytask_parallel.environments.errors import ProvisioningError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from collections.abc import Generator
-
-_POLL_INTERVAL = 0.05
-_ALLOWED_NAME_CHARS = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
-)
-_THREAD_LOCKS: dict[str, threading.Lock] = {}
-_THREAD_LOCKS_GUARD = threading.Lock()
-
-
-def _validate_name(value: str, *, kind: str) -> str:
-    """Validate a single path component used as a snapshot digest or lock key."""
-    if (
-        not isinstance(value, str)
-        or not value
-        or value in {".", ".."}
-        or any(char not in _ALLOWED_NAME_CHARS for char in value)
-    ):
-        msg = (
-            "Invalid "
-            + kind
-            + f" {value!r}: expected only letters, digits, '.', '_' or '-'."
-        )
-        msg_0 = "PYTASK-STORE-302"
-        raise ProvisioningError(
-            msg_0,
-            msg,
-            phase="store",
-            remediation=(
-                "Use a single safe path component without path separators or '..'."
-            ),
-        )
-    return value
 
 
 def _stat_is_link(info: os.stat_result) -> bool:
@@ -279,51 +242,8 @@ def remove_tree(path: Path) -> None:  # noqa: C901, PLR0912, PLR0915
         raise OSError(str(errors[0])) from errors[0]
 
 
-def _thread_lock_for(path: Path) -> threading.Lock:
-    """Return the shared in-process lock guarding a lock file path."""
-    registry_key = os.path.normcase(str(path.resolve()))
-    with _THREAD_LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(registry_key)
-        if lock is None:
-            lock = threading.Lock()
-            _THREAD_LOCKS[registry_key] = lock
-        return lock
-
-
-def _try_lock_file(handle: Any) -> bool:  # noqa: ANN401
-    try:
-        if os.name == "nt":
-            import msvcrt  # noqa: PLC0415
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl  # noqa: PLC0415
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as error:
-        contention = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
-        if error.errno in contention:
-            return False
-        raise
-    return True
-
-
-def _unlock_file(handle: Any) -> None:  # noqa: ANN401
-    with suppress(OSError):
-        if os.name == "nt":
-            import msvcrt  # noqa: PLC0415
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl  # noqa: PLC0415
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 class LocalDirectoryStore:
-    """Local directory layout for source snapshots and temporary build dirs."""
+    """Local directory layout for temporary image build directories."""
 
     def __init__(self, root: Path) -> None:
         self._root = Path(root)
@@ -341,8 +261,7 @@ class LocalDirectoryStore:
         """Create the store layout and verify it contains only real directories."""
         self._validate_root()
         _ensure_private_dir(self._root)
-        for name in ("sources", "locks", "builds"):
-            _ensure_private_dir(self._root / name)
+        _ensure_private_dir(self._root / "builds")
 
     def _validate_root(self) -> None:  # noqa: C901
         """Reject an existing store root that is unsafe."""
@@ -374,20 +293,20 @@ class LocalDirectoryStore:
                 phase="store",
                 remediation="Choose a directory path for the store.",
             )
-        for name in ("sources", "locks", "builds"):
-            child = self._root / name
-            try:
-                child_stat = child.lstat()
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                msg = "PYTASK-STORE-300"
-                raise ProvisioningError(
-                    msg,
-                    f"Cannot inspect store path {child}: {exc}",
-                    phase="store",
-                    remediation="Check that the store path is accessible.",
-                ) from exc
+        child = self._root / "builds"
+        try:
+            child_stat = child.lstat()
+        except FileNotFoundError:
+            child_stat = None
+        except OSError as exc:
+            msg = "PYTASK-STORE-300"
+            raise ProvisioningError(
+                msg,
+                f"Cannot inspect store path {child}: {exc}",
+                phase="store",
+                remediation="Check that the store path is accessible.",
+            ) from exc
+        if child_stat is not None:
             if _stat_is_link(child_stat):
                 msg = "PYTASK-STORE-300"
                 raise ProvisioningError(
@@ -426,41 +345,10 @@ class LocalDirectoryStore:
                 remediation="Use a store directory owned by your user.",
             )
 
-    def _sources_dir(self) -> Path:
-        return self._root / "sources"
-
-    def _locks_dir(self) -> Path:
-        return self._root / "locks"
-
-    def _builds_dir(self) -> Path:
-        return self._root / "builds"
-
-    def source_dir(self, digest: str) -> Path:
-        """Return the directory for a source snapshot without creating it."""
-        _validate_name(digest, kind="source digest")
-        path = self._sources_dir() / digest
-        raise_if_link(path, kind="source snapshot")
-        return path
-
-    def source_ready(self, digest: str) -> bool:
-        """Return whether a source snapshot has its tree, manifest and archive."""
-        source_dir = self.source_dir(digest)
-        return all(
-            (
-                (source_dir / "tree").is_dir(),
-                (source_dir / "manifest.json").is_file(),
-                (source_dir / "snapshot.tar.gz").is_file(),
-            )
-        )
-
-    def remove_source(self, digest: str) -> None:
-        """Remove an extracted source snapshot if it exists."""
-        remove_tree(self.source_dir(digest))
-
     def new_build_dir(self, *, prefix: str = "build-") -> Path:
         """Create a fresh private build directory owned by one build."""
         self.ensure()
-        builds = self._builds_dir()
+        builds = self._root / "builds"
         path = Path(tempfile.mkdtemp(prefix=prefix, dir=builds))
         if os.name == "posix":
             with suppress(OSError):
@@ -470,98 +358,8 @@ class LocalDirectoryStore:
     def remove_build_dir(self, path: Path) -> None:
         """Remove a build directory previously returned by ``new_build_dir``."""
         target = Path(path).resolve()
-        builds = self._builds_dir().resolve()
+        builds = (self._root / "builds").resolve()
         if not target.is_relative_to(builds) or target == builds:
             msg = f"Refusing to remove build directory outside {builds}: {target}"
             raise ValueError(msg)
         remove_tree(target)
-
-    @contextmanager
-    def lock(self, key: str, timeout: float = 300.0) -> Generator[None, None, None]:
-        """Acquire an in-process and cross-process advisory lock for one key."""
-        _validate_name(key, kind="lock key")
-        self.ensure()
-        lock_path = self._locks_dir() / f"{key}.lock"
-        deadline = time.monotonic() + max(0.0, timeout)
-        thread_lock = _thread_lock_for(lock_path)
-        remaining = max(0.0, deadline - time.monotonic())
-        acquired = thread_lock.acquire(timeout=remaining)
-        if not acquired:
-            self._lock_timeout(key, lock_path, timeout)
-        try:
-            try:
-                handle = lock_path.open("a+b")
-            except OSError as error:
-                self._lock_error(key, lock_path, error)
-            with handle:
-                if os.name == "nt":
-                    handle.seek(0, os.SEEK_END)
-                    if handle.tell() == 0:
-                        handle.write(b"\0")
-                        handle.flush()
-                while True:
-                    try:
-                        acquired = _try_lock_file(handle)
-                    except OSError as error:
-                        self._lock_error(key, lock_path, error)
-                    if acquired:
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._lock_timeout(key, lock_path, timeout)
-                    time.sleep(min(_POLL_INTERVAL, remaining))
-                try:
-                    yield
-                finally:
-                    _unlock_file(handle)
-        finally:
-            thread_lock.release()
-
-    @staticmethod
-    def _lock_error(key: str, lock_path: Path, error: OSError) -> None:
-        msg = "PYTASK-STORE-303"
-        raise ProvisioningError(
-            msg,
-            f"Cannot lock {key!r} at {lock_path}: {error}",
-            phase="store",
-            remediation=(
-                "Use a store on a filesystem that supports advisory file locks "
-                "and check permissions."
-            ),
-        ) from error
-
-    @staticmethod
-    def _lock_timeout(key: str, lock_path: Path, timeout: float) -> None:
-        msg = "PYTASK-STORE-301"
-        raise ProvisioningError(
-            msg,
-            f"Timed out after {timeout:g}s waiting for lock {key!r} at {lock_path}.",
-            phase="store",
-            remediation=(
-                "Wait for the process holding the lock to finish, then retry."
-            ),
-        )
-
-
-def raise_if_link(path: Path, *, kind: str) -> None:
-    """Reject a direct symlink or reparse entry in store artifact directories."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        msg = "PYTASK-STORE-306"
-        raise ProvisioningError(
-            msg,
-            f"Cannot inspect {kind} at {path}: {exc}",
-            phase="store",
-            remediation="Check store permissions and retry.",
-        ) from exc
-    if _stat_is_link(info):
-        msg = "PYTASK-STORE-306"
-        raise ProvisioningError(
-            msg,
-            f"Refusing to use symlink or reparse point as {kind} at {path}.",
-            phase="store",
-            remediation="Remove the link and let pytask recreate the store entry.",
-        )

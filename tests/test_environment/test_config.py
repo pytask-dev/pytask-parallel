@@ -116,34 +116,30 @@ def test_configure_environments_ignores_project_store_paths(tmp_path):
     assert glob.escape(str(outside.resolve())) not in config["ignore"]
 
 
-def test_all_in_project_stores_and_local_images_are_excluded(tmp_path):
+def test_all_in_project_stores_are_ignored_by_collection(tmp_path):
     write_uv(tmp_path)
     (tmp_path / "store-a").mkdir()
     (tmp_path / "store-b").mkdir()
-    (tmp_path / "base.sif").write_bytes(b"image")
     config = config_for(
         tmp_path,
         environments={
             "first": {"type": "uv", "store": "store-a"},
             "second": {"type": "uv", "store": "store-b"},
-            "container": {
-                "type": "image",
-                "image": {"uri": "base.sif", "runtime": "apptainer"},
-            },
         },
     )
     configure_environments(config)
 
-    exclude = config["_workspace_spec"].exclude
+    ignore = config["ignore"]
     for pattern in (
         "store-a",
         "store-a/**",
         "store-b",
         "store-b/**",
-        "base.sif",
+        ".pytask",
+        ".pixi",
     ):
-        assert pattern in exclude
-        assert exclude.count(pattern) == 1
+        assert pattern in ignore
+        assert ignore.count(pattern) == 1
 
 
 def test_internal_store_contents_are_not_collected(tmp_path):
@@ -157,15 +153,18 @@ execution-engine = true
 [tool.pytask.ini_options.environments.project]
 type = "uv"
 store = "store[1]"
-
-[tool.pytask.ini_options.workspace]
-sync = false
 """,
         encoding="utf-8",
     )
     store = tmp_path / "store[1]"
     store.mkdir()
     (store / "task_internal.py").write_text("this is not valid python (\n")
+    envs = tmp_path / ".pytask" / "envs" / "project"
+    envs.mkdir(parents=True)
+    (envs / "task_env.py").write_text("this is not valid python (\n")
+    pixi_envs = tmp_path / ".pixi" / "envs" / "default"
+    pixi_envs.mkdir(parents=True)
+    (pixi_envs / "task_pixi.py").write_text("this is not valid python (\n")
     (tmp_path / "task_real.py").write_text(
         "from pytask import task\n\n\n@task\ndef task_real():\n    pass\n",
         encoding="utf-8",
@@ -194,8 +193,8 @@ def test_registered_executor_auto_detects_pixi_and_skips_work_dir(tmp_path):
 
     assert config["_environments"]["auto"].provider == "pixi"
     assert config["_named_executors"]["batch"]["environment"] == "auto"
-    assert "jobs" in config["_workspace_spec"].exclude
-    assert "jobs/**" in config["_workspace_spec"].exclude
+    assert "jobs" in config["ignore"]
+    assert "jobs/**" in config["ignore"]
 
 
 def test_config_file_parses_image_environment(tmp_path):
@@ -243,14 +242,14 @@ def test_explicit_named_environment_and_selection(tmp_path):
         environments={"test": {"type": "uv", "groups": ["test"]}},
     )
     config["_named_executors"]["batch"]["environment"] = "test"
-    config["workspace"] = {"sync": True, "exclude": ["data/**"]}
     configure_environments(config)
 
     spec = config["_environments"]["test"]
     assert spec.provider == "uv"
     assert spec.selection == Selection(groups=("test",))
-    assert config["_workspace_spec"].sync == "auto"
-    assert config["_workspace_spec"].exclude == ("data/**", "jobs", "jobs/**")
+    assert config["_workspace_spec"] == WorkspaceSpec(root=tmp_path.resolve())
+    assert "jobs" in config["ignore"]
+    assert "jobs/**" in config["ignore"]
 
 
 def test_removed_config_options_are_rejected(tmp_path):
@@ -274,19 +273,6 @@ def test_removed_config_options_are_rejected(tmp_path):
     config["_named_executors"]["batch"]["environment"] = "none"
     with pytest.raises(ValueError, match="instead of 'none'"):
         configure_environments(config)
-
-    for workspace in (
-        {"include": ["src/**"]},
-        {"respect_gitignore": False},
-        {"use_pytaskignore": False},
-        {"max_bytes": 1000},
-        {"sync": "snapshot"},
-    ):
-        config = config_for(tmp_path, workspace=workspace)
-        with pytest.raises(
-            ValueError, match=r"Unknown workspace settings|workspace\.sync"
-        ):
-            configure_environments(config)
 
 
 def test_unknown_environment_reference(tmp_path):
@@ -337,10 +323,6 @@ type = "uv"
 groups = ["test"]
 store = "store"
 
-[tool.pytask.ini_options.workspace]
-sync = false
-exclude = ["data/**"]
-
 """,
         encoding="utf-8",
     )
@@ -350,8 +332,15 @@ exclude = ["data/**"]
     assert spec.provider == "uv"
     assert spec.selection.groups == ("test",)
     assert spec.store == (tmp_path / "store").resolve()
-    assert session.config["_workspace_spec"].sync == "off"
+    assert session.config["_workspace_spec"] == WorkspaceSpec(root=tmp_path.resolve())
     assert resolve_runtime(session.config, "project") is not None
+
+
+def test_workspace_configuration_is_rejected(tmp_path):
+    write_uv(tmp_path)
+    config = config_for(tmp_path, workspace={"exclude": ["data/**"]})
+    with pytest.raises(ValueError, match=r"workspace.*no longer supported"):
+        configure_environments(config)
 
 
 def test_registration_is_per_build_and_validation_is_lazy(tmp_path):
@@ -368,7 +357,7 @@ def test_registration_is_per_build_and_validation_is_lazy(tmp_path):
     handle = resolve_runtime(config, "auto")
     assert handle is not None
     assert handle.environment.provider == "uv"
-    assert handle.workspace.exclude == ()
+    assert handle.workspace == WorkspaceSpec(root=tmp_path.resolve())
     assert not handle.environment.store.exists()
     with pytest.raises(ValueError, match="does not support"):
         configure_environments({"root": tmp_path, "_named_executors": raw})
@@ -426,8 +415,8 @@ def test_nested_deployment_policy_selection_and_fallback(tmp_path):
     assert "environment" not in named["malformed"]
     workspace = config["_workspace_spec"]
     assert isinstance(workspace, WorkspaceSpec)
-    assert "nested-scratch" in workspace.exclude
-    assert "nested-scratch/**" in workspace.exclude
+    assert "nested-scratch" in config["ignore"]
+    assert "nested-scratch/**" in config["ignore"]
 
 
 def test_work_dir_with_glob_metacharacters_is_excluded(tmp_path):
@@ -438,6 +427,5 @@ def test_work_dir_with_glob_metacharacters_is_excluded(tmp_path):
     }
     register_environment_support(config, "batch", work_dir_option="work_dir")
     configure_environments(config)
-    workspace = cast("WorkspaceSpec", config["_workspace_spec"])
-    assert glob.escape("jobs[1]") in workspace.exclude
-    assert glob.escape("jobs[1]") + "/**" in workspace.exclude
+    assert glob.escape("jobs[1]") in config["ignore"]
+    assert glob.escape("jobs[1]") + "/**" in config["ignore"]

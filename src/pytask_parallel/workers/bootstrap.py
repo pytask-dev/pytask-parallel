@@ -81,9 +81,7 @@ def plan_launch(
     extra_binds: Sequence[Path] = (),
 ) -> ProcessLaunch:
     """Translate a prepared runtime or the coordinator's interpreter into a launch."""
-    if runtime is None or (
-        runtime.environment.provider == "existing" and not runtime.workspace.digest
-    ):
+    if runtime is None or runtime.environment.provider == "existing":
         bootstrap = WorkerBootstrap(
             sys.executable,
             tuple(sys.path),
@@ -95,12 +93,10 @@ def plan_launch(
 
     activation = runtime.activate(base_env=base_env, extra_binds=extra_binds)
     paths = activation.extra_sys_path
-    if runtime.environment.provider == "existing":
-        paths = tuple(dict.fromkeys((*paths, *sys.path)))
     key = digest_json(
         (
             runtime.environment.key,
-            runtime.workspace.digest,
+            str(runtime.workspace.root),
             activation.argv_prefix,
             activation.environment,
         )

@@ -32,8 +32,8 @@ Policy lookup also understands nested executor deployment configuration (for exa
 `dask` executor with `deployment.type = "ssh"` resolves `dask:ssh`), so a factory's
 environment default follows the selected deployment without running host probes or
 provisioning during configuration. The optional directory setting excludes executor
-scratch files from snapshots. Only call `handle.prepare()` on first use when the handle
-is present.
+scratch files from task collection. Only call `handle.prepare()` on first use when the
+handle is present.
 
 The executor calls `plan_launch` with its prepared runtime, working directory and
 exported environment. The resulting `ProcessLaunch` supplies the interpreter command,
@@ -44,8 +44,8 @@ The shared-filesystem entry point
 `python -m pytask_parallel.workers.process <directory>` reads `bootstrap.json` before
 unpickling `input`. It sets the working directory, import paths and source map once per
 process. A worker can accept repeated invocations for the same runtime. Start a fresh
-interpreter when the environment or snapshot changes because Python caches imported
-modules. Only initialize processes owned by the executor.
+interpreter when the environment changes because Python caches imported modules. Only
+initialize processes owned by the executor.
 
 `WorkerInvocation` checks the runtime identity and calls pytask's `TaskWorker.run` task
 execution contract. Direct tasks arrive as serialized bytes. For a staged payload, the
@@ -57,12 +57,11 @@ private and trusted because unpickling can execute code.
 Worker process lifetime is backend-owned. A backend may keep a worker process or
 subprocess alive and send repeated invocations for the same runtime, for example Dask
 worker preload/reuse or the isolated executor's reusable subprocess, but it must start a
-fresh process when the environment or snapshot changes and must close its own resources.
-Every invocation runs through the base `TaskWorker.run` / `TaskWorker.run_async`
-contract; there are no core worker lifecycle hooks or shared session cache.
+fresh process when the environment changes and must close its own resources. Every
+invocation runs through the base `TaskWorker.run` / `TaskWorker.run_async` contract;
+there are no core worker lifecycle hooks or shared session cache.
 
-Snapshots also exclude every configured in-project scratch store and local image path,
-not only the store of the environment currently being prepared. Environment build
-directories are owned by one build and removed when that build shuts down unless the
-executor retains them for queued or uncertain jobs; source snapshots remain
-content-addressed dependency-free artifacts.
+Workers use the original project root rather than source snapshots. Native uv and Pixi
+environments persist in the project and are owned and reconciled by the package
+managers. Temporary image build directories are owned by one build and removed when that
+build shuts down unless the executor retains them for queued or uncertain jobs.

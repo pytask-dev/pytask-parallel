@@ -8,11 +8,14 @@ from typing import TYPE_CHECKING
 
 from pytask_parallel.environments.activation import environment_python
 from pytask_parallel.environments.errors import ProvisioningError
+from pytask_parallel.environments.providers.base import cleanup_created_env
 from pytask_parallel.environments.providers.base import ensure_host_target
 from pytask_parallel.environments.providers.base import failure_details
 from pytask_parallel.environments.providers.base import is_missing_tool_result
 from pytask_parallel.environments.providers.base import missing_tool_error
 from pytask_parallel.environments.providers.base import spec_from_context
+from pytask_parallel.environments.providers.paths import check_name
+from pytask_parallel.environments.providers.paths import native_environment_path
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import ProviderName
 
@@ -107,14 +110,27 @@ class UvProvider:
         target: TargetPlatform,
         *,
         key: str,
-        build_dir: Path,
+        build_dir: Path | None = None,
         project_root: Path,
         runner: CommandRunner,
         cancel: Event,
     ) -> PreparedEnvironment:
-        """Sync a locked uv environment into the build directory."""
+        """Sync a locked uv environment in the project."""
+        del build_dir
         ensure_host_target(spec, target)
-        env_root = build_dir / "env"
+        check_name(spec.name)
+        project = project_root.resolve()
+        env_root = native_environment_path(project, (".pytask", "envs", spec.name))
+        if env_root.exists() and not (env_root / "pyvenv.cfg").is_file():
+            msg = f"Refusing to sync into non-virtual-environment directory {env_root}."
+            code = "PYTASK-ENV-102"
+            raise ProvisioningError(
+                code,
+                msg,
+                phase="prepare",
+                remediation="Move the directory or choose a different name.",
+            )
+        created = not env_root.exists()
         env_root.parent.mkdir(parents=True, exist_ok=True)
         argv = [
             "uv",
@@ -126,13 +142,18 @@ class UvProvider:
         python = spec.python or (target.python_version or None)
         if python:
             argv.extend(["--python", python])
-        result = runner.run(
-            argv,
-            cwd=project_root,
-            env=_uv_env(env_root),
-            cancel=cancel,
-        )
+        try:
+            result = runner.run(
+                argv,
+                cwd=project,
+                env=_uv_env(env_root),
+                cancel=cancel,
+            )
+        except BaseException:
+            cleanup_created_env(env_root, created=created)
+            raise
         if result.returncode != 0:
+            cleanup_created_env(env_root, created=created)
             if is_missing_tool_result(result, "uv"):
                 raise missing_tool_error("uv")
             msg = f"Failed to prepare uv environment {spec.name!r}."
@@ -143,10 +164,14 @@ class UvProvider:
                 details=failure_details(result),
                 remediation=(
                     "Check uv.lock and network access, ensure `uv` is installed, "
-                    f"and run `uv lock` in {project_root} if the lock is stale."
+                    f"and run `uv lock` in {project} if the lock is stale."
                 ),
             )
         env_python, bin_dir = environment_python(env_root)
+        if not env_python.is_file():
+            cleanup_created_env(env_root, created=created)
+            msg = f"No Python interpreter found in {env_root}."
+            raise ProvisioningError("PYTASK-ENV-130", msg, phase="prepare")
         return PreparedEnvironment.from_spec(
             spec,
             key=key,

@@ -43,7 +43,7 @@ def _live_image() -> tuple[str, Path]:
 
 
 @pytest.mark.live
-def test_image_live_runs_task_from_snapshot(tmp_path: Path) -> None:
+def test_image_live_runs_task_from_original_project(tmp_path: Path) -> None:
     runtime, image = _live_image()
     project = tmp_path / "project"
     (project / "src").mkdir(parents=True)
@@ -62,19 +62,14 @@ def test_image_live_runs_task_from_snapshot(tmp_path: Path) -> None:
     )
     manager = RuntimeManager()
     try:
-        first = manager.ensure_runtime(
-            spec, WorkspaceSpec(root=project, sync="snapshot")
-        )
-        second = manager.ensure_runtime(
-            spec, WorkspaceSpec(root=project, sync="snapshot")
-        )
-        assert first.environment.key == second.environment.key
-        assert second.environment.root == first.environment.root
+        first = manager.ensure_runtime(spec, WorkspaceSpec(root=project))
+        second = manager.ensure_runtime(spec, WorkspaceSpec(root=project))
+        assert first.environment.root == second.environment.root
         assert second.environment.root.is_file()
         assert second.environment.root != image
         copied_image = second.environment.root
 
-        # The worker must import the immutable snapshot, not the modified live tree.
+        # Workers see the original project tree without snapshotting.
         (project / "src" / "helper.py").write_text(
             "VALUE = 'live-tree'\n", encoding="utf-8"
         )
@@ -98,7 +93,7 @@ def test_image_live_runs_task_from_snapshot(tmp_path: Path) -> None:
         task_result = cloudpickle.loads((job_dir / "result").read_bytes())
         assert isinstance(task_result, TaskResult)
         assert task_result.exc_info is None
-        assert output.read_text(encoding="utf-8") == "from-snapshot"
+        assert output.read_text(encoding="utf-8") == "live-tree"
         if os.name == "posix":
             assert runtime in Path(launch.process_command[0]).name
     finally:

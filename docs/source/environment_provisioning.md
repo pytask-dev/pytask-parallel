@@ -2,19 +2,31 @@
 
 # Environment provisioning
 
-Remote executors need three separate things on the worker: the right Python
-dependencies, the current project code (including uncommitted edits), and the task's
-declared input/product files. pytask-parallel keeps the last one on its existing
-`Transport` and prepares the other two lazily on first use.
+Remote executors need the right Python dependencies, the project code and the task's
+declared inputs and products on the worker. pytask-parallel keeps task inputs and
+products on its existing `Transport` and prepares the environment lazily on first use.
+The original project directory is the working tree for local and shared execution;
+pytask does not copy, archive or hash project sources.
 
 ## Requirements and selection
 
-Prepare host requirements: `uv` for uv projects, `pixi` for pixi projects, and the
-matching `apptainer` or `singularity` binary for image environments. Preparation needs
-network access unless the native package caches are already populated; workers only need
-the shared working directory, source snapshot and activation paths. The locked
-environment (or image) must contain `pytask`, `pytask-parallel`, and `cloudpickle` so a
-worker can start; otherwise the worker fails with an import error in its job log.
+Worker requirements depend on the selected environment:
+
+- `uv`: `uv` is needed where preparation runs (local machine or prepare host). Workers
+  launch the prepared interpreter directly and do not need `uv`. On Unix, uv
+  environments link to a base Python interpreter that must also be accessible at the
+  same absolute path on workers.
+- `pixi`: `pixi` is needed where preparation runs and on every worker, because workers
+  launch through `pixi run`. The project and `.pixi/envs/<environment>` must be visible
+  at the same absolute paths on all hosts; Pixi environments are not relocatable.
+- `image`: the `apptainer` or `singularity` runtime is needed on the prepare host and
+  workers.
+- `existing`: workers use an already available interpreter or `remote_python`.
+
+Prepare hosts need access to the native package caches or network; workers do not
+download packages. The selected environment must contain `pytask`, `pytask-parallel`,
+`cloudpickle` and the task dependencies, or the worker fails with an import error in its
+job log.
 
 During configuration validation, executors opting into automatic provisioning look for
 `uv.lock` or `pixi.lock` in the project root:
@@ -28,11 +40,11 @@ Use `environment = "existing"` on an executor to opt out explicitly. Naming `"au
 `"existing"` as an environment table name is reserved. Coiled manages its own
 environments and is not modified by this layer.
 
-pytask owns environment selection, source snapshots, activation and traceback mapping.
-Dependency provisioning, validation, installation, interpreter discovery and package
-caching are delegated to `uv` and `pixi`. pytask does not fingerprint manifests or
-lockfiles, keep a persistent installation cache, repair cached environments, or parse
-lockfiles. Each build uses native locked commands in isolated build directories.
+The user is responsible for keeping project sources, environment specifications and
+installed environments stable for the duration of a build, including outstanding remote
+jobs. pytask does not monitor the project, snapshot sources, fingerprint environments,
+write validity markers or repair environments. Package managers own installation, reuse
+and activation.
 
 ## Configuration
 
@@ -50,93 +62,74 @@ type = "auto"                # auto | uv | pixi | image
 # extras = ["plotting"]      # optional uv extras
 # pixi_environment = "default"
 # python = "3.12"            # optional interpreter requested from the tool
-# store = "$SCRATCH/.pytask-store"
+# store = "$SCRATCH/.pytask-store"  # temporary image preparation directory
 # image = { uri = "docker://...@sha256:...", runtime = "apptainer" }
-
-[tool.pytask.ini_options.workspace]
-sync = true                  # automatic snapshots (managed envs); false disables
-# exclude = ["data/**"]
-
 ```
 
 Local pools and threads keep using the current interpreter. `uv` selection passes the
 listed `groups` and `extras` to uv. For pixi, the `default` environment is selected when
-`pixi_environment` is omitted; select another declared environment explicitly. The
-prepared environment is exactly the locked project environment; no additional packages
-are installed afterward. Project-manifest validation is delegated to `uv` and `pixi`;
-failures are reported with the tool output. uv sync runs against the project root. The
-pixi adapter copies only the manifest and lockfile into its isolated build context, so
-projects that require additional files, workspace members or local path dependencies are
-validated by pixi against that context and may fail rather than silently producing an
-incomplete environment. Pixi activation scripts are not replayed on workers; if pixi
-reports activation scripts in its frozen shell hook, preparation fails with
-`PYTASK-ENV-104`.
+`pixi_environment` is omitted; select another declared environment explicitly. Project
+manifest and lock validation are delegated to `uv` and `pixi` in locked mode. No
+additional packages are installed by pytask.
 
-## Prepare once per build, activate offline
+## Prepare once per build, launch offline
 
 1. **Configuration/detection** checks manifest and lockfile presence. Every declared
-   environment is resolved here, even if no task uses it, without running package
-   managers or parsing lockfiles.
+   environment is resolved here without running package managers or parsing lockfiles.
 
-1. **Source snapshot** lazily hashes and archives the working tree (tracked, staged,
-   unstaged and untracked files, respecting ignore rules) into a content-addressed
-   `sources/<digest>/tree` directory on first submission. Configured stores and executor
-   scratch directories inside the project are excluded automatically. Source snapshots
-   are independent of environment preparation and reused when their manifest digest
-   matches.
+1. **Environment preparation** runs lazily once per requested environment and target in
+   each build:
 
-1. **Environment preparation** happens lazily once per build for each requested
-   environment and target, in a private build directory under `<store>/builds/` owned by
-   that build:
+   - uv runs `uv sync --locked --no-install-project` in the original project root with
+     `UV_PROJECT_ENVIRONMENT=.pytask/envs/<configured-name>`, passing selected groups,
+     extras and an explicit `--python` request when configured. The project `.venv` is
+     never used or modified.
+   - pixi runs `pixi install --locked -e <environment>` in the original project root and
+     uses the native `.pixi/envs/<environment>` directory. This preserves local path
+     dependencies and workspace members.
+   - the image provider copies a local `.sif` or pulls a remote image into a temporary
+     build directory under the configured store.
 
-   - uv runs `uv sync --locked --no-install-project` into the build directory's isolated
-     environment, passing selected groups, extras and an explicit `--python` request
-     when configured;
-   - pixi copies the manifest and `pixi.lock` into a private context directory inside
-     the build directory, runs `pixi install --locked -e <environment>`, and obtains the
-     environment variables and PATH prefixes from
-     `pixi shell-hook --json --frozen --offline -e <environment>`;
-   - the image provider copies a local `.sif` or pulls a remote image into the build
-     directory.
+   Native environments persist in the project across builds and are never removed by
+   pytask. A failed fresh preparation removes the partial directory it created;
+   pre-existing environments are left for the package manager to reconcile on the next
+   preparation. Locked commands validate lock freshness and platform compatibility;
+   failures are wrapped with the tool output and redacted for credentials. A requested
+   target must match the preparation host (`PYTASK-ENV-120`).
 
-   The native tools use their normal user package caches. Their locked modes validate
-   lock freshness and package/platform compatibility; failures are wrapped with the tool
-   output. A requested target must match the preparation host (`PYTASK-ENV-120`). When
-   the build shuts down, build directories owned by that build are removed unless the
-   owning executor must retain them because queued or uncertain jobs still reference
-   them. Environments are not reused across builds; a new build invokes the native
-   locked command again. Source snapshots remain content-addressed artifacts; they are
-   published atomically only after their tree, manifest and archive are complete.
+1. **Activation** produces offline launch data:
 
-1. **Activation** is pure data: interpreter/container command prefix, environment
-   variable delta, `PYTHONPATH` and `source_map`. It never invokes `uv`, `pixi`,
-   `conda`, `pip` or `apptainer pull` on compute nodes.
+   - uv launches the prepared interpreter directly with `VIRTUAL_ENV` and the
+     environment's `PATH` prefix. `uv` is not invoked on workers.
+   - pixi launches
+     `pixi run --as-is --executable -e <environment> --manifest-path <manifest> <absolute-env-interpreter>`.
+     `--as-is` prevents lock or environment mutation, `--executable` bypasses Pixi task
+     resolution, and the absolute interpreter path ensures a missing environment fails
+     instead of falling back to a host Python. Pixi activation scripts and conda
+     activation are applied natively on the worker.
+   - the image provider binds the original project root into the container and runs the
+     configured image runtime.
+   - the existing provider uses the current interpreter or a configured remote
+     interpreter.
 
-The configured `store` (default `.pytask/store`, relative to the project root) holds
-source snapshots and short-lived per-build directories (`builds/`) and locks. It does
-not hold pytask-managed package caches, environment metadata, leases or garbage
-collection. Short source-snapshot publication locks use OS advisory file locks; on a
-shared filesystem the store must be visible at the same absolute path on the
-coordinator/submission host and compute nodes and the filesystem must support those
-locks. On Unix, uv environments link to a base Python interpreter that must also be
-accessible at the same path on compute nodes. Local image files configured inside the
-project are excluded from source snapshots.
+No source snapshots, archives or content hashes are created. Workers run in the original
+project directory, which must be visible at the same absolute path on the coordinator
+and all shared-filesystem workers. Internal paths (`.pytask`, `.pixi`, configured stores
+and executor work directories) are ignored by task collection. Relative undeclared file
+I/O and declared task paths keep their normal meaning.
 
-## Project code
+The top-level project itself is not installed into managed environments; the project
+root and optional `src/` directory are added to `PYTHONPATH`. Distribution metadata,
+console entry points and compiled assets of the top-level project are therefore not
+provided by pytask. Workspace and local path dependencies are handled by the native
+package manager in the original project root.
 
-Snapshots freeze the code used for a build. Workers import from the snapshot instead of
-reading live project files, and traceback frames are remapped to the snapshot so source
-excerpts match the frozen code. The worker's working directory remains the live project
-root, so relative undeclared file I/O and declared task paths keep their normal meaning
-on shared storage. Source-only changes create a new snapshot without changing the
-prepared dependency environment within the same build.
-
-The snapshot does not install the top-level project itself into the environment; the
-project root and optional `src/` directory are added to `PYTHONPATH` instead.
-Distribution metadata, console entry points and compiled assets of the top-level project
-are therefore not provided by pytask. Dependency layouts such as workspaces and local
-path dependencies follow the behavior of the native tool in the preparation context
-described above.
+The configured `store` (default `.pytask/store`) is used only for temporary image
+preparation directories in this implementation; uv and pixi use their native project
+locations. It does not hold package caches, environment metadata, leases or garbage
+collection. On a shared filesystem the project and store must be visible at identical
+absolute paths on the coordinator and compute nodes. Image build directories are owned
+by the build and removed on clean shutdown unless retained for uncertain jobs.
 
 ## Prebuilt container images
 
@@ -152,33 +145,34 @@ image = { uri = "docker://ghcr.io/org/project@sha256:...", runtime = "apptainer"
 Local `.sif` files are resolved relative to the project root and copied into the build
 directory during preparation. Remote URIs are pulled into the build directory on the
 prepare host; pin immutable digests for reproducible remote images. Workers run
-`apptainer exec --bind <snapshot>:<snapshot> --bind <project>:<project> <sif> python`,
-so the image must contain the project dependencies, `pytask`, and `pytask-parallel`, and
-provide `python` on its `PATH`. Apptainer must be available on the prepare host and
-compute nodes; image pulls never happen in jobs. The exported host environment is
-preserved inside the container. The image build directory is owned by the build and
-removed on clean shutdown.
+`apptainer exec --bind <project>:<project> <sif> python`, so the image must contain the
+project dependencies, `pytask`, and `pytask-parallel`, and provide `python` on its
+`PATH`. Apptainer must be available on the prepare host and compute nodes; image pulls
+never happen in jobs. The exported host environment is preserved inside the container.
+The image build directory is owned by the build and removed on clean shutdown.
 
 Opt-in live coverage is provided by `tests/test_environment/test_image_live.py`. It
 builds a small test SIF from `tests/fixtures/apptainer/Dockerfile`, sets
-`PYTASK_LIVE_APPTAINER=1` and `PYTASK_LIVE_APPTAINER_IMAGE`, and verifies snapshot
-isolation, build-local image copying and cleanup, and worker execution through the real
-Apptainer/Singularity runtime. Real uv and Pixi coverage lives in
+`PYTASK_LIVE_APPTAINER=1` and `PYTASK_LIVE_APPTAINER_IMAGE`, and verifies build-local
+image copying and cleanup, original-project binding and worker execution through the
+real Apptainer/Singularity runtime. Real uv and Pixi coverage lives in
 `tests/test_environment/test_live.py` and runs with `PYTASK_LIVE_UV=1` and
 `PYTASK_LIVE_PIXI=1`.
 
 ## Errors and limits
 
-Provisioning failures use structured `PYTASK-ENV-*`, `PYTASK-WORKSPACE-*` and
-`PYTASK-STORE-*` errors with the failing phase, command output tail and a remediation
-hint. One provisioning failure stops the build rather than repeating the same failure
-for every task. Lock freshness and project validation errors reported by uv or pixi are
-wrapped with the tool output and redacted for credentials.
+Provisioning failures use structured `PYTASK-ENV-*` and `PYTASK-STORE-*` errors with the
+failing phase, command output tail and remediation hint. One provisioning failure stops
+the build rather than repeating the same failure for every task. Lock freshness and
+project validation errors reported by uv or pixi are wrapped with tool output and
+redacted for credentials.
 
 Current limits: preparation runs on the execution host and uses that host's platform;
-the source store must be shared at identical absolute paths for shared-filesystem
-executors. Shared-filesystem directory environments are the default. Executors opting
-into provisioning consume the same pure `RuntimeHandle` / `Activation` contract; remote
-host preparation layers are added by their owning executor integrations.
-Apptainer/Singularity images are a separate experimental provider described above and do
-not share the uv/Pixi provider adapters.
+the project must be visible at identical absolute paths for shared-filesystem executors.
+Native uv and Pixi environments are persistent project directories owned by the package
+manager; concurrent builds modifying the same environment are outside pytask's
+guarantees. Pixi activation scripts are executed by `pixi run` on workers as normal Pixi
+behavior. Executors opting into provisioning consume the same pure `RuntimeHandle` /
+`Activation` contract; remote host preparation layers are added by their owning executor
+integrations. Apptainer/Singularity images are a separate experimental provider
+described above and do not share the uv/Pixi provider adapters.

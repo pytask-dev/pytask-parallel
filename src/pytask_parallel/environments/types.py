@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 ProviderName = Literal["uv", "pixi", "existing", "image"]
 ProviderSelection = ProviderName | Literal["auto"]
 ImageRuntime = Literal["apptainer", "singularity"]
-WorkspaceSync = Literal["auto", "snapshot", "off"]
 PROVIDER_NAMES: tuple[ProviderName, ...] = ("uv", "pixi", "existing", "image")
 SCHEMA_VERSION = 1
 
@@ -162,15 +161,9 @@ class Selection:
 
 @dataclass(frozen=True)
 class WorkspaceSpec:
-    """How the local working tree is snapshotted for remote workers."""
+    """Identify the project root used by workers."""
 
     root: Path
-    sync: WorkspaceSync = "auto"
-    respect_gitignore: bool = True
-    use_pytaskignore: bool = True
-    include: tuple[str, ...] = ()
-    exclude: tuple[str, ...] = ()
-    max_bytes: int | None = 200 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -211,12 +204,9 @@ class EnvironmentSpec:
 
 @dataclass(frozen=True)
 class PreparedWorkspace:
-    """An immutable working-tree snapshot stored on the prepare host."""
+    """The original project root used by workers."""
 
-    digest: str
     root: Path
-    archive: Path | None = None
-    manifest_path: Path | None = None
     source_map: Mapping[str, str] = field(default_factory=dict)
 
 

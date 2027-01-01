@@ -35,7 +35,7 @@ class ExistingProvider:
         target: TargetPlatform,
         *,
         key: str,
-        build_dir: Path,
+        build_dir: Path | None = None,
         project_root: Path,
         runner: CommandRunner,
         cancel: Event,

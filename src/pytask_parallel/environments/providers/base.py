@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 from typing import Protocol
 
 from pytask_parallel.environments.errors import ProvisioningError
 from pytask_parallel.environments.runner import redact_text
+from pytask_parallel.environments.store import remove_tree
 from pytask_parallel.environments.types import EnvironmentSpec
 from pytask_parallel.environments.types import ProviderName
 from pytask_parallel.environments.types import local_target_platform
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Provider",
+    "cleanup_created_env",
     "ensure_host_target",
     "failure_details",
     "is_missing_tool_result",
@@ -46,12 +49,12 @@ class Provider(Protocol):
         target: TargetPlatform,
         *,
         key: str,
-        build_dir: Path,
+        build_dir: Path | None = None,
         project_root: Path,
         runner: CommandRunner,
         cancel: Event,
     ) -> PreparedEnvironment:
-        """Materialize the environment inside an isolated build directory."""
+        """Prepare or reuse the native environment."""
 
 
 def spec_from_context(
@@ -140,3 +143,11 @@ def missing_tool_error(tool: str, *, log_path: Path | None = None) -> Provisioni
             "or use a prebuilt image or environment = 'existing'."
         ),
     )
+
+
+def cleanup_created_env(env_root: Path, *, created: bool) -> None:
+    """Remove a partially prepared environment created by this attempt."""
+    if not created:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        remove_tree(env_root)

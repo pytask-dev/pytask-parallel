@@ -66,7 +66,7 @@ def _run_activation_python(manager: RuntimeManager, spec, project: Path) -> str:
 
 
 @pytest.mark.live
-def test_uv_real_sync_activation_cleanup_and_lock_error(tmp_path: Path) -> None:
+def test_uv_real_sync_activation_persistence_and_lock_error(tmp_path: Path) -> None:
     _enabled("PYTASK_LIVE_UV", "uv")
     project = tmp_path / "project"
     project.mkdir()
@@ -79,7 +79,7 @@ requires-python = ">=3.11"
 """,
         encoding="utf-8",
     )
-    (project / "helper.py").write_text("VALUE = 'snapshot-uv'\n", encoding="utf-8")
+    (project / "helper.py").write_text("VALUE = 'live-uv'\n", encoding="utf-8")
     lock = _run(["uv", "lock"], cwd=project)
     assert lock.returncode == 0, lock.stdout + lock.stderr
 
@@ -95,16 +95,16 @@ requires-python = ">=3.11"
     spec = replace(UvProvider().resolve(context), python=sys.executable)
     manager = RuntimeManager()
     try:
-        assert _run_activation_python(manager, spec, project) == "snapshot-uv"
-        build_dirs = list((store / "builds").iterdir())
-        assert len(build_dirs) == 1
-        assert build_dirs[0].is_dir()
+        assert _run_activation_python(manager, spec, project) == "live-uv"
+        env_root = project / ".pytask" / "envs" / "uv"
+        assert env_root.is_dir()
+        assert not (store / "builds").exists()
     finally:
         manager.close()
     assert not (project / ".venv").exists()
-    assert not list((store / "builds").iterdir())
+    assert env_root.is_dir()
 
-    # A stale lock is reported by uv and leaves no owned build directory behind.
+    # A stale lock is reported by uv and leaves the persistent env untouched.
     (project / "pyproject.toml").write_text(
         """\
 [project]
@@ -120,12 +120,15 @@ dependencies = ["example-not-a-real-package>=1"]
         second.ensure_runtime(spec, WorkspaceSpec(root=project))
     assert exc_info.value.code == "PYTASK-ENV-130"
     assert "lock" in str(exc_info.value).casefold()
-    assert not list((store / "builds").iterdir())
+    assert env_root.is_dir()
+    assert not (store / "builds").exists()
     second.close()
 
 
 @pytest.mark.live
-def test_pixi_real_install_activation_cleanup_and_lock_error(tmp_path: Path) -> None:
+def test_pixi_real_install_activation_persistence_and_lock_error(
+    tmp_path: Path,
+) -> None:
     _enabled("PYTASK_LIVE_PIXI", "pixi")
     project = tmp_path / "project"
     project.mkdir()
@@ -140,7 +143,7 @@ platforms = [{platform_name!r}]
 python = "3.12.*"
 """
     (project / "pixi.toml").write_text(manifest, encoding="utf-8")
-    (project / "helper.py").write_text("VALUE = 'snapshot-pixi'\n", encoding="utf-8")
+    (project / "helper.py").write_text("VALUE = 'live-pixi'\n", encoding="utf-8")
     lock = _run(
         ["pixi", "lock", "--manifest-path", str(project / "pixi.toml")],
         cwd=project,
@@ -160,14 +163,31 @@ python = "3.12.*"
     spec = PixiProvider().resolve(context)
     manager = RuntimeManager()
     try:
-        assert _run_activation_python(manager, spec, project) == "snapshot-pixi"
-        build_dirs = list((store / "builds").iterdir())
-        assert len(build_dirs) == 1
-        assert build_dirs[0].is_dir()
+        runtime = manager.ensure_runtime(spec, WorkspaceSpec(root=project))
+        assert _run_activation_python(manager, spec, project) == "live-pixi"
+        env_root = project / ".pixi" / "envs" / "default"
+        assert env_root.is_dir()
+        assert not (store / "builds").exists()
+
+        # A missing native environment fails instead of falling back to a host Python.
+        activation = runtime.activate(base_env=os.environ)
+        backup = env_root.with_name("default.backup")
+        env_root.replace(backup)
+        try:
+            env = dict(os.environ)
+            env.update(activation.environment)
+            missing = _run(
+                [*activation.argv_prefix, "-c", "import helper; print(helper.VALUE)"],
+                cwd=runtime.workspace.root,
+                env=env,
+            )
+            assert missing.returncode != 0
+            assert "live-pixi" not in missing.stdout
+        finally:
+            backup.replace(env_root)
     finally:
         manager.close()
-    assert not (project / ".pixi").exists()
-    assert not list((store / "builds").iterdir())
+    assert env_root.is_dir()
 
     (project / "pixi.toml").write_text(
         manifest.replace('python = "3.12.*"', 'python = "3.99.*"'),
@@ -178,5 +198,6 @@ python = "3.12.*"
         second.ensure_runtime(spec, WorkspaceSpec(root=project))
     assert exc_info.value.code == "PYTASK-ENV-130"
     assert "lock" in str(exc_info.value).casefold()
-    assert not list((store / "builds").iterdir())
+    assert env_root.is_dir()
+    assert not (store / "builds").exists()
     second.close()

@@ -42,6 +42,7 @@ class ImageProvider:
     """Use a prebuilt Apptainer/Singularity image as the environment."""
 
     name: ProviderName = "image"
+    needs_build_dir = True
 
     def resolve(self, context: ResolveContext) -> EnvironmentSpec:
         """Resolve an image configuration without running container tools."""
@@ -85,13 +86,17 @@ class ImageProvider:
         target: TargetPlatform,
         *,
         key: str,
-        build_dir: Path,
+        build_dir: Path | None = None,
         project_root: Path,
         runner: CommandRunner,
         cancel: Event,
     ) -> PreparedEnvironment:
         """Copy a local image or pull a remote image into the build directory."""
         ensure_host_target(spec, target)
+        if build_dir is None:
+            msg = "Image preparation requires a build directory."
+            code = "PYTASK-ENV-191"
+            raise ProvisioningError(code, msg, phase="prepare")
         build_dir.mkdir(parents=True, exist_ok=True)
         image_path = build_dir / "image.sif"
         uri = spec.image_uri or ""

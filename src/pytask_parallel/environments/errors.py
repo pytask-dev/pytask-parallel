@@ -8,9 +8,7 @@ from typing import Literal
 if TYPE_CHECKING:
     from pathlib import Path
 
-ErrorPhase = Literal[
-    "config", "detect", "store", "prepare", "verify", "snapshot", "activate"
-]
+ErrorPhase = Literal["config", "detect", "store", "prepare", "verify", "activate"]
 
 
 class ProvisioningError(RuntimeError):

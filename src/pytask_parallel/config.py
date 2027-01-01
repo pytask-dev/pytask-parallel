@@ -64,9 +64,18 @@ def pytask_parse_config(config: dict[str, Any]) -> None:
     config["delay"] = 0.1
 
 
+def _add_internal_ignores(config: dict[str, Any]) -> None:
+    ignore = config.get("ignore")
+    if isinstance(ignore, list):
+        for pattern in (".pytask", ".pytask/**", ".pixi", ".pixi/**"):
+            if pattern not in ignore:
+                ignore.append(pattern)
+
+
 @hookimpl(trylast=True)
 def pytask_post_parse(config: dict[str, Any]) -> None:
     """Register the parallel backend if debugging is not enabled."""
+    _add_internal_ignores(config)
     if is_experimental_execution(config):
         # A fresh worker may still be importing transport during plugin discovery.
         from pytask_parallel import adapters  # noqa: PLC0415

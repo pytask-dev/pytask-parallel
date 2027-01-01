@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import importlib
 import pkgutil
+from functools import cache
 from typing import TYPE_CHECKING
 from typing import Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from types import ModuleType
 
     from pytask import Session
 
 
-def iter_modules() -> Iterator[ModuleType]:
-    """Yield optional executor modules in deterministic order."""
-    for info in sorted(pkgutil.iter_modules(__path__), key=lambda item: item.name):
-        yield importlib.import_module(f"{__name__}.{info.name}")
+@cache
+def iter_modules() -> tuple[ModuleType, ...]:
+    """Discover executor modules once, keeping per-build hooks uncached."""
+    return tuple(
+        importlib.import_module(f"{__name__}.{info.name}")
+        for info in sorted(pkgutil.iter_modules(__path__), key=lambda item: item.name)
+    )
 
 
 def register_executors(config: dict[str, Any]) -> None:

@@ -107,7 +107,6 @@ class RuntimeManager:
         self._environment_futures: dict[
             EnvironmentSpec, Future[PreparedEnvironment]
         ] = {}
-        self._environments: dict[EnvironmentSpec, PreparedEnvironment] = {}
         self._owned_builds: list[tuple[LocalDirectoryStore, Path]] = []
         self._runner = LocalRunner()
         self._shutdown = Event()
@@ -285,9 +284,6 @@ class RuntimeManager:
         store = self.store(store_root)
         with self._lock:
             self._ensure_open()
-            cached = self._environments.get(env_spec)
-            if cached is not None:
-                return cached
             future = self._environment_futures.get(env_spec)
             leader = future is None
             if future is None:
@@ -306,8 +302,6 @@ class RuntimeManager:
         except BaseException as error:
             future.set_exception(error)
             raise
-        with self._lock:
-            self._environments[env_spec] = prepared
         future.set_result(prepared)
         return prepared
 
@@ -372,15 +366,7 @@ class RuntimeManager:
         sync: WorkspaceSync = workspace.sync
         if sync == "auto":
             sync = "off" if env_spec.provider == "existing" else "snapshot"
-        effective_workspace = WorkspaceSpec(
-            root=workspace.root,
-            sync=sync,
-            respect_gitignore=workspace.respect_gitignore,
-            use_pytaskignore=workspace.use_pytaskignore,
-            include=workspace.include,
-            exclude=workspace.exclude,
-            max_bytes=workspace.max_bytes,
-        )
+        effective_workspace = replace(workspace, sync=sync)
         store_root = self._store_root(env_spec)
         effective_workspace = self._workspace_with_store_excludes(
             effective_workspace, store_root

@@ -36,6 +36,38 @@ def is_link_like(path: Path) -> bool:
     return _stat_is_link(info)
 
 
+def _is_within_project(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_store_components(
+    path: Path, lexical_root: Path, resolved_root: Path
+) -> None:
+    current = Path(path.anchor) if path.anchor else Path()
+    roots = (lexical_root, resolved_root)
+    for part in path.parts:
+        if part == path.anchor or part in {"", "."}:
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        current = current / part
+        if current in roots or not any(
+            _is_within_project(current, root) for root in roots
+        ):
+            continue
+        if is_link_like(current):
+            msg = (
+                f"Environment store path {path} must not contain symlinks "
+                "inside the project."
+            )
+            raise ValueError(msg)
+
+
 def resolve_store_path(value: object, root: Path) -> Path:
     """Resolve a configured scratch store path against a project root."""
     if value is None:
@@ -47,25 +79,10 @@ def resolve_store_path(value: object, root: Path) -> Path:
     path = expanded if expanded.is_absolute() else root / expanded
     if not path.is_absolute():
         path = Path.cwd() / path
+    absolute_root = root if root.is_absolute() else Path.cwd() / root
+    lexical_root = Path(os.path.normpath(absolute_root))
     resolved_root = root.resolve()
-    current = Path(path.anchor) if path.anchor else Path()
-    for part in path.parts:
-        if part == path.anchor or part in {"", "."}:
-            continue
-        if part == "..":
-            current = current.parent
-            continue
-        current = current / part
-        try:
-            current.relative_to(resolved_root)
-        except ValueError:
-            continue
-        if current != resolved_root and is_link_like(current):
-            msg = (
-                f"Environment store path {path} must not contain symlinks "
-                "inside the project."
-            )
-            raise ValueError(msg)
+    _validate_store_components(path, lexical_root, resolved_root)
     resolved = path.resolve()
     if resolved == resolved_root:
         msg = (

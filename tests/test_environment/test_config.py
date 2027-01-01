@@ -193,6 +193,32 @@ def test_symlinked_store_path_inside_project_is_rejected(tmp_path):
         configure_environments(config)
 
 
+def test_linked_project_root_alias_rejects_linked_store(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    write_uv(project)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        if os.name == "nt":
+            import _winapi  # noqa: PLC0415
+
+            _winapi.CreateJunction(str(outside), str(project / "envstore"))
+            _winapi.CreateJunction(str(project), str(alias))
+        else:
+            (project / "envstore").symlink_to(outside, target_is_directory=True)
+            alias.symlink_to(project, target_is_directory=True)
+    except (ImportError, OSError):
+        pytest.skip("directory links are unavailable")
+    config = config_for(
+        alias,
+        environments={"custom": {"type": "uv", "store": "envstore"}},
+    )
+    with pytest.raises(ValueError, match="must not contain symlinks"):
+        configure_environments(config)
+
+
 def test_registered_executor_auto_detects_pixi_and_skips_work_dir(tmp_path):
     write_pixi(tmp_path)
     config = config_for(tmp_path)

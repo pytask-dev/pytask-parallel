@@ -25,13 +25,14 @@ Compute nodes must see the same absolute paths for shared products, job files an
 environment prepared for the build. By default the backend uses the `auto` environment
 policy: without a lockfile it runs the submitting interpreter directly using the
 existing environment, while with a `uv.lock` or `pixi.lock` in the project root it
-prepares a frozen dependency environment and a working-tree source snapshot on first
-submission and activates them offline on compute nodes. No shell profile is sourced.
+prepares the project environment natively once per build on first submission and
+activates it offline on compute nodes. Workers use the original project root, which must
+be visible at the same absolute path on compute nodes. No shell profile is sourced.
 
 Set `environment = "existing"` on the executor to keep using your preinstalled
 environment, or `environment = "project"` to select a named environment defined under
-`[tool.pytask.ini_options.environments.project]`. Custom `work_dir` directories inside
-the project are excluded from source snapshots.
+`[tool.pytask.ini_options.environments.project]`. Internal environment directories and
+custom `work_dir` directories inside the project are ignored by task collection.
 
 ## Submit your first task
 
@@ -242,7 +243,7 @@ The API exposes the same operations as `SlurmBackend.inspect_jobs()`,
 Before dispatching any tasks, including local tasks, pytask checks prior job records in
 each configured Slurm `work_dir`. This check runs for every configured Slurm executor,
 even when no task routes to that profile. `work_dir` expands `~` and environment
-variables and is anchored at the project root; workspace snapshot exclusion uses the
+variables and is anchored at the project root; task collection ignore patterns use the
 same expansion. Existing paths are validated before their records are read: symlinked
 paths, non-directories, work directories with group or world permissions, and POSIX
 ancestor directories that are owned by another user or writable by group or others

@@ -36,7 +36,6 @@ from pytask_parallel.environments.config import register_environment_support
 from pytask_parallel.environments.manager import PreparedRuntime
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import PreparedWorkspace
-from pytask_parallel.environments.types import WorkspaceSpec
 from pytask_parallel.executors.slurm import adapter as slurm_adapters
 from pytask_parallel.executors.slurm import cli as slurm_cli
 from pytask_parallel.executors.slurm import create_slurm_executor
@@ -75,11 +74,7 @@ def make_runtime(tmp_path):
         environment={"VIRTUAL_ENV": str(env_root)},
         source_roots=(".",),
     )
-    workspace = PreparedWorkspace(
-        digest="digest",
-        root=source,
-        source_map={str(tmp_path / "original"): str(source)},
-    )
+    workspace = PreparedWorkspace(root=source)
     return PreparedRuntime(prepared_env, workspace)
 
 
@@ -113,17 +108,18 @@ def test_slurm_backend_prepares_lazily_and_uses_activation(tmp_path, monkeypatch
     del job
     kwargs = client.JobSubmitDescription.call_args.kwargs
     assert handle.calls == 1
-    assert kwargs["working_directory"] == str(tmp_path / "original")
+    assert kwargs["working_directory"] == str(runtime.workspace.root)
     assert kwargs["environment"]["VIRTUAL_ENV"] == str(runtime.environment.root)
     assert str(runtime.workspace.root) in kwargs["environment"]["PYTHONPATH"]
-    assert kwargs["environment"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert str(runtime.environment.executable) in kwargs["script"]
     directory = Path(kwargs["standard_output"]).parent
     assert "-m pytask_parallel.workers.process" in kwargs["script"]
     bootstrap = WorkerBootstrap.read(directory)
     assert bootstrap.import_paths == (str(runtime.workspace.root),)
-    assert bootstrap.source_map == runtime.workspace.source_map
-    assert bootstrap.working_directory == str(tmp_path / "original")
+    assert bootstrap.source_map == {
+        str(runtime.workspace.root): str(runtime.workspace.root)
+    }
+    assert bootstrap.working_directory == str(runtime.workspace.root)
     assert not bootstrap.replace_paths
     assert (directory / "input").is_file()
     client.Jobs.load.return_value = {}
@@ -192,9 +188,7 @@ def test_slurm_activation_merges_exported_env_and_launcher(tmp_path, monkeypatch
     backend.shutdown()
 
 
-def test_slurm_existing_provider_without_snapshot_restores_imports(
-    tmp_path, monkeypatch
-):
+def test_slurm_existing_provider_restores_imports(tmp_path, monkeypatch):
     source = tmp_path / "project"
     source.mkdir()
     prepared_env = PreparedEnvironment(
@@ -202,7 +196,7 @@ def test_slurm_existing_provider_without_snapshot_restores_imports(
         provider="existing",
         root=source,
     )
-    workspace = PreparedWorkspace(digest="", root=source)
+    workspace = PreparedWorkspace(root=source)
     runtime = PreparedRuntime(
         prepared_env, workspace, fallback_python=Path(sys.executable)
     )
@@ -280,7 +274,8 @@ def test_slurm_default_environment(tmp_path, provider):
     assert session.config["_environments"]["auto"].provider == provider
     options = session.config["_named_executors"]["batch"]
     assert options.get("environment") == (None if provider == "existing" else "auto")
-    assert "jobs/**" in session.config["_workspace_spec"].exclude
+    assert "jobs" in session.config["ignore"]
+    assert "jobs/**" in session.config["ignore"]
 
 
 def test_slurm_existing_skips_ambiguous_detection(tmp_path):
@@ -309,9 +304,8 @@ def test_slurm_work_dir_expands_environment_variables(tmp_path, monkeypatch):
         config, "slurm", default="existing", work_dir_option="work_dir"
     )
     configure_environments(config)
-    workspace = cast("WorkspaceSpec", config["_workspace_spec"])
-    assert "env-job-dir/jobs" in workspace.exclude
-    assert "env-job-dir/jobs/**" in workspace.exclude
+    assert "env-job-dir/jobs" in config["ignore"]
+    assert "env-job-dir/jobs/**" in config["ignore"]
     session = Mock(config=config)
     executor = create_slurm_executor(
         session, worker=Mock(), work_dir="$PYTASK_SLURM_ENV_DIR/jobs"
@@ -571,11 +565,7 @@ def test_slurm_image_job_binds_staged_job_directory(tmp_path, monkeypatch):
         root=image,
         launch_prefix=("apptainer", "exec", str(image), "python"),
     )
-    workspace = PreparedWorkspace(
-        digest="digest",
-        root=source,
-        source_map={str(tmp_path / "original"): str(source)},
-    )
+    workspace = PreparedWorkspace(root=source)
     runtime = PreparedRuntime(prepared_env, workspace)
     handle = FakeHandle(runtime)
     monitor = SlurmMonitor(100)

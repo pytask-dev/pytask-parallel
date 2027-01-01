@@ -10,7 +10,8 @@ python -m experiments.slurm_local
 ```
 
 On one cloud computer, 500 simulated submissions with 64 KiB payloads took 0.72 s. This
-excludes worker execution, snapshot creation, real RPCs and shared network storage.
+excludes worker execution, environment preparation, real RPCs and shared network
+storage.
 
 ## Cluster checks
 

@@ -110,10 +110,10 @@ def test_throttled_submissions_are_spaced_without_blocking_submit(tmp_path):
     release_first = Event()
 
     def description(**kwargs):
-        if not submitted:
+        submitted.append((kwargs, time.monotonic()))
+        if len(submitted) == 1:
             first_started.set()
             assert release_first.wait(5)
-        submitted.append((kwargs, time.monotonic()))
         number = 100 + len(submitted)
         return SimpleNamespace(submit=lambda: number)
 

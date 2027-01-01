@@ -174,7 +174,11 @@ def new_job(
 
 
 def send_job(
-    backend: SlurmBackend, job: SlurmJob, staged: StagedSubmission
+    backend: SlurmBackend,
+    job: SlurmJob,
+    staged: StagedSubmission,
+    *,
+    limiter: SubmissionLimiter | None = None,
 ) -> SlurmJob:
     """Submit one staged task and register its future with the monitor."""
     name = make_job_name(staged.directory.name, staged.task_name)
@@ -196,6 +200,8 @@ def send_job(
         return job
     backend.monitor.track_queued(job)
     with SLURM_RPC:
+        if limiter is not None:
+            limiter.record()
         try:
             description = backend.monitor.client.JobSubmitDescription(
                 name=name,
@@ -329,8 +335,6 @@ class SubmissionQueue:
                             continue
                         job, staged = self._entries.popleft()
                         self._sending = job
-                        if not self._closing:
-                            self.limiter.record(now)
                         break
                     if self._closing:
                         self._stopped = True
@@ -338,7 +342,7 @@ class SubmissionQueue:
                         return
                     self.condition.wait()
             try:
-                send_job(self.backend, job, staged)
+                send_job(self.backend, job, staged, limiter=self.limiter)
             except BaseException as error:  # noqa: BLE001
                 if not job.submitted and not isinstance(
                     error, ExecutionStateUnknownError

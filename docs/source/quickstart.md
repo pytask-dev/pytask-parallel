@@ -51,12 +51,11 @@ n_workers = "auto"
 The canonical options are `plugins.parallel.n_workers` and `plugins.parallel.backend` in
 `[tool.pytask.plugins.parallel]`. The legacy flat `n_workers` and `parallel_backend`
 options in `[tool.pytask.ini_options]` or `[tool.pytask]` still work in pytask 0.8 as
-deprecated aliases, but emit a deprecation warning and will be removed in pytask 0.9.
+deprecated aliases, but emit a deprecation warning.
 The dedicated CLI options `-n`/`--n-workers` and `--parallel-backend` do not emit a
 deprecation warning. Run `pytask config migrate` to move flat options into
 `[tool.pytask.plugins.parallel]` with the canonical `n_workers` and `backend` keys; the
-migration command remains available in pytask 0.9 and is planned to be removed in pytask
-0.10 unless still needed.
+migration command remains available.
 ```
 
 To specify the parallel backend, pass the `--parallel-backend` option. The following

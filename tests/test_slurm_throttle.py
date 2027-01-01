@@ -105,17 +105,21 @@ def test_limiter_preserves_fifo_fairness_and_window_roll():
 
 def test_throttled_submissions_are_spaced_without_blocking_submit(tmp_path):
     client = Mock()
-    submitted: list[tuple[dict, float]] = []
-    first_started = Event()
-    release_first = Event()
+    description_times: list[float] = []
+    submit_times: list[float] = []
 
-    def description(**kwargs):
-        submitted.append((kwargs, time.monotonic()))
-        if len(submitted) == 1:
-            first_started.set()
-            assert release_first.wait(5)
-        number = 100 + len(submitted)
-        return SimpleNamespace(submit=lambda: number)
+    def description(**_kwargs):
+        if not description_times:
+            time.sleep(0.12)
+        index = len(description_times) + 1
+        description_times.append(time.monotonic())
+        number = 100 + index
+
+        def submit() -> int:
+            submit_times.append(time.monotonic())
+            return number
+
+        return SimpleNamespace(submit=submit)
 
     client.JobSubmitDescription.side_effect = description
     _monitor, backend = _backend(
@@ -126,14 +130,11 @@ def test_throttled_submissions_are_spaced_without_blocking_submit(tmp_path):
     try:
         tasks = [_task(tmp_path, f"a{index}") for index in range(2)]
         jobs = [backend.submit(task, task) for task in tasks]
-        assert first_started.wait(5)
-        assert len(jobs) == 2
-        release_first.set()
-        _wait_until(lambda: len(submitted) == 2 and all(job.number for job in jobs))
-        assert submitted[1][1] - submitted[0][1] >= 0.04
+        _wait_until(lambda: len(submit_times) == 2 and all(job.number for job in jobs))
+        assert description_times[1] - submit_times[0] >= 0.04
+        assert submit_times[1] - submit_times[0] >= 0.04
         assert all(job.number >= 101 for job in jobs)
     finally:
-        release_first.set()
         backend.shutdown()
 
 

@@ -159,8 +159,9 @@ Submission rate limits apply to `sbatch` calls:
 Tasks waiting for a limit keep their staged payload and remain queued in FIFO order.
 Cancelling a queued task removes its payload without contacting Slurm. Defaults disable
 all throttling. The limiter is a pure state machine with an injectable clock, so tests
-do not need to sleep. Final shutdown drains queued submissions immediately so a shutdown
-cannot be held indefinitely by a rate limit.
+do not need to sleep. Final shutdown fails and discards queued submissions that were not
+submitted yet so a shutdown cannot be held indefinitely by a rate limit; a submission
+that is already in flight is allowed to settle so its outcome is not lost.
 
 ## Monitor jobs
 

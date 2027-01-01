@@ -200,8 +200,6 @@ def send_job(
         return job
     backend.monitor.track_queued(job)
     with SLURM_RPC:
-        if limiter is not None:
-            limiter.record()
         try:
             description = backend.monitor.client.JobSubmitDescription(
                 name=name,
@@ -220,6 +218,8 @@ def send_job(
             backend.monitor.untrack_queued(job)
             raise
         try:
+            if limiter is not None:
+                limiter.record()
             number = description.submit()
         except (TypeError, ValueError, SlurmSubmissionError):
             # Submission failed before a job could be queued.

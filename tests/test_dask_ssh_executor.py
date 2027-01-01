@@ -205,9 +205,9 @@ def install_fake_cluster(  # noqa: PLR0913
 def make_uv_runtime(tmp_path: Path) -> PreparedRuntime:
     project = tmp_path / "project"
     project.mkdir(exist_ok=True)
-    source = tmp_path / "snapshot"
+    source = project
     (source / "src").mkdir(parents=True, exist_ok=True)
-    (source / "helper.py").write_text("VALUE = 'snapshot'\n", encoding="utf-8")
+    (source / "helper.py").write_text("VALUE = 'project'\n", encoding="utf-8")
     env_root = tmp_path / "env"
     bin_dir = env_root / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -223,19 +223,14 @@ def make_uv_runtime(tmp_path: Path) -> PreparedRuntime:
         environment={"VIRTUAL_ENV": str(env_root)},
         source_roots=("src", "."),
     )
-    workspace = PreparedWorkspace(
-        digest="snapshot-digest",
-        root=source,
-        source_map={str(project): str(source)},
-    )
+    workspace = PreparedWorkspace(root=source)
     return PreparedRuntime(prepared_env, workspace)
 
 
 def make_image_runtime(tmp_path: Path, *, space: bool = False) -> PreparedRuntime:
     project = tmp_path / ("project with space" if space else "project")
     project.mkdir(exist_ok=True)
-    source = tmp_path / ("snapshot with space" if space else "snapshot")
-    source.mkdir(exist_ok=True)
+    source = project
     image = tmp_path / "image.sif"
     image.write_bytes(b"image")
     prepared_env = PreparedEnvironment(
@@ -245,11 +240,7 @@ def make_image_runtime(tmp_path: Path, *, space: bool = False) -> PreparedRuntim
         launch_prefix=("apptainer", "exec", str(image), "python"),
         source_roots=(".",),
     )
-    workspace = PreparedWorkspace(
-        digest="image-digest",
-        root=source,
-        source_map={str(project): str(source)},
-    )
+    workspace = PreparedWorkspace(root=source)
     return PreparedRuntime(prepared_env, workspace)
 
 
@@ -261,7 +252,7 @@ def make_existing_runtime(tmp_path: Path) -> PreparedRuntime:
         provider="existing",
         root=project,
     )
-    workspace = PreparedWorkspace(digest="", root=project)
+    workspace = PreparedWorkspace(root=project)
     return PreparedRuntime(
         prepared_env, workspace, fallback_python=Path(sys.executable)
     )
@@ -689,7 +680,6 @@ def test_fake_cluster_receives_activation_and_bootstrap(  # noqa: PLR0915
     assert merged_env["VIRTUAL_ENV"] == str(runtime.environment.root)
     assert "PATH" not in merged_env
     assert env[PATH_PREFIXES_ENV] == str(runtime.environment.path_prefixes[0])
-    assert merged_env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert str(runtime.workspace.root / "src") in merged_env["PYTHONPATH"]
     assert str(runtime.workspace.root) in merged_env["PYTHONPATH"]
     assert "SECRET_TOKEN" not in merged_env
@@ -698,7 +688,9 @@ def test_fake_cluster_receives_activation_and_bootstrap(  # noqa: PLR0915
         str(runtime.workspace.root / "src"),
         str(runtime.workspace.root),
     )
-    assert bootstrap.source_map == runtime.workspace.source_map
+    assert bootstrap.source_map == {
+        str(runtime.workspace.root): str(runtime.workspace.root)
+    }
     assert bootstrap.working_directory == str(tmp_path / "project")
     assert bootstrap.replace_paths is False
     status_dir = Path(env[STATUS_ENV])
@@ -797,11 +789,9 @@ def test_image_wrapper_and_path_quoting(tmp_path, fake_asyncssh, monkeypatch):
         content = wrapper.read_text(encoding="utf-8")
         assert content == expected
         assert "project with space" in content
-        assert "snapshot with space" in content
         assert f"{status_dir}:{status_dir}" in content
         options = kwargs["worker_options"]
         merged_env = read_worker_env(options)
-        assert merged_env["PYTHONDONTWRITEBYTECODE"] == "1"
         assert str(runtime.workspace.root) in merged_env["PYTHONPATH"]
         if os.name == "posix":
             assert wrapper.stat().st_mode & 0o100
@@ -1063,7 +1053,7 @@ def test_dask_worker_bootstrap_roundtrip_and_errors(tmp_path):
     bootstrap = WorkerBootstrap(
         "runtime",
         (str(tmp_path),),
-        {str(tmp_path): str(tmp_path / "snapshot")},
+        {str(tmp_path): str(tmp_path / "source")},
         str(tmp_path),
     )
     assert decode_bootstrap(encode_bootstrap(bootstrap)) == bootstrap
@@ -1087,11 +1077,11 @@ def test_dask_setup_initializes_and_writes_status(tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap_module, "_active", None)
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.chdir(tmp_path)
-    snapshot = tmp_path / "snapshot"
-    snapshot.mkdir()
-    (snapshot / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
     bootstrap = WorkerBootstrap(
-        "runtime", (str(snapshot),), {str(tmp_path): str(snapshot)}, str(tmp_path)
+        "runtime", (str(source),), {str(tmp_path): str(source)}, str(tmp_path)
     )
     status_dir = tmp_path / "status"
     status_dir.mkdir()

@@ -185,27 +185,27 @@ worker_start_timeout = 60                  # seconds for workers to become ready
 A `dask` executor with `deployment.type = "ssh"` resolves its environment policy from
 that deployment configuration and defaults to `environment = "auto"`; local and external
 Dask deployments leave environment provisioning to the caller. If the project contains a
-single `uv.lock` or `pixi.lock` and manifest, the first submission prepares that frozen
-environment and a content-addressed source snapshot on the coordinator, then exposes the
-same shared store and project paths to the workers. An image environment creates a small
-POSIX wrapper script in the shared store that runs the activated container command and
-forwards arguments to the Nanny command. Use `environment = "existing"` on the executor
-to opt out of provisioning; then set `remote_python` explicitly. The worker preload
-prepares the runtime and verifies the required packages and shared paths before any task
-data is unpickled. Workers keep the remote interpreter's own `sys.path` and prepend the
-project or source snapshot import roots, so task modules and project helpers import on
-the remote hosts. Workers run task imports from the same source snapshot and remap
-traceback source paths like other provisioned executors.
+single `uv.lock` or `pixi.lock` and manifest, the first submission prepares that native
+environment once per build in the shared project and exposes the same shared project and
+environment paths to the workers. Native environments persist in the project and workers
+run in the original project directory at the same absolute path on every host. An image
+environment creates a small POSIX wrapper script in the shared store that runs the
+activated container command and forwards arguments to the Nanny command. Use
+`environment = "existing"` on the executor to opt out of provisioning; then set
+`remote_python` explicitly. The worker preload prepares the runtime and verifies the
+required shared paths before any task data is unpickled. Workers keep the remote
+interpreter's own `sys.path` and prepend the project import roots, so task modules and
+project helpers import on the remote hosts. Traceback source paths are identity mapped.
 
 The backend never replaces the remote `PATH` with the coordinator's path. Activation
 path prefixes are passed separately and prepended inside the worker (and inside
 multi-token wrapper scripts) to the inherited remote `PATH`, or to a user-supplied
-`worker_options.env["PATH"]`. Project and snapshot import roots are included in the
-worker `PYTHONPATH` even for `environment = "existing"`/no-runtime setups. The pytask
-worker preload runs before user preload modules: at import time it adds the bootstrap
-import roots to `sys.path` and prepends activation path prefixes, so user preload
-modules located in the project root can be imported; its `dask_setup` then initializes
-the full runtime and package verification, followed by user preload `dask_setup` hooks.
+`worker_options.env["PATH"]`. Project import roots are included in the worker
+`PYTHONPATH` even for `environment = "existing"`/no-runtime setups. The pytask worker
+preload runs before user preload modules: at import time it adds the bootstrap import
+roots to `sys.path` and prepends activation path prefixes, so user preload modules
+located in the project root can be imported; its `dask_setup` then initializes the full
+runtime and package verification, followed by user preload `dask_setup` hooks.
 
 ### Transports
 

@@ -175,8 +175,8 @@ guarantees. Pixi activation scripts are executed by `pixi run` on workers as nor
 behavior. Executors opting into provisioning consume the same pure `RuntimeHandle` /
 `Activation` contract; remote host preparation layers are added by their owning executor
 integrations. Apptainer/Singularity images are a separate experimental provider
-described above and do not share the uv/Pixi provider adapters. The experimental Dask SSH
-deployment requires the same absolute shared project path (including persistent
+described above and do not share the uv/Pixi provider adapters. The experimental Dask
+SSH deployment requires the same absolute shared project path (including persistent
 environment directories) and store paths on all SSH hosts in shared mode (see
 [Dask SSH clusters](dask.md#ssh-clusters-with-shared-storage-experimental)). Its Dask
 Nanny workers keep their process alive across tasks and initialize the runtime once per

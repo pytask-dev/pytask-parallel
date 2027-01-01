@@ -880,7 +880,7 @@ class DaskSSHDeployment:
         key = digest_json(
             (
                 prepared.environment.key,
-                prepared.workspace.digest,
+                str(prepared.workspace.root),
                 argv_prefix or (),
                 environment,
                 path_prefixes,

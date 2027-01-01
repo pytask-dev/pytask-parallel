@@ -264,12 +264,11 @@ Feature-specific live tests in owning PRs should:
   `infrastructure/**`, `tests/test_infrastructure/**`, the supported feature Slurm live
   test files, the Apptainer fixture/live test paths
   (`tests/test_environment/test_image_live.py`, `tests/fixtures/apptainer/**`),
-  `src/pytask_parallel/environments/**`, `src/pytask_parallel/slurm.py`,
-  `src/pytask_parallel/executors/slurm/**`, the workflow itself, and `pyproject.toml`.
-  These are workflow-level path filters shared by both jobs, so an environment, image
-  live-test or Apptainer-fixture change also starts the Slurm fixture job (which then
-  runs its feature live tests when present). General unrelated `src/**` or `tests/**`
-  changes do not start a Docker cluster.
+  `src/pytask_parallel/environments/**`, `src/pytask_parallel/executors/slurm/**`, the
+  workflow itself, and `pyproject.toml`. These are workflow-level path filters shared by
+  both jobs, so an environment, image live-test or Apptainer-fixture change also starts
+  the Slurm fixture job (which then runs its feature live tests when present). General
+  unrelated `src/**` or `tests/**` changes do not start a Docker cluster.
 - Weekly schedule and `workflow_dispatch` remain comprehensive and set
   `PYTASK_LIVE_SLURM_EXTENDED=1`, enabling the controller-restart/accounting test.
   `workflow_dispatch` accepts an optional whitespace-separated `integration_refs` input;

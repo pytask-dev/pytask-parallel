@@ -20,6 +20,7 @@ from pytask import TaskWithoutPath
 from pytask import TaskWorker
 
 from pytask_parallel.event_loop import EventLoopRunner
+from pytask_parallel.executors.slurm.backend import SlurmBackend
 from pytask_parallel.orchestration import Executor
 from pytask_parallel.orchestration import OrchestratedBackend
 from pytask_parallel.transports import InlineTransport
@@ -54,6 +55,24 @@ def check_release(loop, future, capacities):
     assert not list(loop.queue.get_ready(capacities))
     loop._finish(future)  # noqa: SLF001
     assert len(list(loop.queue.get_ready(capacities))) == 1
+
+
+def test_slurm_admission_and_licenses():
+    first = TaskWithoutPath(name="first", function=lambda: None)
+    loop = resource_loop(first, licenses=2)
+    backend = Mock(running_ids=set())
+
+    def claim():
+        capacity = SlurmBackend.capacity(backend, 4, 1)
+        return list(loop.queue.get_ready({"default": capacity}))
+
+    assert claim() == [first.signature]
+    backend.running_ids.add(1)
+    assert len(claim()) == 1
+    backend.running_ids.add(2)
+    assert claim() == []
+    loop.queue.done(first.signature)
+    assert len(claim()) == 1
 
 
 def make_task(root):

@@ -9,6 +9,12 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
+- {pull}`238` adds an experimental [Slurm executor](slurm.md) for shared filesystems. It
+  validates work-directory privacy before scanning, writes job scripts safely, blocks
+  special-file reads, consumes late results after cancellation, chunks accounting
+  queries, retries unresolved accounting failures per job, supports optional submission
+  rate limits and safe record inspection/cleanup through `pytask slurm`, and documents
+  work-directory and output-file trust limits.
 - Add lazy [environment provisioning](environment_provisioning.md) for opt-in executors
   with `uv.lock`, `pixi.lock`, or prebuilt Apptainer images, resolving environment
   policy from nested deployment configuration without side effects during validation.

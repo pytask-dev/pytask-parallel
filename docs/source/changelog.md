@@ -7,6 +7,8 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 ## Unreleased
 
+- {pull}`253` updates configuration registration and deprecated aliases.
+
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
 - Adopt pytask's typed configuration schema. The canonical options are

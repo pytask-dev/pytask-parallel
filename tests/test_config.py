@@ -412,7 +412,7 @@ def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
     assert state.delay == 0.1
     assert state.experimental is pytestconfig.getoption("--experimental-execution")
 
-    view = session.config.settings
+    view = session.config
     assert session.config.stash[PARALLEL_STATE] is state
     assert view[N_WORKERS] == 2
     assert view[BACKEND] == "threads"
@@ -446,7 +446,7 @@ def test_configured_auto_preserved_while_state_has_effective_count(
         session = build(paths=tmp_path, experimental={"execution-engine": experimental})
 
     assert session.exit_code == ExitCode.OK
-    view = session.config.settings
+    view = session.config
     assert view[N_WORKERS] == "auto"
     origin = view.get_origin(N_WORKERS)
     assert origin is not None
@@ -739,7 +739,7 @@ def test_executor_normalization_keeps_original_settings(tmp_path):
     )
     assert session.exit_code == ExitCode.OK
     config = session.config
-    assert config.settings["executors"]["cpu"]["n_workers"] == "auto"
+    assert config["executors"]["cpu"]["n_workers"] == "auto"
     assert (
         config.stash[EXECUTOR_REGISTRY].instances["cpu"]["n_workers"]
         == _auto_worker_count()

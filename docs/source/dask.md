@@ -267,14 +267,14 @@ Nonshared hosts receive a direct streamed project copy without archives, manifes
 content hashes or cached source trees. The coordinator streams directories, files and
 safe relative symlinks to the helper, which validates paths and writes the copy under
 `<remote_store>/dask-ssh/workspaces/<run_id>/project`. Internal `.git`, `.pytask`,
-`.pixi`, `.venv`, `__pycache__` and tool-cache directories are skipped. `source_map`
-maps coordinator paths (including macOS and Windows paths) to POSIX remote workspace
-paths for nested/relative files with traversal guards; `map_source_path`,
-`unmap_source_path` and `source_map_candidates` are pure lexical helpers. The helper
-also creates a private status directory and `activation-env` file for the build. Cleanup
-removes the synced workspace (including its native environments), status directory, any
-temporary image build directory and any per-build wrapper on shutdown or startup
-failure.
+`.pixi`, `.venv`, `__pycache__` and tool-cache directories are skipped (including `.git`
+files in worktrees). `source_map` maps coordinator paths (including macOS and Windows
+paths) to POSIX remote workspace paths for nested/relative files with traversal guards;
+`map_source_path`, `unmap_source_path` and `source_map_candidates` are pure lexical
+helpers. The helper also creates a private status directory and `activation-env` file
+for the build. Cleanup removes the synced workspace (including its native environments),
+status directory, any temporary image build directory and any per-build wrapper on
+shutdown or startup failure.
 
 The backend never replaces the remote `PATH` with the coordinator's path. Activation
 path prefixes are passed separately and prepended inside the worker (and inside
@@ -343,9 +343,9 @@ Remote-specific failures preserve structured diagnostics: `PYTASK-REMOTE-200`
 connect/command failures, `PYTASK-REMOTE-201` helper unavailability/version/invalid
 response errors, `PYTASK-REMOTE-203` upload/write failures and `PYTASK-REMOTE-206`
 remote path/store validation issues. Helper-side provider errors retain their
-`PYTASK-ENV-*` and `PYTASK-STORE-*` codes with the remote log path in details.
-`PYTASK-DASK-SSH-006` reports transport rejections and `PYTASK-DASK-SSH-007` reports
-remote configuration or multi-host consistency problems.
+`PYTASK-ENV-*` and `PYTASK-STORE-*` codes. `PYTASK-DASK-SSH-006` reports transport
+rejections and `PYTASK-DASK-SSH-007` reports remote configuration or multi-host
+consistency problems.
 
 The executor closes its owned client and SSHCluster on shutdown or partial startup
 failure; a second shutdown is safe, and caller-owned clients are never closed. Failed

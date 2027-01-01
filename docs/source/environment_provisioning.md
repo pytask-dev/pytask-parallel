@@ -92,12 +92,14 @@ additional packages are installed by pytask.
    - the image provider copies a local `.sif` or pulls a remote image into a temporary
      build directory under the configured store.
 
-   Native environments persist in the project across builds and are never removed by
-   pytask. A failed fresh preparation removes the partial directory it created;
-   pre-existing environments are left for the package manager to reconcile on the next
-   preparation. Locked commands validate lock freshness and platform compatibility;
-   failures are wrapped with the tool output and redacted for credentials. A requested
-   target must match the preparation host (`PYTASK-ENV-120`).
+   Local and shared native environments persist in the project across builds and are
+   never removed by pytask cleanup. Nonshared remote workspaces, including their
+   environments, are build-local and removed with the workspace. A failed fresh
+   preparation removes the partial directory it created; pre-existing environments are
+   left for the package manager to reconcile on the next preparation. Locked commands
+   validate lock freshness and platform compatibility; failures are wrapped with the
+   tool output and redacted for credentials. A requested target must match the
+   preparation host (`PYTASK-ENV-120`).
 
 1. **Activation** produces offline launch data:
 

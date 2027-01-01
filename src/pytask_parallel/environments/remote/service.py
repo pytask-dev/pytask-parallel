@@ -324,7 +324,7 @@ class SSHPreparationHost:
                     command,
                     input_file=stream,
                     timeout=request.timeout,
-                    cancel=None,
+                    cancel=request.cancel,
                     phase="sync",
                 )
         except ProvisioningError:
@@ -468,17 +468,16 @@ class SSHPreparationHost:
             "run_id": request.run_id,
             "owner_id": request.owner_id,
         }
-        temp_dir = self._create_temp_dir(None)
-        synced = False
-        result: Mapping[str, Any] | None = None
+        cancel = request.cancel
+        temp_dir: str | None = None
         try:
-            self._sync_workspace(request, store_root)
-            synced = True
             try:
+                temp_dir = self._create_temp_dir(cancel)
+                self._sync_workspace(request, store_root)
                 environment = dict(request.environment)
                 if request.local_image is not None:
                     remote_image = posixpath.join(temp_dir, "image.sif")
-                    self._upload(request.local_image, remote_image, cancel=None)
+                    self._upload(request.local_image, remote_image, cancel=cancel)
                     environment["image_uri"] = remote_image
                 payload = {
                     "protocol_version": REMOTE_PROTOCOL_VERSION,
@@ -498,57 +497,23 @@ class SSHPreparationHost:
                     "prepare",
                     payload,
                     timeout=request.timeout,
+                    cancel=cancel,
                     phase="prepare",
                 )
+                return _runtime_from_result(result, self.host_id)
             except BaseException:
-                if synced:
-                    with contextlib.suppress(Exception):
-                        self._run_helper(
-                            "cleanup", cleanup_payload, timeout=60.0, phase="activate"
-                        )
+                self._cleanup_best_effort(cleanup_payload)
                 raise
         finally:
             self._remove_temp_dir(temp_dir)
-        if result is None:
-            msg = "Remote preparation helper returned no result."
-            raise ProvisioningError(_CODE_HELPER, msg, phase="prepare")
-        try:
-            return _runtime_from_result(result, self.host_id)
-        except BaseException:
-            self._cleanup_rejected_result(result)
-            raise
 
-    def _cleanup_rejected_result(self, result: Mapping[str, Any]) -> None:
-        """Best-effort cleanup when a helper result cannot be accepted."""
-        raw_handle = result.get("cleanup_handle")
-        if not isinstance(raw_handle, Mapping):
-            return
-        handle: dict[str, Any] = {
-            "protocol_version": REMOTE_PROTOCOL_VERSION,
-        }
-        store_root = raw_handle.get("store_root")
-        if (
-            not isinstance(store_root, str)
-            or not store_root
-            or any(character in "\x00\r\n" for character in store_root)
-        ):
-            return
-        handle["store_root"] = store_root
-        for key in ("namespace", "run_id", "owner_id"):
-            try:
-                handle[key] = _validate_component(raw_handle.get(key), key)
-            except ProvisioningError:
-                return
-        if "build_id" in raw_handle:
-            with contextlib.suppress(ProvisioningError):
-                handle["build_id"] = _validate_component(
-                    raw_handle.get("build_id"), "build id"
-                )
+    def _cleanup_best_effort(self, payload: Mapping[str, Any]) -> None:
+        """Best-effort cleanup of helper-owned artifacts for one build."""
         try:
-            self._run_helper("cleanup", handle, timeout=60.0, phase="activate")
+            self._run_helper("cleanup", payload, timeout=60.0, phase="activate")
         except Exception:
             logging.getLogger(__name__).warning(
-                "Could not clean rejected remote preparation result on %s.",
+                "Could not clean remote preparation artifacts on %s.",
                 self.host_id,
                 exc_info=True,
             )

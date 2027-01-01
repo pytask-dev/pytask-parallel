@@ -83,29 +83,31 @@ def _run_raw_process(
     )
     out_thread.start()
     err_thread.start()
-    if input_bytes is not None and process.stdin is not None:
-        try:
-            process.stdin.write(input_bytes)
-            process.stdin.close()
-        except OSError:
-            pass
-    deadline = None if timeout is None else time.monotonic() + timeout
     timed_out = False
     cancelled = False
-    while process.poll() is None:
-        if cancel is not None and cancel.is_set():
-            cancelled = True
+    try:
+        if input_bytes is not None and process.stdin is not None:
+            try:
+                process.stdin.write(input_bytes)
+                process.stdin.close()
+            except OSError:
+                pass
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while process.poll() is None:
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+                _terminate(process)
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                _terminate(process)
+                break
+            time.sleep(0.02)
+    finally:
+        if process.poll() is None:
             _terminate(process)
-            break
-        if deadline is not None and time.monotonic() >= deadline:
-            timed_out = True
-            _terminate(process)
-            break
-        time.sleep(0.02)
-    if process.poll() is None:
-        _terminate(process)
-    out_thread.join(timeout=2)
-    err_thread.join(timeout=2)
+        out_thread.join(timeout=2)
+        err_thread.join(timeout=2)
     return _RawResult(
         process.returncode if process.returncode is not None else 1,
         b"".join(stdout_chunks),

@@ -1,4 +1,4 @@
-"""Pure path mapping between coordinator and worker snapshot roots."""
+"""Pure path mapping between coordinator and worker project roots."""
 
 from __future__ import annotations
 
@@ -115,7 +115,7 @@ def map_source_path(  # noqa: C901
 
     The comparison is lexical and understands both POSIX and Windows path
     syntax, so a Windows or macOS coordinator path maps to a POSIX remote
-    snapshot without resolving the remote path on the local filesystem.
+    worker root without resolving the remote path on the local filesystem.
     ``relative_to`` resolves a relative path against the relevant coordinator
     root before matching.
     """
@@ -169,7 +169,7 @@ def unmap_source_path(
     path: str | os.PathLike[str],
     mapping: Mapping[str, str],
 ) -> str:
-    """Map a worker/remote snapshot path back to the coordinator path."""
+    """Map a worker/remote root path back to the coordinator path."""
     raw = os.fspath(path)
     entries = _mapping_entries(mapping)
     if not entries:

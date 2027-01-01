@@ -110,7 +110,8 @@ def test_remote_helper_direct_sync_prepare_and_cleanup(tmp_path):  # noqa: PLR09
     (project / "src").mkdir()
     (project / "src" / "mod.py").write_text("VALUE = 2\n", encoding="utf-8")
     (project / "empty").mkdir()
-    for skipped in (".git", ".pytask", ".pixi", ".venv", "__pycache__"):
+    (project / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    for skipped in (".pytask", ".pixi", ".venv", "__pycache__"):
         (project / skipped).mkdir()
         (project / skipped / "ignored.txt").write_text("x", encoding="utf-8")
 
@@ -182,6 +183,24 @@ def test_remote_helper_direct_sync_prepare_and_cleanup(tmp_path):  # noqa: PLR09
         Path(result["remote_store_root"]) / "dask-ssh" / "wrappers" / "owner-1"
     ).exists()
     assert other_wrapper.is_file()
+
+
+def test_remote_helper_sync_preserves_relative_symlinks(tmp_path):
+    project, payload = _make_request(tmp_path)
+    (project / "target.txt").write_text("target\n", encoding="utf-8")
+    link = project / "link.txt"
+    try:
+        link.symlink_to("target.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable")
+    (project / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    code, response = _sync_project(project, payload)
+    assert code == 0, response
+    workspace_root = Path(response["result"]["workspace_root"])
+    synced_link = workspace_root / "link.txt"
+    assert synced_link.is_symlink()
+    assert synced_link.readlink() == Path("target.txt")
+    assert not (workspace_root / ".git").exists()
 
 
 def test_remote_helper_sync_rejects_unsafe_streams(tmp_path):
@@ -283,20 +302,20 @@ def test_remote_helper_image_wrapper_and_cleanup(tmp_path):
     assert "PYTASK_DASK_PATH_PREFIXES" in env_payload
     if os.name == "posix":
         assert wrapper.stat().st_mode & 0o777 == 0o700
-    build_id = result["cleanup_handle"]["build_id"]
-    build_dir = Path(result["remote_store_root"]) / "builds" / build_id
-    other_build = build_dir.parent / "other-build"
-    other_build.mkdir()
-    assert build_dir.is_dir()
+    assert "build_id" not in result["cleanup_handle"]
+    workspace_root = Path(result["workspace_root"])
+    builds_dir = workspace_root.parent / "runtime-store" / "builds"
+    build_dirs = list(builds_dir.iterdir())
+    assert len(build_dirs) == 1
+    assert build_dirs[0].is_dir()
     code, cleanup_response = _run_helper(
         "cleanup", {"protocol_version": 1, **result["cleanup_handle"]}
     )
     assert code == 0, cleanup_response
     assert not wrapper.exists()
     assert not wrapper.parents[1].exists()
-    assert not build_dir.exists()
-    assert not Path(result["workspace_root"]).exists()
-    assert other_build.is_dir()
+    assert not workspace_root.parent.exists()
+    assert not builds_dir.exists()
 
 
 def test_remote_helper_describe_protocol_and_probe_shared(tmp_path):
@@ -687,6 +706,249 @@ def test_ssh_preparation_host_cleans_workspace_when_image_upload_fails(
         host.prepare(request)
     assert exc_info.value.code == "PYTASK-REMOTE-203"
     assert any(" sync -" in command for command in calls)
+    assert any(" cleanup -" in command for command in calls)
+
+
+def test_ssh_preparation_host_cleans_workspace_after_sync_failure(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "task.py").write_text("VALUE = 1\n", encoding="utf-8")
+    calls: list[str] = []
+
+    def fake_process(
+        argv, *, input_bytes=None, input_file=None, timeout=None, cancel=None
+    ):
+        del input_bytes, timeout, cancel
+        command = argv[-1]
+        calls.append(command)
+        if input_file is not None and hasattr(input_file, "read"):
+            input_file.read()
+        if "describe" in command:
+            body = {
+                "protocol_version": 1,
+                "target": remote_module.TargetPlatform(
+                    os="linux", arch="x86_64"
+                ).to_dict(),
+                "home": "/home/tester",
+                "python_executable": "/usr/bin/python3",
+                "default_path": "/usr/bin",
+            }
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {"protocol_version": 1, "ok": True, "result": body}
+                ).encode(),
+                b"",
+            )
+        if "mktemp -d" in command:
+            return remote_module._RawResult(0, b"/tmp/remote\n", b"")
+        if " sync -" in command:
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "ok": False,
+                        "error": {
+                            "code": "PYTASK-REMOTE-203",
+                            "message": "sync failed",
+                            "phase": "sync",
+                        },
+                    }
+                ).encode(),
+                b"",
+            )
+        if "rm -rf --" in command:
+            return remote_module._RawResult(0, b"", b"")
+        if " cleanup -" in command:
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "ok": True,
+                        "result": {"cleaned": True},
+                    }
+                ).encode(),
+                b"",
+            )
+        raise AssertionError(command)
+
+    monkeypatch.setattr(remote_module, "_run_raw_process", fake_process)
+    host = SSHPreparationHost(SSHConfig(host="worker.test"))
+    request = PreparationRequest(
+        environment={},
+        project_root=project,
+        namespace="dask-ssh",
+        run_id="r",
+        owner_id="o",
+    )
+    with pytest.raises(remote_module.ProvisioningError) as exc_info:
+        host.prepare(request)
+    assert exc_info.value.code == "PYTASK-REMOTE-203"
+    assert any(" sync -" in command for command in calls)
+    assert any(" cleanup -" in command for command in calls)
+
+
+def test_ssh_preparation_host_cancels_and_cleans_up(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "task.py").write_text("VALUE = 1\n", encoding="utf-8")
+    event = threading.Event()
+    calls: list[str] = []
+
+    def fake_process(
+        argv, *, input_bytes=None, input_file=None, timeout=None, cancel=None
+    ):
+        del input_bytes, timeout
+        command = argv[-1]
+        calls.append(command)
+        if input_file is not None and hasattr(input_file, "read"):
+            input_file.read()
+        if "describe" in command:
+            assert cancel is None
+            body = {
+                "protocol_version": 1,
+                "target": remote_module.TargetPlatform(
+                    os="linux", arch="x86_64"
+                ).to_dict(),
+                "home": "/home/tester",
+                "python_executable": "/usr/bin/python3",
+                "default_path": "/usr/bin",
+            }
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {"protocol_version": 1, "ok": True, "result": body}
+                ).encode(),
+                b"",
+            )
+        assert cancel is event
+        if "mktemp -d" in command:
+            return remote_module._RawResult(0, b"/tmp/remote\n", b"")
+        if " sync -" in command:
+            event.set()
+            return remote_module._RawResult(1, b"", b"", cancelled=True)
+        if "rm -rf --" in command:
+            return remote_module._RawResult(0, b"", b"")
+        if " cleanup -" in command:
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "ok": True,
+                        "result": {"cleaned": True},
+                    }
+                ).encode(),
+                b"",
+            )
+        raise AssertionError(command)
+
+    monkeypatch.setattr(remote_module, "_run_raw_process", fake_process)
+    host = SSHPreparationHost(SSHConfig(host="worker.test"))
+    request = PreparationRequest(
+        environment={},
+        project_root=project,
+        namespace="dask-ssh",
+        run_id="r",
+        owner_id="o",
+        cancel=event,
+    )
+    with pytest.raises(remote_module.ProvisioningError, match="cancelled"):
+        host.prepare(request)
+    assert any(" cleanup -" in command for command in calls)
+    assert any("rm -rf --" in command for command in calls)
+
+
+def test_ssh_preparation_host_cleans_up_malformed_result(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "task.py").write_text("VALUE = 1\n", encoding="utf-8")
+    calls: list[str] = []
+
+    def fake_process(
+        argv, *, input_bytes=None, input_file=None, timeout=None, cancel=None
+    ):
+        del input_bytes, timeout, cancel
+        command = argv[-1]
+        calls.append(command)
+        if input_file is not None and hasattr(input_file, "read"):
+            input_file.read()
+        if "describe" in command:
+            body = {
+                "protocol_version": 1,
+                "target": remote_module.TargetPlatform(
+                    os="linux", arch="x86_64"
+                ).to_dict(),
+                "home": "/home/tester",
+                "python_executable": "/usr/bin/python3",
+                "default_path": "/usr/bin",
+            }
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {"protocol_version": 1, "ok": True, "result": body}
+                ).encode(),
+                b"",
+            )
+        if "mktemp -d" in command:
+            return remote_module._RawResult(0, b"/tmp/remote\n", b"")
+        if " sync -" in command:
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "ok": True,
+                        "result": {
+                            "workspace_root": "/home/tester/store/workspaces/r/project"
+                        },
+                    }
+                ).encode(),
+                b"",
+            )
+        if " prepare -" in command:
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "ok": True,
+                        "result": {"malformed": True},
+                    }
+                ).encode(),
+                b"",
+            )
+        if "rm -rf --" in command:
+            return remote_module._RawResult(0, b"", b"")
+        if " cleanup -" in command:
+            return remote_module._RawResult(
+                0,
+                json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "ok": True,
+                        "result": {"cleaned": True},
+                    }
+                ).encode(),
+                b"",
+            )
+        raise AssertionError(command)
+
+    monkeypatch.setattr(remote_module, "_run_raw_process", fake_process)
+    host = SSHPreparationHost(SSHConfig(host="worker.test"))
+    request = PreparationRequest(
+        environment={},
+        project_root=project,
+        namespace="dask-ssh",
+        run_id="r",
+        owner_id="o",
+    )
+    with pytest.raises(remote_module.ProvisioningError, match="malformed"):
+        host.prepare(request)
     assert any(" cleanup -" in command for command in calls)
 
 

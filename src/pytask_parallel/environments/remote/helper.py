@@ -252,7 +252,7 @@ def _merged_worker_env(
     return result
 
 
-def prepare_remote(  # noqa: C901, PLR0912, PLR0915
+def prepare_remote(  # noqa: C901, PLR0915
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Prepare workspace and environment on this host and return runtime data."""
@@ -299,11 +299,12 @@ def prepare_remote(  # noqa: C901, PLR0912, PLR0915
             remediation="Prepare the host through SSHPreparationHost.",
         )
     target = local_target_platform()
+    runtime_store = workspace_root.parent / "runtime-store"
     spec = deserialize_environment_spec(environment_data)
     spec = replace(
         spec,
         root=workspace_root,
-        store=store_root,
+        store=runtime_store,
         target=target,
         remote_store=None,
     )
@@ -385,9 +386,6 @@ def prepare_remote(  # noqa: C901, PLR0912, PLR0915
             "run_id": run_id,
             "owner_id": owner_id,
         }
-        build_dir = store_root / "builds" / prepared_env.key
-        if build_dir.is_dir():
-            cleanup_handle["build_id"] = prepared_env.key
         result = {
             "environment_key": prepared_env.key,
             "environment_provider": prepared_env.provider,
@@ -526,8 +524,17 @@ def status_remote(payload: Mapping[str, Any]) -> dict[str, Any]:
     store_root, namespace, run_id, _owner_id = _cleanup_fields(payload)
     status_dir = store_root / namespace / "status" / run_id
     records: list[dict[str, Any]] = []
+    current = store_root
+    if is_link_like(current):
+        return {"records": records}
+    for part in status_dir.relative_to(store_root).parts:
+        current = current / part
+        if is_link_like(current):
+            return {"records": records}
     if status_dir.is_dir():
         for path in sorted(status_dir.glob("*.json")):
+            if is_link_like(path) or not path.is_file():
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):

@@ -143,8 +143,10 @@ def write_workspace_stream(  # noqa: C901, PLR0915
                 child = Path(entry.path)
                 parts = (*relative, entry.name)
                 relative_text = "/".join(parts)
+                if entry.name in _SKIP_DIRECTORIES:
+                    continue
                 if entry.is_symlink():
-                    target = child.readlink()
+                    target = str(child.readlink())
                     target = _validate_symlink_target(parts, target)
                     _write_header(
                         output,
@@ -156,8 +158,6 @@ def write_workspace_stream(  # noqa: C901, PLR0915
                     )
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    if entry.name in _SKIP_DIRECTORIES:
-                        continue
                     _write_header(output, {"type": "dir", "path": relative_text})
                     walk(child, parts)
                     continue

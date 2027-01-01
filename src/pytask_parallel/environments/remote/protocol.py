@@ -21,6 +21,7 @@ from pytask_parallel.environments.types import TargetPlatform
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from threading import Event
 
 REMOTE_PROTOCOL_VERSION = 1
 HELPER_MODULE = "pytask_parallel._remote"
@@ -72,6 +73,7 @@ class PreparationRequest:
     create_wrapper: bool = True
     local_image: Path | None = None
     timeout: float = 1800.0
+    cancel: Event | None = None
 
 
 @dataclass(frozen=True)

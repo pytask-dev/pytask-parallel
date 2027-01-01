@@ -4,7 +4,6 @@ import os
 import shutil
 import subprocess
 import sys
-import sysconfig
 import time
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -25,15 +24,9 @@ from pytask import build
 from pytask import cli
 from rich.traceback import Trace
 
-import pytask_parallel
 from pytask_parallel.config import _normalize_instances
-from pytask_parallel.environments import detection as detection_module
-from pytask_parallel.environments import manager as manager_module
-from pytask_parallel.environments import providers as providers_module
-from pytask_parallel.environments.activation import environment_python
 from pytask_parallel.environments.errors import ProvisioningError
-from pytask_parallel.environments.types import EnvironmentSpec
-from pytask_parallel.environments.types import PreparedEnvironment
+from pytask_parallel.environments.providers import UvProvider
 from pytask_parallel.executors.isolated import create_isolated_executor
 from pytask_parallel.executors.isolated import executor as isolated_module
 from pytask_parallel.executors.isolated.executor import IsolatedBackend
@@ -56,252 +49,80 @@ version = "0.1.0"
 requires-python = ">=3.11"
 """
 
-UV_LOCK = """\
-version = 1
 
-[[package]]
-name = "demo"
-version = "0.1.0"
-source = { virtual = "." }
-"""
-
-
-def _interpreter_path(env_root: Path) -> Path:
-    if sys.platform == "win32":
-        return env_root / "Scripts" / "python.exe"
-    return env_root / "bin" / "python"
-
-
-def _install_interpreter(env_root: Path) -> Path:
-    python = _interpreter_path(env_root)
-    python.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(sys.executable, python)
-    if os.name == "posix":
-        python.chmod(0o755)
-    (env_root / "pyvenv.cfg").write_text(
-        f"home = {sys.base_prefix}\ninclude-system-site-packages = false\n",
+@pytest.fixture(scope="session")
+def uv_template(tmp_path_factory):
+    """Resolve the worker dependencies once using the repository's pytask pin."""
+    tmp_path = tmp_path_factory.mktemp("uv-template")
+    repo = Path(__file__).resolve().parents[1]
+    sources = [f'pytask-parallel = {{ path = "{repo.as_posix()}" }}']
+    for name in ("project", "one", "two"):
+        root = tmp_path / name
+        module = "project_dep" if name == "project" else "dep"
+        package = root / "src" / module
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text(
+            f"VERSION = {name!r}\n"
+            "class Token:\n"
+            "    def __init__(self, value): self.value = value\n",
+            encoding="utf-8",
+        )
+        manifest = (
+            f'[project]\nname = "dep-{name}"\nversion = "1.0"\n'
+            '[build-system]\nrequires = ["uv_build>=0.9,<1"]\n'
+            'build-backend = "uv_build"\n'
+            f'[tool.uv.build-backend]\nmodule-name = "{module}"\n'
+        )
+        (root / "pyproject.toml").write_text(manifest, encoding="utf-8")
+        sources.append(f'dep-{name} = {{ path = "{name}" }}')
+    (tmp_path / "pyproject.toml").write_text(
+        UV_MANIFEST
+        + 'dependencies = ["pytask-parallel", "dep-project"]\n'
+        + '\n[project.optional-dependencies]\none = ["dep-one"]\ntwo = ["dep-two"]\n'
+        + "[tool.uv.sources]\n"
+        + "\n".join(sources),
         encoding="utf-8",
     )
-    return python
-
-
-def _worker_pythonpath(dep_dir: Path) -> str:
-    coordinator_site = sysconfig.get_paths()["purelib"]
-    source_root = Path(pytask_parallel.__file__).resolve().parent.parent
-    return os.pathsep.join([str(dep_dir), coordinator_site, str(source_root)])
-
-
-def _write_launcher(
-    python: Path, name: str, *, windows_code: str, posix_code: str
-) -> Path:
-    if sys.platform == "win32":
-        wrapper = python.with_name(f"{name}.cmd")
-        wrapper.write_text(
-            f'@echo off\r\n"{python}" -c "{windows_code}" %*\r\n',
-            encoding="ascii",
-        )
-    else:
-        wrapper = python.with_name(name)
-        wrapper.write_text(
-            f'#!/bin/sh\nexec "{python}" -c \'{posix_code}\' "$@"\n',
-            encoding="utf-8",
-        )
-        wrapper.chmod(0o755)
-    return wrapper
-
-
-class FakeProvider:
-    """Prepare local activation directories with different dependency versions."""
-
-    def __init__(self) -> None:
-        self.versions: dict[str, str] = {}
-        self.prepare_calls: list[str] = []
-        self.fail_prepare = False
-        self.missing_interpreter = False
-        self.startup_failure = False
-        self.startup_delay: float | None = None
-
-    def resolve(self, context):
-        return EnvironmentSpec(
-            name=context.name,
-            provider="uv",
-            root=context.root,
-            selection=context.selection,
-            python=context.python,
-            store=context.store,
-        )
-
-    def prepare(  # noqa: PLR0913
-        self,
-        spec,
-        target,
-        *,
-        key,
-        build_dir,
-        project_root,
-        runner,
-        cancel,
-    ):
-        del target, project_root, runner, cancel
-        self.prepare_calls.append(spec.name)
-        if self.fail_prepare:
-            msg = "PYTASK-ENV-130"
-            raise ProvisioningError(
-                msg,
-                "fake preparation failed",
-                phase="prepare",
-            )
-        env_root = build_dir / "env"
-        dep_dir = env_root / "deps"
-        dep_dir.mkdir(parents=True, exist_ok=True)
-        version = self.versions.get(spec.name, spec.name)
-        (dep_dir / "dep.py").write_text(
-            "class Token:\n"
-            "    def __init__(self, value):\n"
-            "        self.value = value\n"
-            f"VERSION = {version!r}\n",
-            encoding="utf-8",
-        )
-        if self.missing_interpreter:
-            executable = _interpreter_path(env_root)
-        else:
-            python = _install_interpreter(env_root)
-            executable = python
-            if self.startup_failure:
-                executable = _write_launcher(
-                    python,
-                    "python-startup-fail",
-                    windows_code=(
-                        "import sys; sys.stderr.write('boom from env\\n'); sys.exit(2)"
-                    ),
-                    posix_code=(
-                        'import sys; sys.stderr.write("boom from env\\n"); sys.exit(2)'
-                    ),
-                )
-            elif self.startup_delay is not None:
-                delay = self.startup_delay
-                executable = _write_launcher(
-                    python,
-                    "python-startup-sleep",
-                    windows_code=f"import time; time.sleep({delay!r})",
-                    posix_code=f"import time; time.sleep({delay!r})",
-                )
-        return PreparedEnvironment(
-            key=key,
-            provider="uv",
-            root=env_root,
-            executable=executable,
-            launch_prefix=(str(executable),),
-            path_prefixes=(env_root,),
-            environment={"PYTHONPATH": _worker_pythonpath(dep_dir)},
-            source_roots=(".",),
-        )
-
-
-class VenvProvider(FakeProvider):
-    """Create real offline virtual environments for optional integration tests."""
-
-    def prepare(  # noqa: PLR0913
-        self,
-        spec,
-        target,
-        *,
-        key,
-        build_dir,
-        project_root,
-        runner,
-        cancel,
-    ):
-        del target, project_root, runner, cancel
-        self.prepare_calls.append(spec.name)
-        env_root = build_dir / "env"
-        env_root.parent.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run(  # noqa: S603
-            [
-                sys.executable,
-                "-m",
-                "venv",
-                "--without-pip",
-                "--copies",
-                str(env_root),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=120,
-        )
-        if result.returncode != 0:
-            msg = result.stderr or result.stdout
-            raise RuntimeError(msg)
-        python, bin_dir = environment_python(env_root)
-        python = Path(python)
-        bin_dir = Path(bin_dir)
-        purelib = subprocess.run(  # noqa: S603
-            [
-                str(python),
-                "-c",
-                "import sysconfig; print(sysconfig.get_paths()['purelib'])",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=60,
-        )
-        site_packages = Path(purelib.stdout.strip())
-        coordinator_site = Path(sysconfig.get_paths()["purelib"])
-        source_root = Path(pytask_parallel.__file__).resolve().parent.parent
-        (site_packages / "_pytask_parallel_paths.pth").write_text(
-            f"{coordinator_site}\n{source_root}\n", encoding="utf-8"
-        )
-        version = self.versions.get(spec.name, spec.name)
-        (site_packages / "dep.py").write_text(
-            f"VERSION = {version!r}\n", encoding="utf-8"
-        )
-        return PreparedEnvironment(
-            key=key,
-            provider="uv",
-            root=env_root,
-            executable=python,
-            launch_prefix=(str(python),),
-            path_prefixes=(bin_dir,),
-            environment={},
-            source_roots=(".",),
-        )
+    subprocess.run(
+        ["uv", "sync", "--no-install-project", "--python", sys.executable],  # noqa: S607
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "UV_PROJECT_ENVIRONMENT": str(tmp_path_factory.mktemp("warmup") / "env"),
+        },
+        check=True,
+        timeout=120,
+    )
+    return tmp_path
 
 
 @pytest.fixture
-def fake_provider(monkeypatch):
-    provider = FakeProvider()
-    real_provider_for = providers_module.provider_for
-
-    def provider_for(name):
-        if name in {"uv", "pixi"}:
-            return provider
-        return real_provider_for(name)
-
-    monkeypatch.setattr(detection_module, "provider_for", provider_for)
-    monkeypatch.setattr(manager_module, "provider_for", provider_for)
-    return provider
+def uv_project(tmp_path, uv_template, monkeypatch):
+    """Run each real worker sync offline using its own copy of the project."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+    monkeypatch.setenv("UV_PYTHON", sys.executable)
+    shutil.copytree(uv_template, tmp_path, dirs_exist_ok=True)
 
 
 @pytest.fixture
-def venv_provider(monkeypatch):
-    provider = VenvProvider()
-    real_provider_for = providers_module.provider_for
+def uv_calls(monkeypatch, uv_project):  # noqa: ARG001
+    """Observe actual sync requests without replacing the provider."""
+    calls: list[str] = []
+    prepare = UvProvider.prepare
 
-    def provider_for(name):
-        if name in {"uv", "pixi"}:
-            return provider
-        return real_provider_for(name)
+    def track(self, spec, *args, **kwargs):
+        calls.append(spec.name)
+        return prepare(self, spec, *args, **kwargs)
 
-    monkeypatch.setattr(detection_module, "provider_for", provider_for)
-    monkeypatch.setattr(manager_module, "provider_for", provider_for)
-    return provider
+    monkeypatch.setattr(UvProvider, "prepare", track)
+    return calls
 
 
-def _write_uv(root: Path) -> None:
-    (root / "pyproject.toml").write_text(UV_MANIFEST, encoding="utf-8")
-    (root / "uv.lock").write_text(UV_LOCK, encoding="utf-8")
+UV_ENVIRONMENTS = {
+    name: {"type": "uv", "extras": [name], "python": sys.executable}
+    for name in ("one", "two")
+}
 
 
 def _wait_until(predicate, *, timeout=30.0) -> None:
@@ -317,27 +138,33 @@ def _pid_alive(pid: int) -> bool:
     return process_is_alive(pid)
 
 
-def test_named_isolated_environments_isolate_imports(tmp_path, fake_provider):
-    fake_provider.versions = {"one": "one", "two": "two"}
+def test_named_isolated_environments_isolate_imports(tmp_path, uv_calls):
     (tmp_path / "helper.py").write_text(
-        "import dep\nVERSION = dep.VERSION\n", encoding="utf-8"
+        "import dep, pytask, pytask_parallel, sys, importlib.util\n"
+        "from pathlib import Path\n"
+        "for package in (dep, pytask, pytask_parallel):\n"
+        "    assert Path(package.__file__).is_relative_to(sys.prefix)\n"
+        "assert importlib.util.find_spec('pytest') is None\n"
+        "VERSION = dep.VERSION\n",
+        encoding="utf-8",
     )
     (tmp_path / "task_env.py").write_text(
         dedent(
             """\
             import os
+            import sys
             from pathlib import Path
             from pytask import task
 
             @task(executor="env_one")
             def task_one(produces=Path("one.txt")):
                 import helper
-                produces.write_text(f"{helper.VERSION}:{os.getpid()}")
+                produces.write_text(f"{helper.VERSION}:{os.getpid()}:{sys.prefix}")
 
             @task(executor="env_two")
             def task_two(produces=Path("two.txt")):
                 import helper
-                produces.write_text(f"{helper.VERSION}:{os.getpid()}")
+                produces.write_text(f"{helper.VERSION}:{os.getpid()}:{sys.prefix}")
             """
         ),
         encoding="utf-8",
@@ -358,23 +185,24 @@ def test_named_isolated_environments_isolate_imports(tmp_path, fake_provider):
                 "environment": "two",
             },
         },
-        environments={"one": {"type": "uv"}, "two": {"type": "uv"}},
+        environments=UV_ENVIRONMENTS,
     )
     assert session.exit_code == ExitCode.OK
-    one_version, one_pid = (tmp_path / "one.txt").read_text().split(":")
-    two_version, two_pid = (tmp_path / "two.txt").read_text().split(":")
+    one_version, one_pid, one_prefix = (tmp_path / "one.txt").read_text().split(":", 2)
+    two_version, two_pid, two_prefix = (tmp_path / "two.txt").read_text().split(":", 2)
     assert one_version == "one"
     assert two_version == "two"
+    assert Path(one_prefix).resolve() != Path(two_prefix).resolve()
+    assert Path(one_prefix).resolve() != Path(sys.prefix).resolve()
+    assert Path(two_prefix).resolve() != Path(sys.prefix).resolve()
     assert one_pid != two_pid
     assert int(one_pid) != os.getpid()
-    assert sorted(fake_provider.prepare_calls) == ["one", "two"]
+    assert sorted(uv_calls) == ["one", "two"]
     _wait_until(lambda: not _pid_alive(int(one_pid)))
     _wait_until(lambda: not _pid_alive(int(two_pid)))
 
 
-def test_default_auto_environment_prepares_from_uv_lock(tmp_path, fake_provider):
-    _write_uv(tmp_path)
-    fake_provider.versions = {"auto": "project"}
+def test_default_auto_environment_prepares_from_uv_lock(tmp_path, uv_calls):
     (tmp_path / "task_env.py").write_text(
         dedent(
             """\
@@ -383,7 +211,7 @@ def test_default_auto_environment_prepares_from_uv_lock(tmp_path, fake_provider)
 
             @task(executor="iso")
             def task_project(produces=Path("version.txt")):
-                import dep
+                import project_dep as dep
                 produces.write_text(dep.VERSION)
             """
         ),
@@ -397,13 +225,10 @@ def test_default_auto_environment_prepares_from_uv_lock(tmp_path, fake_provider)
     )
     assert session.exit_code == ExitCode.OK
     assert (tmp_path / "version.txt").read_text() == "project"
-    assert fake_provider.prepare_calls == ["auto"]
+    assert uv_calls == ["auto"]
 
 
-def test_existing_environment_skips_preparation_and_uses_process(
-    tmp_path, fake_provider
-):
-    fake_provider.versions = {"one": "one"}
+def test_existing_environment_skips_preparation_and_uses_process(tmp_path, uv_calls):
     (tmp_path / "task_existing.py").write_text(
         dedent(
             """\
@@ -434,14 +259,13 @@ def test_existing_environment_skips_preparation_and_uses_process(
     pid, cwd = (tmp_path / "existing.txt").read_text().split(":", 1)
     assert int(pid) != os.getpid()
     assert Path(cwd).resolve() == tmp_path.resolve()
-    assert fake_provider.prepare_calls == []
+    assert uv_calls == []
     assert not (tmp_path / ".pytask" / "store").exists()
 
 
 def test_environment_reprepared_and_snapshot_updated_across_builds(
-    tmp_path, tmp_path_factory, fake_provider
+    tmp_path, tmp_path_factory, uv_calls
 ):
-    fake_provider.versions = {"one": "dep-one"}
     store = tmp_path_factory.mktemp("store")
     (tmp_path / "helper.py").write_text("VALUE = 'first'\n", encoding="utf-8")
     (tmp_path / "task_snapshot.py").write_text(
@@ -469,19 +293,19 @@ def test_environment_reprepared_and_snapshot_updated_across_builds(
                 "environment": "one",
             }
         },
-        "environments": {"one": {"type": "uv", "store": str(store)}},
+        "environments": {"one": {**UV_ENVIRONMENTS["one"], "store": str(store)}},
     }
     first = build(**options)
     assert first.exit_code == ExitCode.OK
     assert (tmp_path / "result.txt").read_text() == "first"
-    assert fake_provider.prepare_calls == ["one"]
+    assert uv_calls == ["one"]
     (tmp_path / "helper.py").write_text("VALUE = 'second'\n", encoding="utf-8")
     sys.modules.pop("task_snapshot", None)
     second = build(**options, force=True)
     assert second.exit_code == ExitCode.OK
     assert second.execution_reports[0].outcome == TaskOutcome.SUCCESS
     assert (tmp_path / "result.txt").read_text() == "second"
-    assert fake_provider.prepare_calls == ["one", "one"]
+    assert uv_calls == ["one", "one"]
     sources = store / "sources"
     assert len([path for path in sources.iterdir() if path.is_dir()]) >= 2
 
@@ -574,8 +398,8 @@ def test_crashed_worker_is_replaced_on_next_task(tmp_path):
     _wait_until(lambda: not _pid_alive(after_pid))
 
 
-def test_isolated_traceback_points_to_snapshot(tmp_path, fake_provider):
-    fake_provider.versions = {"one": "one"}
+@pytest.mark.usefixtures("uv_project")
+def test_isolated_traceback_points_to_snapshot(tmp_path):
     (tmp_path / "task_fail.py").write_text(
         dedent(
             """\
@@ -600,7 +424,7 @@ def test_isolated_traceback_points_to_snapshot(tmp_path, fake_provider):
                 "environment": "one",
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.FAILED
     report = session.execution_reports[0]
@@ -816,8 +640,8 @@ def test_isolated_system_exit_is_returned_as_task_failure(tmp_path):
     assert ("call", "stdout", "before exit\n") in report.sections
 
 
-def test_isolated_tasks_exchange_primitive_pythonnode_values(tmp_path, fake_provider):
-    fake_provider.versions = {"one": "one", "two": "two"}
+@pytest.mark.usefixtures("uv_project")
+def test_isolated_tasks_exchange_primitive_pythonnode_values(tmp_path):
     (tmp_path / "task_transfer.py").write_text(
         dedent(
             """\
@@ -861,7 +685,7 @@ def test_isolated_tasks_exchange_primitive_pythonnode_values(tmp_path, fake_prov
                 "environment": "two",
             },
         },
-        environments={"one": {"type": "uv"}, "two": {"type": "uv"}},
+        environments=UV_ENVIRONMENTS,
     )
     assert session.exit_code == ExitCode.OK
     value, version, pid = (tmp_path / "combined.txt").read_text().split(":")
@@ -870,8 +694,8 @@ def test_isolated_tasks_exchange_primitive_pythonnode_values(tmp_path, fake_prov
     assert int(pid) != os.getpid()
 
 
-def test_isolated_module_dependent_value_fails_clearly(tmp_path, fake_provider):
-    fake_provider.versions = {"one": "one"}
+@pytest.mark.usefixtures("uv_project")
+def test_isolated_module_dependent_value_fails_clearly(tmp_path):
     (tmp_path / "task_module_value.py").write_text(
         dedent(
             """\
@@ -899,7 +723,7 @@ def test_isolated_module_dependent_value_fails_clearly(tmp_path, fake_provider):
                 "environment": "one",
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.FAILED
     report = session.execution_reports[0]
@@ -1040,8 +864,8 @@ def test_isolated_runtime_mismatch_reports_failed_task(tmp_path, monkeypatch):
     assert "runtime mismatch" in str(report.exc_info[1])
 
 
-def test_isolated_prepare_failure_is_cached_and_stops_build(tmp_path, fake_provider):
-    fake_provider.fail_prepare = True
+def test_isolated_prepare_failure_is_cached_and_stops_build(tmp_path, uv_calls):
+    (tmp_path / "uv.lock").write_text("invalid lock", encoding="utf-8")
     (tmp_path / "task_prepare.py").write_text(
         dedent(
             """\
@@ -1071,7 +895,7 @@ def test_isolated_prepare_failure_is_cached_and_stops_build(tmp_path, fake_provi
                 "environment": "one",
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.FAILED
     assert len(session.execution_reports) == 1
@@ -1079,20 +903,22 @@ def test_isolated_prepare_failure_is_cached_and_stops_build(tmp_path, fake_provi
     assert report.exc_info is not None
     assert isinstance(report.exc_info[1], ProvisioningError)
     assert report.exc_info[1].code == "PYTASK-ENV-130"
-    assert fake_provider.prepare_calls == ["one"]
+    assert uv_calls == ["one"]
     assert not (tmp_path / "first.txt").exists()
     assert not (tmp_path / "second.txt").exists()
 
 
 @pytest.mark.parametrize("failure", ["missing", "startup"])
+@pytest.mark.usefixtures("uv_project")
 def test_isolated_startup_failure_is_provisioning_error_and_cleans_up(
-    tmp_path, fake_provider, monkeypatch, failure
+    tmp_path, monkeypatch, failure
 ):
-    if failure == "missing":
-        fake_provider.missing_interpreter = True
-    else:
-        fake_provider.startup_failure = True
-    fake_provider.versions = {"one": "one"}
+    command = (
+        (str(tmp_path / "missing-python"),)
+        if failure == "missing"
+        else (sys.executable, "-c", "raise SystemExit('boom from env')")
+    )
+    monkeypatch.setattr(isolated_module, "_worker_launch_prefix", lambda *_: command)
     created: list[Path] = []
     original_mkdtemp = isolated_module.tempfile.mkdtemp
 
@@ -1135,7 +961,7 @@ def test_isolated_startup_failure_is_provisioning_error_and_cleans_up(
                 "environment": "one",
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.FAILED
     assert len(session.execution_reports) == 1
@@ -1311,8 +1137,7 @@ def test_isolated_config_normalizes_n_workers(monkeypatch):
         _normalize_instances({"iso": {"type": "isolated", "startup_timeout": 0}})
 
 
-def test_skipped_isolated_task_never_prepares_environment(tmp_path, fake_provider):
-    fake_provider.versions = {"one": "one"}
+def test_skipped_isolated_task_never_prepares_environment(tmp_path, uv_calls):
     (tmp_path / "task_skip.py").write_text(
         dedent(
             """\
@@ -1337,10 +1162,10 @@ def test_skipped_isolated_task_never_prepares_environment(tmp_path, fake_provide
                 "environment": "one",
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.OK
-    assert fake_provider.prepare_calls == []
+    assert uv_calls == []
     assert not (tmp_path / ".pytask" / "store").exists()
 
 
@@ -1492,62 +1317,6 @@ def test_isolated_build_cancels_running_task_on_failure_limit(tmp_path):
         _wait_until(lambda: not _pid_alive(slow_pid))
 
 
-def test_real_venv_environments_isolate_interpreters(tmp_path, venv_provider):
-    if shutil.which(sys.executable) is None:
-        pytest.skip("current interpreter is unavailable")
-    venv_provider.versions = {"one": "one", "two": "two"}
-    (tmp_path / "task_venv.py").write_text(
-        dedent(
-            """\
-            from pathlib import Path
-            from pytask import task
-
-            @task(executor="env_one")
-            def task_one(produces=Path("one.txt")):
-                import dep
-                import sys
-                produces.write_text(f"{dep.VERSION}:{sys.prefix}")
-
-            @task(executor="env_two")
-            def task_two(produces=Path("two.txt")):
-                import dep
-                import sys
-                produces.write_text(f"{dep.VERSION}:{sys.prefix}")
-            """
-        ),
-        encoding="utf-8",
-    )
-    try:
-        session = build(
-            paths=tmp_path,
-            experimental=OPT,
-            default_executor="env_one",
-            executors={
-                "env_one": {
-                    "type": "isolated",
-                    "n_workers": 1,
-                    "environment": "one",
-                },
-                "env_two": {
-                    "type": "isolated",
-                    "n_workers": 1,
-                    "environment": "two",
-                },
-            },
-            environments={"one": {"type": "uv"}, "two": {"type": "uv"}},
-        )
-    except ProvisioningError as error:
-        pytest.skip(f"could not create a local venv: {error}")
-    assert session.exit_code == ExitCode.OK
-    one_version, one_prefix = (tmp_path / "one.txt").read_text().split(":", 1)
-    two_version, two_prefix = (tmp_path / "two.txt").read_text().split(":", 1)
-    assert one_version == "one"
-    assert two_version == "two"
-    assert one_prefix != two_prefix
-    assert Path(one_prefix).resolve() != Path(sys.prefix).resolve()
-    assert Path(two_prefix).resolve() != Path(sys.prefix).resolve()
-
-
 def test_isolated_graceful_shutdown_falls_back_to_kill(tmp_path, monkeypatch):
     monkeypatch.setattr(isolated_module, "_GRACEFUL_STOP_TIMEOUT", 0.2)
     monkeypatch.setattr(isolated_module, "request_stop", lambda _directory: None)
@@ -1587,9 +1356,7 @@ def test_isolated_graceful_shutdown_falls_back_to_kill(tmp_path, monkeypatch):
     backend.shutdown()
 
 
-def test_simple_isolated_backend_prepares_auto_environment(tmp_path, fake_provider):
-    _write_uv(tmp_path)
-    fake_provider.versions = {"auto": "project"}
+def test_simple_isolated_backend_prepares_auto_environment(tmp_path, uv_calls):
     (tmp_path / "task_simple.py").write_text(
         dedent(
             """\
@@ -1599,7 +1366,7 @@ def test_simple_isolated_backend_prepares_auto_environment(tmp_path, fake_provid
 
             @task
             def task_simple(produces=Path("simple.txt")):
-                import dep
+                import project_dep as dep
                 produces.write_text(f"{dep.VERSION}:{os.getpid()}")
             """
         ),
@@ -1615,7 +1382,7 @@ def test_simple_isolated_backend_prepares_auto_environment(tmp_path, fake_provid
     version, pid = (tmp_path / "simple.txt").read_text().split(":")
     assert version == "project"
     assert int(pid) != os.getpid()
-    assert fake_provider.prepare_calls == ["auto"]
+    assert uv_calls == ["auto"]
 
 
 def test_cancelled_spawn_wakes_queued_job(tmp_path, monkeypatch):
@@ -1868,9 +1635,13 @@ def test_isolated_persistent_worker_state_persists_across_tasks(tmp_path):
     assert sys_path == str((tmp_path / "nested").resolve())
 
 
-def test_isolated_worker_startup_timeout(tmp_path, fake_provider, monkeypatch):
-    fake_provider.versions = {"one": "one"}
-    fake_provider.startup_delay = 30
+@pytest.mark.usefixtures("uv_project")
+def test_isolated_worker_startup_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        isolated_module,
+        "_worker_launch_prefix",
+        lambda *_: (sys.executable, "-c", "import time; time.sleep(30)"),
+    )
     created: list[Path] = []
     original_mkdtemp = isolated_module.tempfile.mkdtemp
 
@@ -1910,7 +1681,7 @@ def test_isolated_worker_startup_timeout(tmp_path, fake_provider, monkeypatch):
                 "startup_timeout": 0.2,
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     elapsed = time.monotonic() - started
     assert elapsed < 15
@@ -2042,10 +1813,8 @@ def test_isolated_secure_directory_failure_removes_job_directory(tmp_path, monke
     backend.shutdown()
 
 
-def test_isolated_snapshot_ignores_live_shadow_at_worker_startup(
-    tmp_path, fake_provider
-):
-    fake_provider.versions = {"one": "one"}
+@pytest.mark.usefixtures("uv_project")
+def test_isolated_snapshot_ignores_live_shadow_at_worker_startup(tmp_path):
     (tmp_path / "pytask_parallel.py").write_text(
         "raise RuntimeError('live pytask_parallel shadow imported')\n",
         encoding="utf-8",
@@ -2080,14 +1849,14 @@ def test_isolated_snapshot_ignores_live_shadow_at_worker_startup(
                 "environment": "one",
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.OK
     assert (tmp_path / "shadow.txt").read_text() == "snapshot-value"
 
 
-def test_isolated_snapshot_blocks_excluded_live_module(tmp_path, fake_provider):
-    fake_provider.versions = {"one": "one"}
+@pytest.mark.usefixtures("uv_project")
+def test_isolated_snapshot_blocks_excluded_live_module(tmp_path):
     (tmp_path / "excluded_helper.py").write_text(
         "VALUE = 'live-excluded'\n", encoding="utf-8"
     )
@@ -2116,7 +1885,7 @@ def test_isolated_snapshot_blocks_excluded_live_module(tmp_path, fake_provider):
                 "environment": "one",
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.FAILED
     report = session.execution_reports[0]
@@ -2125,10 +1894,8 @@ def test_isolated_snapshot_blocks_excluded_live_module(tmp_path, fake_provider):
     assert "excluded_helper" in str(report.exc_info[1])
 
 
-def test_isolated_snapshot_blocks_module_created_after_snapshot(
-    tmp_path, fake_provider
-):
-    fake_provider.versions = {"one": "one"}
+@pytest.mark.usefixtures("uv_project")
+def test_isolated_snapshot_blocks_module_created_after_snapshot(tmp_path):
     (tmp_path / "task_late.py").write_text(
         dedent(
             """\
@@ -2162,7 +1929,7 @@ def test_isolated_snapshot_blocks_module_created_after_snapshot(
                 "environment": "one",
             }
         },
-        environments={"one": {"type": "uv"}},
+        environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.FAILED
     reports = {

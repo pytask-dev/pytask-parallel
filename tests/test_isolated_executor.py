@@ -1899,6 +1899,19 @@ def test_isolated_imports_live_project_module_created_after_start(tmp_path):
     assert (tmp_path / "imported.txt").read_text() == "created-later"
 
 
+def test_isolated_shutdown_drains_queued_tasks(tmp_path):
+    backend = IsolatedBackend(None, tmp_path, TaskWorker(), 1, startup_timeout=120.0)
+    backend.initialize()
+    tasks = [
+        TaskWithoutPath(name="one", function=lambda: None),
+        TaskWithoutPath(name="two", function=lambda: None),
+    ]
+    futures = [backend.submit(task, task) for task in tasks]
+    backend.shutdown()
+    results = [future.result(timeout=30) for future in futures]
+    assert all(result.exc_info is None for result in results)
+
+
 def test_isolated_worker_failure_result_discards_worker(tmp_path):
     backend = IsolatedBackend(None, tmp_path, TaskWorker(), 1)
     backend.initialize()
@@ -2087,6 +2100,31 @@ def test_secure_directory_windows_wraps_acl_errors(tmp_path, monkeypatch):
         isolated_module._secure_directory(target)  # noqa: SLF001
     assert raised.value.code == "PYTASK-ENV-190"
     assert "USERNAME" in str(raised.value)
+
+
+def test_isolated_worker_environment_filters_replace_paths_startup(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    bootstrap = WorkerBootstrap(
+        "existing",
+        (str(project),),
+        {},
+        str(project),
+        replace_paths=True,
+    )
+    other = tmp_path / "other"
+    other.mkdir()
+    launch = ProcessLaunch((sys.executable,), {}, bootstrap)
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(project), str(other)]),
+    )
+    environment = isolated_module._worker_environment(launch, job_dir)  # noqa: SLF001
+    assert environment.get("PYTHONPATH") == str(other)
 
 
 def test_isolated_worker_environment_removes_project_import_paths(

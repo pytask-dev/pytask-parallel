@@ -162,7 +162,7 @@ class IsolatedBackend:
                 launch = replace(launch, bootstrap=bootstrap)
         identity = digest_json((launch.bootstrap.runtime_id, asdict(self.worker)))
         with self._condition:
-            if self._closed:
+            if self._closed or self._shutdown_started:
                 msg = "Cannot initialize a closed isolated executor."
                 raise RuntimeError(msg)
             self._launch = launch
@@ -175,7 +175,7 @@ class IsolatedBackend:
         future = _IsolatedFuture(self, job)
         job.future = future
         with self._condition:
-            if self._closed:
+            if self._closed or self._shutdown_started:
                 msg = "Cannot submit to a closed isolated executor."
                 raise RuntimeError(msg)
             if self._launch is None:
@@ -200,7 +200,6 @@ class IsolatedBackend:
         with self._condition:
             if self._shutdown_done:
                 return
-            self._closed = True
             if self._shutdown_started:
                 while not self._shutdown_done:
                     self._condition.wait()
@@ -212,9 +211,11 @@ class IsolatedBackend:
                 if thread is not threading.current_thread():
                     thread.join()
             with self._condition:
+                self._closed = True
                 slots = list(self._slots)
                 self._slots.clear()
                 self._idle.clear()
+                self._condition.notify_all()
             for slot in slots:
                 slot.dead = True
             self._stop_slots_gracefully(slots)
@@ -800,8 +801,6 @@ def _worker_environment(launch: ProcessLaunch, directory: Path) -> dict[str, str
     """Keep project import roots out of the interpreter's startup search path."""
     environment = _merge_environment(os.environ, launch.environment)
     bootstrap = launch.bootstrap
-    if bootstrap.replace_paths:
-        return environment
     working_directory = Path(bootstrap.working_directory)
     exact_removals = {
         _normalized_worker_path(path, working_directory)

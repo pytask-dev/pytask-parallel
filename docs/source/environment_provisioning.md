@@ -214,7 +214,8 @@ builds a small test SIF from `tests/fixtures/apptainer/Dockerfile`, sets
 image copying and cleanup, original-project binding and worker execution through the
 real Apptainer/Singularity runtime. Real uv and Pixi coverage lives in
 `tests/test_environment/test_live.py` and runs with `PYTASK_LIVE_UV=1` and
-`PYTASK_LIVE_PIXI=1`.
+`PYTASK_LIVE_PIXI=1`. Isolated worker live coverage in `tests/test_isolated_live.py`
+runs manually with `PYTASK_LIVE_LOCAL_ISOLATED=1`; it is not part of scheduled CI.
 
 ## Errors and limits
 

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import inspect
 from typing import TYPE_CHECKING
+from typing import Any
 
 from pytask import Capacity
 from pytask import TaskResult
 from pytask import TaskWorker
 
+from pytask_parallel.config import worker_count
 from pytask_parallel.event_loop import EventLoopRunner
-from pytask_parallel.remote import Executor
+from pytask_parallel.orchestration import Executor
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -18,6 +20,24 @@ if TYPE_CHECKING:
 
     from pytask import PTask
     from pytask import Session
+
+
+def register(config: dict[str, Any]) -> None:
+    """Register the asyncio executor."""
+    config["executors"].register(
+        "asyncio", create_asyncio_executor, shared_memory=True, exclusive_process=False
+    )
+
+
+def normalize_instance(spec: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize named asyncio executor specs."""
+    if spec.get("type") != "asyncio":
+        return None
+    value = spec.get("n_workers", "auto")
+    return {
+        **spec,
+        "n_workers": 100 if value == "auto" else worker_count(value),
+    }
 
 
 def create_asyncio_executor(

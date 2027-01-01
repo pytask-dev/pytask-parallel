@@ -10,12 +10,12 @@ from pathlib import PureWindowsPath
 from typing import TYPE_CHECKING
 from typing import Any
 
-from pytask_parallel.transport import InlineTransport
-from pytask_parallel.transport import SharedPath
+from pytask_parallel.transports.core import InlineTransport
+from pytask_parallel.transports.core import SharedPath
 
 if TYPE_CHECKING:
-    from pytask_parallel.transport import Transfer
-    from pytask_parallel.transport import Transport
+    from pytask_parallel.transports.core import Transfer
+    from pytask_parallel.transports.core import Transport
 
 
 @dataclass(frozen=True)

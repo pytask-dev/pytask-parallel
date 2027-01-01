@@ -15,7 +15,7 @@ from typing import Generic
 from typing import Protocol
 from typing import TypeVar
 
-from pytask_parallel.transport import Payload
+from pytask_parallel.transports import Payload
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -26,12 +26,12 @@ if TYPE_CHECKING:
     from pytask import TaskResult
 
     from pytask_parallel.event_loop import EventLoopRunner
-    from pytask_parallel.transport import Restoration
-    from pytask_parallel.transport import Transport
+    from pytask_parallel.transports import Restoration
+    from pytask_parallel.transports import Transport
 
 from pytask import Capacity
 
-from pytask_parallel.transport import stage_task
+from pytask_parallel.transports import stage_task
 
 _In_contra = TypeVar("_In_contra", contravariant=True)
 _Out = TypeVar("_Out")

@@ -11,6 +11,8 @@ from pytask import is_experimental_execution
 from pytask_parallel import execute
 from pytask_parallel import logging
 from pytask_parallel.backends import ParallelBackend
+from pytask_parallel.executors import normalize_instance
+from pytask_parallel.executors import prepare_post_parse
 
 EXTERNAL_DASK_ERROR = "Remove n_workers when using a Dask client or address."
 
@@ -62,17 +64,30 @@ def pytask_parse_config(config: dict[str, Any]) -> None:
     config["delay"] = 0.1
 
 
+def _add_internal_ignores(config: dict[str, Any]) -> None:
+    ignore = config.get("ignore")
+    if isinstance(ignore, list):
+        for pattern in (".pytask", ".pytask/**", ".pixi", ".pixi/**"):
+            if pattern not in ignore:
+                ignore.append(pattern)
+
+
 @hookimpl(trylast=True)
 def pytask_post_parse(config: dict[str, Any]) -> None:
     """Register the parallel backend if debugging is not enabled."""
+    _add_internal_ignores(config)
     if is_experimental_execution(config):
         # A fresh worker may still be importing transport during plugin discovery.
         from pytask_parallel import adapters  # noqa: PLC0415
+        from pytask_parallel.environments.config import configure_environments  # noqa: PLC0415
         from pytask_parallel.transports import configure_transports  # noqa: PLC0415
 
+        prepare_post_parse(config)
         if isinstance(config["_named_executors"], dict):
             configure_transports(config)
+
         adapters.register_executors(config)
+        configure_environments(config)
         config["pm"].register(adapters)
         if config["pdb"] or config["trace"]:
             if config.get("_named_executors"):
@@ -102,25 +117,10 @@ def _normalize_instances(named: dict[str, Any]) -> dict[str, Any]:
     """Normalize our own types without editing user or third-party settings."""
     result = named.copy()
     for name, spec in named.items():
-        if isinstance(spec, dict) and spec.get("type") == "asyncio":
-            value = spec.get("n_workers", "auto")
-            result[name] = {
-                **spec,
-                "n_workers": 100 if value == "auto" else worker_count(value),
-            }
-        elif (
-            isinstance(spec, dict)
-            and spec.get("type") == "dask"
-            and ("client" in spec or "address" in spec)
-        ):
-            if "n_workers" in spec:
-                raise ValueError(EXTERNAL_DASK_ERROR)
-            continue
-        elif isinstance(spec, dict) and spec.get("type") in tuple(
-            k.value for k in ParallelBackend
-        ):
-            count = worker_count(spec.get("n_workers", "auto"))
-            result[name] = {**spec, "n_workers": count}
+        if isinstance(spec, dict):
+            normalized = normalize_instance(spec)
+            if normalized is not None:
+                result[name] = normalized
     return result
 
 

@@ -18,7 +18,7 @@ from pytask_parallel.adapters import CoiledBackend
 from pytask_parallel.adapters import _task_key
 from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
-from pytask_parallel.remote import OrchestratedBackend
+from pytask_parallel.orchestration import OrchestratedBackend
 
 coiled = pytest.importorskip("coiled")
 distributed = pytest.importorskip("distributed")

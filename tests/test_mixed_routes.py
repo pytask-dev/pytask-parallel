@@ -14,7 +14,7 @@ from pytask import get_task_resources
 from pytask_parallel import ParallelBackend
 from pytask_parallel import execute
 from pytask_parallel import registry
-from pytask_parallel.remote import Executor
+from pytask_parallel.orchestration import Executor
 
 OPT = {"execution-engine": True}
 

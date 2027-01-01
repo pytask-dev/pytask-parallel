@@ -1,0 +1,327 @@
+"""Parse environment configuration without side effects."""
+
+from __future__ import annotations
+
+import glob
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from typing import Literal
+from typing import cast
+
+from pytask_parallel.environments.detection import resolve_environment
+from pytask_parallel.environments.store import resolve_store_path
+from pytask_parallel.environments.types import ImageRuntime
+from pytask_parallel.environments.types import ProviderSelection
+from pytask_parallel.environments.types import ResolveContext
+from pytask_parallel.environments.types import Selection
+from pytask_parallel.environments.types import WorkspaceSpec
+
+_ENV_KEYS = {
+    "type",
+    "groups",
+    "extras",
+    "pixi_environment",
+    "python",
+    "store",
+    "image",
+}
+_RESERVED_ENVIRONMENTS = {"auto", "existing", "none"}
+_ALLOWED_PROVIDERS = {"auto", "uv", "pixi", "image"}
+
+
+@dataclass(frozen=True)
+class _EnvironmentPolicy:
+    default: Literal["auto", "existing"] | None
+    work_dir_option: str | None
+
+
+def register_environment_support(
+    config: dict[str, Any],
+    kind: str,
+    *,
+    default: Literal["auto", "existing"] | None = "existing",
+    work_dir_option: str | None = None,
+) -> None:
+    """Declare a factory's policy for this build. None means externally managed."""
+    config.setdefault("_environment_policies", {})[kind] = _EnvironmentPolicy(
+        default, work_dir_option
+    )
+
+
+def resolve_environment_policy(
+    options: Mapping[str, Any], policies: Mapping[str, _EnvironmentPolicy]
+) -> _EnvironmentPolicy | None:
+    """Select a policy from the executor and optional nested deployment config."""
+    deployment = options.get("deployment")
+    if isinstance(deployment, Mapping):
+        deployment_type = deployment.get("type")
+        if isinstance(deployment_type, str):
+            policy = policies.get(f"{options.get('type')}:{deployment_type}")
+            if policy is not None:
+                return policy
+    return policies.get(options.get("type"))
+
+
+def _string_tuple(value: object, field: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or not all(
+        isinstance(item, str) and item for item in value
+    ):
+        msg = f"Environment field {field!r} must be a list of nonempty strings."
+        raise TypeError(msg)
+    return cast("tuple[str, ...]", tuple(value))
+
+
+def expand_configured_path(value: str, root: Path) -> Path:
+    """Expand user and environment variables and anchor relative paths at root."""
+    expanded = Path(os.path.expandvars(Path(value).expanduser()))
+    return expanded if expanded.is_absolute() else root / expanded
+
+
+def _resolve_store(value: object, root: Path) -> Path:
+    return resolve_store_path(value, root)
+
+
+def _selection_from_spec(spec: dict[str, Any]) -> Selection:
+    return Selection(
+        groups=_string_tuple(spec.get("groups"), "groups"),
+        extras=_string_tuple(spec.get("extras"), "extras"),
+        pixi_environment=(
+            str(spec["pixi_environment"])
+            if spec.get("pixi_environment") is not None
+            else None
+        ),
+    )
+
+
+def _image_settings(spec: dict[str, Any]) -> tuple[str | None, ImageRuntime]:
+    if "image" not in spec:
+        return None, "apptainer"
+    value = spec["image"]
+    if not isinstance(value, dict) or value.keys() - {"uri", "runtime"}:
+        msg = "Environment image must be a table with uri and runtime."
+        raise TypeError(msg)
+    uri = value.get("uri")
+    runtime = value.get("runtime", "apptainer")
+    if not isinstance(uri, str) or not uri:
+        msg = "Environment image.uri must be a nonempty string."
+        raise TypeError(msg)
+    if not isinstance(runtime, str) or not runtime:
+        msg = "Environment image.runtime must be a nonempty string."
+        raise TypeError(msg)
+    runtime = runtime.lower()
+    if runtime not in {"apptainer", "singularity"}:
+        msg = "Environment image.runtime must be 'apptainer' or 'singularity'."
+        raise ValueError(msg)
+    return uri, cast("ImageRuntime", runtime)
+
+
+def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR0912, PLR0915
+    """Validate named environments and attach them to config."""
+    root = Path(config["root"]).resolve()
+    if "workspace" in config:
+        msg = (
+            "The 'workspace' configuration table is no longer supported; workers "
+            "use the original project root."
+        )
+        raise ValueError(msg)
+    raw_specs = config.get("environments", {})
+    if not isinstance(raw_specs, dict):
+        msg = "'environments' must be a table of named environments."
+        raise TypeError(msg)
+    policies = config.get("_environment_policies", {})
+    raw_named = config.get("_named_executors")
+    if isinstance(raw_named, dict):
+        named = {
+            name: dict(spec) if isinstance(spec, dict) else spec
+            for name, spec in raw_named.items()
+        }
+        config["_named_executors"] = named
+
+    resolved: dict[str, Any] = {}
+    for name, raw in raw_specs.items():
+        if not isinstance(name, str) or not name or name in _RESERVED_ENVIRONMENTS:
+            msg = f"Reserved or invalid environment name {name!r}."
+            raise ValueError(msg)
+        if not isinstance(raw, dict):
+            msg = f"Environment {name!r} must be a table."
+            raise TypeError(msg)
+        unknown = raw.keys() - _ENV_KEYS
+        if unknown:
+            msg = f"Unknown fields for environment {name!r}: {sorted(unknown)}."
+            raise ValueError(msg)
+        provider = raw.get("type", "auto")
+        if not isinstance(provider, str):
+            msg = f"Environment {name!r} type must be a string."
+            raise TypeError(msg)
+        if provider in {"existing", "none"}:
+            msg = (
+                f"Environment {name!r} cannot have type {provider!r}. Use "
+                "`environment = 'existing'` on an executor to opt out."
+            )
+            raise ValueError(msg)
+        if provider not in _ALLOWED_PROVIDERS:
+            msg = (
+                f"Environment {name!r} has unknown type {provider!r}. "
+                f"Choose one of {', '.join(sorted(_ALLOWED_PROVIDERS))}."
+            )
+            raise ValueError(msg)
+        python = raw.get("python")
+        if python is not None and (not isinstance(python, str) or not python):
+            msg = f"Environment {name!r} python must be a nonempty string or null."
+            raise TypeError(msg)
+        image_uri, image_runtime = _image_settings(raw)
+        if provider == "image" and image_uri is None:
+            msg = "Environment image provider requires an image table with uri."
+            raise ValueError(msg)
+        context = ResolveContext(
+            name=name,
+            root=root,
+            selection=_selection_from_spec(raw),
+            python=python,
+            store=_resolve_store(raw.get("store"), root),
+            target=None,
+            image_uri=image_uri,
+            image_runtime=image_runtime,
+        )
+        provider_selection = cast("ProviderSelection", provider)
+        resolved[name] = resolve_environment(context, provider=provider_selection)
+
+    default_context = ResolveContext(
+        name="auto",
+        root=root,
+        selection=Selection(),
+        python=None,
+        store=_resolve_store(None, root),
+        target=None,
+    )
+    existing_context = replace(default_context, name="existing")
+    resolved["existing"] = resolve_environment(existing_context, provider="existing")
+
+    named = config.get("_named_executors")
+    if isinstance(named, dict):
+        for executor_name, raw in named.items():
+            if isinstance(raw, dict):
+                policy = resolve_environment_policy(raw, policies)
+                _configure_executor(
+                    executor_name, raw, policy, resolved, default_context
+                )
+
+    config["_environments"] = resolved
+    config["_workspace_spec"] = WorkspaceSpec(root=root)
+    _ignore_internal_paths(config, root, resolved)
+
+
+def _ignore_internal_paths(  # noqa: C901, PLR0912
+    config: dict[str, Any],
+    root: Path,
+    resolved: dict[str, Any],
+) -> None:
+    raw_ignore = config.get("ignore", ())
+    if isinstance(raw_ignore, (str, Path)):
+        ignore = [str(raw_ignore)]
+    else:
+        ignore = [str(pattern) for pattern in raw_ignore]
+    resolved_root = root.resolve()
+    patterns = [".pytask", ".pytask/**", ".pixi", ".pixi/**"]
+    for directory in (
+        resolved_root / ".pytask",
+        resolved_root / ".pixi",
+    ):
+        escaped = glob.escape(str(directory))
+        patterns.extend([escaped, f"{escaped}/**"])
+    for spec in resolved.values():
+        try:
+            store = spec.store.resolve()
+        except OSError:
+            continue
+        try:
+            relative = store.relative_to(resolved_root)
+        except ValueError:
+            continue
+        escaped_store = glob.escape(str(store))
+        patterns.extend([escaped_store, f"{escaped_store}/**"])
+        if relative.parts:
+            escaped_relative = glob.escape(relative.as_posix())
+            patterns.extend([escaped_relative, f"{escaped_relative}/**"])
+    named = config.get("_named_executors")
+    policies = config.get("_environment_policies", {})
+    if isinstance(named, dict):
+        for raw in named.values():
+            if not isinstance(raw, dict):
+                continue
+            policy = resolve_environment_policy(raw, policies)
+            if policy is None or policy.work_dir_option is None:
+                continue
+            value = raw.get(policy.work_dir_option)
+            if not isinstance(value, str) or not value:
+                continue
+            directory = Path(os.path.expandvars(Path(value).expanduser()))
+            if not directory.is_absolute():
+                directory = root / directory
+            try:
+                directory = directory.resolve()
+                relative = directory.relative_to(resolved_root)
+            except (OSError, ValueError):
+                continue
+            if not relative.parts:
+                continue
+            escaped_relative = glob.escape(relative.as_posix())
+            patterns.extend([escaped_relative, f"{escaped_relative}/**"])
+    expanded: list[str] = []
+    for pattern in patterns:
+        if pattern not in ignore and pattern not in expanded:
+            expanded.append(pattern)
+    ignore.extend(expanded)
+    config["ignore"] = ignore
+
+
+def _configure_executor(
+    name: str,
+    options: dict[str, Any],
+    policy: _EnvironmentPolicy | None,
+    resolved: dict[str, Any],
+    context: ResolveContext,
+) -> None:
+    choice = options.get("environment", policy.default if policy else None)
+    if choice is None:
+        return
+    if not isinstance(choice, str) or not choice:
+        msg = f"Executor {name!r} environment must be a nonempty string."
+        raise TypeError(msg)
+    if choice == "none":
+        msg = f"Executor {name!r}: use environment = 'existing' instead of 'none'."
+        raise ValueError(msg)
+    if choice == "existing":
+        options.pop("environment", None)
+        return
+    if policy is None:
+        msg = f"Executor {name!r} does not support environment provisioning."
+        raise ValueError(msg)
+    if policy.default is None:
+        if choice == "auto":
+            options.pop("environment", None)
+            return
+        msg = f"Executor {name!r} manages its own environment."
+        raise ValueError(msg)
+    if choice == "auto" and _auto_uses_existing(resolved, context):
+        options.pop("environment", None)
+        return
+    if choice not in resolved:
+        msg = (
+            f"Unknown environment {choice!r} for executor {name!r}. "
+            f"Available: {sorted(resolved)}"
+        )
+        raise ValueError(msg)
+    options["environment"] = choice
+
+
+def _auto_uses_existing(resolved: dict[str, Any], context: ResolveContext) -> bool:
+    if "auto" not in resolved:
+        resolved["auto"] = resolve_environment(context, provider="auto")
+    return resolved["auto"].provider == "existing"

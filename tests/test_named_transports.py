@@ -10,10 +10,10 @@ from pytask import TaskWorker
 
 from pytask_parallel.adapters import create_coiled_executor
 from pytask_parallel.adapters import pytask_unconfigure
-from pytask_parallel.remote import OrchestratedBackend
-from pytask_parallel.transport import run_remote_task
-from pytask_parallel.transport import stage_task
+from pytask_parallel.orchestration import OrchestratedBackend
 from pytask_parallel.transports import configure_transports
+from pytask_parallel.transports import run_remote_task
+from pytask_parallel.transports import stage_task
 
 
 def config_for(root):

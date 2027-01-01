@@ -7,6 +7,7 @@ on:
     paths:
     - 'infrastructure/**'
     - 'src/pytask_parallel/environments/**'
+    - 'src/pytask_parallel/workers/**'
     - 'src/pytask_parallel/executors/slurm/**'
     - 'tests/test_environment/test_image_live.py'
     - 'tests/fixtures/apptainer/**'
@@ -21,6 +22,7 @@ on:
     paths:
     - 'infrastructure/**'
     - 'src/pytask_parallel/environments/**'
+    - 'src/pytask_parallel/workers/**'
     - 'src/pytask_parallel/executors/slurm/**'
     - 'tests/test_environment/test_image_live.py'
     - 'tests/fixtures/apptainer/**'

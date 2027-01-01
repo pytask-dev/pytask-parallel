@@ -16,6 +16,16 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
   using the native tools and their normal package caches. Workers use the original
   project root; uv launches the prepared interpreter directly and Pixi launches through
   `pixi run --as-is --executable`. ({issue}`246`)
+- Add a local `isolated` executor that runs tasks in a bounded pool of persistent
+  interpreter processes with prepared environments, resource admission, cancellation,
+  worker replacement and structured failure diagnostics. ({issue}`246`)
+- Harden isolated workers with startup timeouts, graceful teardown error reporting,
+  image job-directory binds, worker replacement after failure, atomic request claiming,
+  private job directories and runtime compatibility checks. ({issue}`246`)
+- Isolate isolated-worker startup from live project modules, clean up worker processes
+  and publish teardown failures before returning failure results, surface job-directory
+  removal failures, and fail closed on Windows ACL and unsupported platform errors.
+  ({issue}`246`)
 - Add shared worker bootstrap, runtime identity validation, a process entry point and
   staged-invocation helpers for executor-owned workers. ({pull}`251`)
 

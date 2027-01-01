@@ -84,6 +84,75 @@ task selection leaves every named destination unused. Workers start only on subm
 For main-thread-only libraries or interactive debugging, use a standalone sequential
 build.
 
+## Local isolated executors
+
+Use `type = "isolated"` to run tasks in a bounded pool of separate interpreter
+processes. Unlike the shared-memory thread and process backends, each slot owns a
+persistent worker process that initializes a bootstrap and handles one task at a time.
+
+```toml
+[tool.pytask.ini_options.experimental]
+execution-engine = true
+
+[tool.pytask.ini_options.executors.isolated]
+type = "isolated"
+n_workers = 2
+startup_timeout = 30.0
+
+[tool.pytask.ini_options.executors.project]
+type = "isolated"
+n_workers = 1
+environment = "project"
+```
+
+`n_workers` accepts a positive integer or `"auto"`. The default environment policy is
+`"auto"`: a project `uv.lock` or `pixi.lock` prepares a frozen environment through the
+[environment layer](environment_provisioning.md); without a lockfile the current
+interpreter is used. Set `environment = "existing"` to opt out of provisioning while
+still running in isolated processes, or name an environment table to select a specific
+prepared environment. Preparation, environment reuse and original project root behavior
+follow the environment provisioning rules. Managed environments start without the
+project tree on the import path and add the original project root to the worker import
+path after bootstrap initialization. The implicit default route selected by
+`pytask --parallel-backend isolated` follows the same automatic environment policy.
+
+Sequential tasks with the same environment key, activation and worker policy reuse a
+warm process. Each process initializes its bootstrap before decoding task data and runs
+each task through pytask's base `TaskWorker.run` contract; there are no core worker
+lifecycle hooks or shared session cache. Different runtimes never share a worker. If a
+worker crashes or is killed, the next task starts a fresh process. Worker stdout,
+stderr, logs and warnings are captured per task through pytask's `TaskWorker` and
+`TaskResult`, including native file descriptor writes. Both regular and coroutine task
+functions run in workers; a synchronous worker resolves awaitables with a private event
+loop. `PythonNode` values and return values are pickled between processes. Values from
+modules available only in one environment fail clearly when unpickled in the other
+process; if both environments have the same module name with different versions, Python
+resolves it in the receiving environment by import name. Prefer primitives, bytes or
+paths when exchanging values across incompatible environments.
+
+Persistent workers retain process-global state across compatible tasks. Working
+directory changes, `os.environ` modifications, `sys.path` edits and imported module
+globals made by one task are visible to later tasks on that worker and are not reset
+between tasks. Keep process-global changes task-scoped or use separate builds when tasks
+require fresh interpreter state.
+
+Cancelling a queued submission removes it without starting a worker. Cancelling a
+running task terminates its worker process tree and marks the future cancelled; a
+replacement process is used by the next task. Shutdown drains submitted work, asks idle
+workers to stop and exit, terminates lingering processes after a bounded graceful-stop
+wait, and removes their private job directories; repeated shutdown is safe.
+Graceful-stop timeouts, nonzero teardown exits and job-directory removal failures are
+aggregated and surfaced as build cleanup errors. `startup_timeout` (default 30 seconds)
+bounds worker readiness and raises a `ProvisioningError` with startup diagnostics on
+timeout. Missing or incompatible interpreters, activation errors and worker startup
+failures raise `ProvisioningError` reports that stop the build. Worker crashes, missing
+or invalid results and task load, call or save failures produce failed task reports with
+diagnostics.
+
+Resource limits and `default_resources` work with isolated executors through the same
+scheduler admission as other named routes; `n_workers` bounds the fixed worker pool. For
+a single default route, `pytask --parallel-backend isolated -n 2` is equivalent.
+
 ## Dask destinations
 
 With experimental execution, `pytask --parallel-backend dask -n 2` starts a private

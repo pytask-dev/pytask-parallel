@@ -1,0 +1,257 @@
+name: infrastructure
+
+on:
+  pull_request:
+    branches:
+    - '**'
+    paths:
+    - 'infrastructure/**'
+    - 'src/pytask_parallel/environments/**'
+    - 'src/pytask_parallel/workers/**'
+    - 'src/pytask_parallel/executors/slurm/**'
+    - 'tests/test_environment/test_image_live.py'
+    - 'tests/fixtures/apptainer/**'
+    - 'tests/test_infrastructure/**'
+    - 'tests/test_slurm_live.py'
+    - 'tests/test_slurm_basic_live.py'
+    - '.github/workflows/infrastructure.yml'
+    - 'pyproject.toml'
+  push:
+    branches:
+    - main
+    paths:
+    - 'infrastructure/**'
+    - 'src/pytask_parallel/environments/**'
+    - 'src/pytask_parallel/workers/**'
+    - 'src/pytask_parallel/executors/slurm/**'
+    - 'tests/test_environment/test_image_live.py'
+    - 'tests/fixtures/apptainer/**'
+    - 'tests/test_infrastructure/**'
+    - 'tests/test_slurm_live.py'
+    - 'tests/test_slurm_basic_live.py'
+    - '.github/workflows/infrastructure.yml'
+    - 'pyproject.toml'
+  schedule:
+  - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      integration_refs:
+        description: Space-separated git refs to merge before running live tests
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: infrastructure-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  slurm-live:
+    name: Slurm fixture live tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PYTASK_INFRA_STATE_DIR: ${{ github.workspace }}/../pytask-infrastructure
+      PYTASK_LIVE_SLURM_EXTENDED: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge integration refs
+        if: ${{ github.event.inputs.integration_refs != '' }}
+        env:
+          INTEGRATION_REFS: ${{ github.event.inputs.integration_refs }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for ref in $INTEGRATION_REFS; do
+            git fetch --no-tags origin "$ref"
+            git merge --no-edit FETCH_HEAD
+          done
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          python-version: '3.12'
+
+      - name: Run fixture unit tests
+        timeout-minutes: 5
+        run: >-
+          uv run --group test pytest -q tests/test_infrastructure -m "not live"
+          -p no:cacheprovider
+
+      - name: Start Slurm fixture
+        timeout-minutes: 15
+        run: >-
+          uv run --no-project python infrastructure/slurm/manage.py up
+          --timeout 300 --build-timeout 900
+
+      - name: Export fixture environment
+        run: >-
+          uv run --no-project python infrastructure/slurm/manage.py endpoint --github-env
+          >> "$GITHUB_ENV"
+
+      - name: Run live fixture tests
+        timeout-minutes: 10
+        env:
+          PYTASK_LIVE_SLURM: '1'
+        run: >-
+          uv run --group test pytest -q tests/test_infrastructure -m live
+          -p no:cacheprovider
+
+      - name: Run feature Slurm live tests as nonprivileged user in login container
+        timeout-minutes: 15
+        env:
+          PYTASK_SLURM_PROJECT: ${{ env.PYTASK_LIVE_SLURM_PROJECT }}
+          PYTASK_SLURM_SSH_PORT: ${{ env.PYTASK_LIVE_SLURM_PORT }}
+          INTEGRATION_REFS: ${{ github.event.inputs.integration_refs }}
+        run: |
+          set -euo pipefail
+          feature_tests=()
+          for candidate in tests/test_slurm_live.py tests/test_slurm_basic_live.py; do
+            if [ -f "$candidate" ]; then
+              feature_tests+=("$candidate")
+            fi
+          done
+          if [ "${#feature_tests[@]}" -eq 0 ]; then
+            if [ -n "${INTEGRATION_REFS:-}" ]; then
+              echo "Integration refs were requested but no feature Slurm live tests are present." >&2
+              exit 1
+            fi
+            echo "No feature Slurm live tests on this branch; skipping."
+            exit 0
+          fi
+          manage() { uv run --no-project python infrastructure/slurm/manage.py "$@"; }
+          manage exec --timeout 120 -- rm -rf /shared/pytask-feature-live
+          manage exec --timeout 120 -- mkdir -p /shared/pytask-feature-live
+          tar --exclude=.git --exclude=.venv --exclude=.pytest_cache --exclude=.pytask \
+            -cf - . | manage exec --timeout 120 -- \
+            tar -xf - -C /shared/pytask-feature-live
+          manage exec --timeout 900 -- bash -lc '
+            set -euo pipefail
+            cd /shared/pytask-feature-live
+            export SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0
+            uv sync --group test --python /usr/bin/python3
+            export PYTASK_LIVE_SLURM=1
+            export PYTASK_LIVE_SLURM_SHARED_PATH=/shared
+            export PYTASK_LIVE_SLURM_PARTITION=debug
+            .venv/bin/python -m pytest -o addopts= -q "$@" \
+              -m live -p no:cacheprovider
+          ' bash "${feature_tests[@]}"
+
+      - name: Collect fixture logs on failure
+        if: failure()
+        timeout-minutes: 2
+        run: >-
+          uv run --no-project python infrastructure/slurm/manage.py logs --tail 300
+          > fixture-logs.txt || true
+
+      - name: Upload fixture logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: slurm-fixture-logs
+          path: fixture-logs.txt
+          if-no-files-found: ignore
+
+      - name: Clean up Slurm fixture
+        if: always()
+        timeout-minutes: 5
+        run: >-
+          uv run --no-project python infrastructure/slurm/manage.py cleanup
+
+  apptainer-live:
+    name: Apptainer image live tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge integration refs
+        if: ${{ github.event.inputs.integration_refs != '' }}
+        env:
+          INTEGRATION_REFS: ${{ github.event.inputs.integration_refs }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for ref in $INTEGRATION_REFS; do
+            git fetch --no-tags origin "$ref"
+            git merge --no-edit FETCH_HEAD
+          done
+
+      - name: Check for Apptainer live tests
+        id: check
+        env:
+          INTEGRATION_REFS: ${{ github.event.inputs.integration_refs }}
+        run: |
+          if [ -f tests/test_environment/test_image_live.py ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            if [ -n "${INTEGRATION_REFS:-}" ]; then
+              echo "Integration refs were requested but no Apptainer live tests are present." >&2
+              exit 1
+            fi
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "No Apptainer live tests on this branch; skipping."
+          fi
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: steps.check.outputs.available == 'true'
+        with:
+          enable-cache: true
+          python-version: '3.12'
+
+      - uses: eWaterCycle/setup-apptainer@95b5c781df5f72fd2271cc3cff06904a09d2a087 # v3.0.0
+        if: steps.check.outputs.available == 'true'
+        with:
+          apptainer-version: '1.5.4'
+          cache: true
+
+      - name: Verify Apptainer
+        if: steps.check.outputs.available == 'true'
+        run: apptainer --version
+
+      - name: Build test image
+        if: steps.check.outputs.available == 'true'
+        timeout-minutes: 10
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: '0.0.0'
+        run: |
+          set -euo pipefail
+          rm -rf tests/fixtures/apptainer/dist
+          uv build --wheel --out-dir tests/fixtures/apptainer/dist
+          docker build \
+            --file tests/fixtures/apptainer/Dockerfile \
+            --tag pytask-apptainer-test:local \
+            tests/fixtures/apptainer
+          docker save pytask-apptainer-test:local \
+            --output "$RUNNER_TEMP/pytask-apptainer-test.tar"
+          apptainer build --force \
+            "$RUNNER_TEMP/pytask-apptainer-test.sif" \
+            "docker-archive:$RUNNER_TEMP/pytask-apptainer-test.tar"
+
+      - name: Run Apptainer live tests
+        if: steps.check.outputs.available == 'true'
+        timeout-minutes: 8
+        env:
+          PYTASK_LIVE_APPTAINER: '1'
+          PYTASK_LIVE_APPTAINER_IMAGE: ${{ runner.temp }}/pytask-apptainer-test.sif
+        run: >-
+          uv run --group test pytest -q tests/test_environment/test_image_live.py
+          -m live -p no:cacheprovider

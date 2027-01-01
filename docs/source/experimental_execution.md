@@ -110,17 +110,17 @@ environment = "project"
 [environment layer](environment_provisioning.md); without a lockfile the current
 interpreter is used. Set `environment = "existing"` to opt out of provisioning while
 still running in isolated processes, or name an environment table to select a specific
-prepared environment. Preparation, environment reuse and source snapshots follow the
-environment provisioning rules. Managed environments start without the live project tree
-on the import path, import from the per-build snapshot and remap traceback frames to
-snapshot sources. The implicit default route selected by
+prepared environment. Preparation, environment reuse and original project root behavior
+follow the environment provisioning rules. Managed environments start without the
+project tree on the import path and add the original project root to the worker import
+path after bootstrap initialization. The implicit default route selected by
 `pytask --parallel-backend isolated` follows the same automatic environment policy.
 
-Sequential tasks with the same environment key, snapshot, activation and worker policy
-reuse a warm process. Each process initializes its bootstrap before decoding task data
-and runs each task through pytask's base `TaskWorker.run` contract; there are no core
-worker lifecycle hooks or shared session cache. Different runtimes never share a worker.
-If a worker crashes or is killed, the next task starts a fresh process. Worker stdout,
+Sequential tasks with the same environment key, activation and worker policy reuse a
+warm process. Each process initializes its bootstrap before decoding task data and runs
+each task through pytask's base `TaskWorker.run` contract; there are no core worker
+lifecycle hooks or shared session cache. Different runtimes never share a worker. If a
+worker crashes or is killed, the next task starts a fresh process. Worker stdout,
 stderr, logs and warnings are captured per task through pytask's `TaskWorker` and
 `TaskResult`, including native file descriptor writes. Both regular and coroutine task
 functions run in workers; a synchronous worker resolves awaitables with a private event

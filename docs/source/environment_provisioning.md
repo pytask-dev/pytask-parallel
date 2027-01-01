@@ -72,7 +72,6 @@ listed `groups` and `extras` to uv. For pixi, the `default` environment is selec
 manifest and lock validation are delegated to `uv` and `pixi` in locked mode. No
 additional packages are installed by pytask.
 
-
 The local `isolated` executor opts into automatic provisioning and therefore prepares a
 uv or pixi environment when a matching lockfile exists. Set `environment = "existing"`
 on it to launch isolated worker processes with the current interpreter instead. Local
@@ -158,14 +157,14 @@ Each worker is a separate interpreter process started from the activation's inte
 prefix, environment delta, import paths and identity source map. Workers initialize the
 bootstrap before decoding task data and enforce the runtime identity.
 
-Workers are reused only while their environment, activation and worker policy match.
-One task runs at a time in each process. Each worker initializes its bootstrap once and
-then runs each task through pytask's base `TaskWorker.run` contract; there are no core
-worker lifecycle hooks or shared session cache. Missing interpreters, activation
-failures and worker startup failures (including the bounded `startup_timeout`) raise
-structured `ProvisioningError` failures and stop the build so the same infrastructure
-failure is not repeated for every task. A crashed or killed worker is replaced on the
-next task with a fresh process.
+Workers are reused only while their environment, activation and worker policy match. One
+task runs at a time in each process. Each worker initializes its bootstrap once and then
+runs each task through pytask's base `TaskWorker.run` contract; there are no core worker
+lifecycle hooks or shared session cache. Missing interpreters, activation failures and
+worker startup failures (including the bounded `startup_timeout`) raise structured
+`ProvisioningError` failures and stop the build so the same infrastructure failure is
+not repeated for every task. A crashed or killed worker is replaced on the next task
+with a fresh process.
 
 Persistent workers reuse one interpreter process across compatible tasks. Process-global
 state changed by a task, including the working directory, environment variables,
@@ -205,9 +204,9 @@ prepare host; pin immutable digests for reproducible remote images. Workers run
 project dependencies, `pytask`, and `pytask-parallel`, and provide `python` on its
 `PATH`. Apptainer must be available on the prepare host and compute nodes; image pulls
 never happen in jobs. The exported host environment is preserved inside the container.
-Isolated workers also bind-mount their private job directory so task requests and results
-can cross the container boundary. The image build directory is owned by the build and
-removed on clean shutdown.
+Isolated workers also bind-mount their private job directory so task requests and
+results can cross the container boundary. The image build directory is owned by the
+build and removed on clean shutdown.
 
 Opt-in live coverage is provided by `tests/test_environment/test_image_live.py`. It
 builds a small test SIF from `tests/fixtures/apptainer/Dockerfile`, sets

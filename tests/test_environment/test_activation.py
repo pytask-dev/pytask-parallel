@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 from pytask_parallel.environments.activation import build_activation
-from pytask_parallel.environments.activation import path_prefixes_within
 from pytask_parallel.environments.types import PreparedEnvironment
 from pytask_parallel.environments.types import PreparedWorkspace
 
@@ -145,27 +144,6 @@ def test_build_activation_uses_source_root_without_source_roots(tmp_path):
 
     assert activation.extra_sys_path == (str(source),)
     assert activation.environment["PYTHONPATH"] == str(source)
-
-
-def test_path_prefixes_within_skips_files_and_symlink_loops(tmp_path, monkeypatch):
-    env_root = tmp_path / "env"
-    bin_dir = env_root / "bin"
-    bin_dir.mkdir(parents=True)
-    prefix_file = env_root / "file"
-    prefix_file.write_text("", encoding="utf-8")
-    loop = env_root / "loop"
-    loop.mkdir()
-    original_resolve = Path.resolve
-
-    def fail_loop(self, *args, **kwargs):
-        if self == loop:
-            msg = "Symlink loop"
-            raise RuntimeError(msg)
-        return original_resolve(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "resolve", fail_loop)
-    value = os.pathsep.join([str(bin_dir), str(prefix_file), str(loop)])
-    assert path_prefixes_within(value, env_root) == (bin_dir,)
 
 
 def sys_python() -> str:

@@ -263,12 +263,12 @@ def test_existing_environment_skips_preparation_and_uses_process(tmp_path, uv_ca
     assert not (tmp_path / ".pytask" / "store").exists()
 
 
-def test_environment_reprepared_and_snapshot_updated_across_builds(
+def test_environment_prepared_each_build_and_project_changes_visible(
     tmp_path, tmp_path_factory, uv_calls
 ):
     store = tmp_path_factory.mktemp("store")
     (tmp_path / "helper.py").write_text("VALUE = 'first'\n", encoding="utf-8")
-    (tmp_path / "task_snapshot.py").write_text(
+    (tmp_path / "task_helper.py").write_text(
         dedent(
             """\
             from pathlib import Path
@@ -300,14 +300,14 @@ def test_environment_reprepared_and_snapshot_updated_across_builds(
     assert (tmp_path / "result.txt").read_text() == "first"
     assert uv_calls == ["one"]
     (tmp_path / "helper.py").write_text("VALUE = 'second'\n", encoding="utf-8")
-    sys.modules.pop("task_snapshot", None)
+    sys.modules.pop("task_helper", None)
     second = build(**options, force=True)
     assert second.exit_code == ExitCode.OK
     assert second.execution_reports[0].outcome == TaskOutcome.SUCCESS
     assert (tmp_path / "result.txt").read_text() == "second"
     assert uv_calls == ["one", "one"]
-    sources = store / "sources"
-    assert len([path for path in sources.iterdir() if path.is_dir()]) >= 2
+    assert (tmp_path / ".pytask" / "envs" / "one").is_dir()
+    assert not (store / "sources").exists()
 
 
 def test_isolated_worker_reuses_process_for_compatible_tasks(tmp_path):
@@ -399,7 +399,7 @@ def test_crashed_worker_is_replaced_on_next_task(tmp_path):
 
 
 @pytest.mark.usefixtures("uv_project")
-def test_isolated_traceback_points_to_snapshot(tmp_path):
+def test_isolated_traceback_points_to_project_file(tmp_path):
     (tmp_path / "task_fail.py").write_text(
         dedent(
             """\
@@ -433,12 +433,8 @@ def test_isolated_traceback_points_to_snapshot(tmp_path):
     trace = report.exc_info[2]
     assert isinstance(trace, Trace)
     filenames = [frame.filename for stack in trace.stacks for frame in stack.frames]
-    snapshots = list(
-        (tmp_path / ".pytask" / "store" / "sources").glob("*/tree/task_fail.py")
-    )
-    assert len(snapshots) == 1
-    assert str(snapshots[0]) in filenames
-    assert str(tmp_path / "task_fail.py") not in filenames
+    assert str(tmp_path / "task_fail.py") in filenames
+    assert not (tmp_path / ".pytask" / "store" / "sources").exists()
 
 
 def test_isolated_supports_async_tasks_and_failures(tmp_path):
@@ -1814,7 +1810,7 @@ def test_isolated_secure_directory_failure_removes_job_directory(tmp_path, monke
 
 
 @pytest.mark.usefixtures("uv_project")
-def test_isolated_snapshot_ignores_live_shadow_at_worker_startup(tmp_path):
+def test_isolated_worker_ignores_project_shadow_at_startup(tmp_path):
     (tmp_path / "pytask_parallel.py").write_text(
         "raise RuntimeError('live pytask_parallel shadow imported')\n",
         encoding="utf-8",
@@ -1823,7 +1819,7 @@ def test_isolated_snapshot_ignores_live_shadow_at_worker_startup(tmp_path):
         "raise RuntimeError('live cloudpickle shadow imported')\n",
         encoding="utf-8",
     )
-    (tmp_path / "helper.py").write_text("VALUE = 'snapshot-value'\n", encoding="utf-8")
+    (tmp_path / "helper.py").write_text("VALUE = 'project-value'\n", encoding="utf-8")
     (tmp_path / "task_shadow.py").write_text(
         dedent(
             """\
@@ -1852,50 +1848,11 @@ def test_isolated_snapshot_ignores_live_shadow_at_worker_startup(tmp_path):
         environments={"one": UV_ENVIRONMENTS["one"]},
     )
     assert session.exit_code == ExitCode.OK
-    assert (tmp_path / "shadow.txt").read_text() == "snapshot-value"
+    assert (tmp_path / "shadow.txt").read_text() == "project-value"
 
 
 @pytest.mark.usefixtures("uv_project")
-def test_isolated_snapshot_blocks_excluded_live_module(tmp_path):
-    (tmp_path / "excluded_helper.py").write_text(
-        "VALUE = 'live-excluded'\n", encoding="utf-8"
-    )
-    (tmp_path / "task_excluded.py").write_text(
-        dedent(
-            """\
-            from pytask import task
-
-            @task(executor="iso")
-            def task_excluded():
-                import excluded_helper
-            """
-        ),
-        encoding="utf-8",
-    )
-    session = build(
-        paths=tmp_path,
-        experimental=OPT,
-        default_executor="iso",
-        max_failures=5,
-        workspace={"exclude": ["excluded_helper.py"]},
-        executors={
-            "iso": {
-                "type": "isolated",
-                "n_workers": 1,
-                "environment": "one",
-            }
-        },
-        environments={"one": UV_ENVIRONMENTS["one"]},
-    )
-    assert session.exit_code == ExitCode.FAILED
-    report = session.execution_reports[0]
-    assert report.exc_info is not None
-    assert report.exc_info[0] is ModuleNotFoundError
-    assert "excluded_helper" in str(report.exc_info[1])
-
-
-@pytest.mark.usefixtures("uv_project")
-def test_isolated_snapshot_blocks_module_created_after_snapshot(tmp_path):
+def test_isolated_imports_live_project_module_created_after_start(tmp_path):
     (tmp_path / "task_late.py").write_text(
         dedent(
             """\
@@ -1931,16 +1888,15 @@ def test_isolated_snapshot_blocks_module_created_after_snapshot(tmp_path):
         },
         environments={"one": UV_ENVIRONMENTS["one"]},
     )
-    assert session.exit_code == ExitCode.FAILED
+    assert session.exit_code == ExitCode.OK
     reports = {
         report.task.name.rsplit("::", 1)[-1]: report
         for report in session.execution_reports
     }
     assert reports["task_create"].outcome == TaskOutcome.SUCCESS
-    assert reports["task_import"].exc_info is not None
-    assert reports["task_import"].exc_info[0] is ModuleNotFoundError
-    assert "late_helper" in str(reports["task_import"].exc_info[1])
+    assert reports["task_import"].outcome == TaskOutcome.SUCCESS
     assert (tmp_path / "late_helper.py").is_file()
+    assert (tmp_path / "imported.txt").read_text() == "created-later"
 
 
 def test_isolated_worker_failure_result_discards_worker(tmp_path):
@@ -2133,58 +2089,53 @@ def test_secure_directory_windows_wraps_acl_errors(tmp_path, monkeypatch):
     assert "USERNAME" in str(raised.value)
 
 
-def test_isolated_worker_environment_removes_live_source_descendants(
+def test_isolated_worker_environment_removes_project_import_paths(
     tmp_path, monkeypatch
 ):
-    live = tmp_path / "project"
-    (live / "src").mkdir(parents=True)
-    snapshot = tmp_path / "snapshot"
-    (snapshot / "src").mkdir(parents=True)
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
     job_dir = tmp_path / "job"
     job_dir.mkdir()
     bootstrap = WorkerBootstrap(
         "runtime",
-        (str(snapshot), str(snapshot / "src")),
-        {str(live): str(snapshot)},
-        str(live),
+        (str(project), str(project / "src")),
+        {},
+        str(project),
     )
     other = tmp_path / "other"
     other.mkdir()
     launch = ProcessLaunch((sys.executable,), {}, bootstrap)
     monkeypatch.setenv(
         "PYTHONPATH",
-        os.pathsep.join([str(live / "src"), str(live), str(other)]),
+        os.pathsep.join([str(project / "src"), str(project), str(other)]),
     )
     environment = isolated_module._worker_environment(launch, job_dir)  # noqa: SLF001
     assert environment.get("PYTHONPATH") == str(other)
 
 
-def test_isolated_worker_environment_preserves_store_dependency_under_live_src(
+def test_isolated_worker_environment_preserves_nested_dependency_paths(
     tmp_path, monkeypatch
 ):
-    live = tmp_path / "project"
-    store = live / "src" / ".store"
-    snapshot = store / "sources" / "digest" / "tree"
-    snapshot.mkdir(parents=True)
-    dep_dir = store / "builds" / "env" / "deps"
+    project = tmp_path / "project"
+    dep_dir = project / "src" / ".store" / "deps"
     dep_dir.mkdir(parents=True)
     job_dir = tmp_path / "job"
     job_dir.mkdir()
     bootstrap = WorkerBootstrap(
         "runtime",
-        (str(snapshot), str(live / "src")),
-        {str(live): str(snapshot)},
-        str(live),
+        (str(project), str(project / "src")),
+        {},
+        str(project),
     )
     other = tmp_path / "other"
     other.mkdir()
     launch = ProcessLaunch((sys.executable,), {}, bootstrap)
     monkeypatch.setenv(
         "PYTHONPATH",
-        os.pathsep.join([str(dep_dir), str(live / "src"), str(other)]),
+        os.pathsep.join([str(dep_dir), str(project / "src"), str(other)]),
     )
     environment = isolated_module._worker_environment(launch, job_dir)  # noqa: SLF001
     entries = environment.get("PYTHONPATH", "").split(os.pathsep)
     assert str(dep_dir) in entries
     assert str(other) in entries
-    assert str(live / "src") not in entries
+    assert str(project / "src") not in entries

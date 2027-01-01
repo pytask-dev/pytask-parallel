@@ -109,38 +109,6 @@ def test_worker_initializes_once_and_rejects_runtime_switch(owned_worker, tmp_pa
     assert sys.path[0] == str(tmp_path / "snapshot")
 
 
-def test_worker_initialization_removes_live_roots_and_cwd_entries(
-    tmp_path, monkeypatch
-):
-    live = tmp_path / "project"
-    live.mkdir()
-    (live / "src").mkdir()
-    snapshot = live / ".pytask" / "store" / "sources" / "digest" / "tree"
-    snapshot.mkdir(parents=True)
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    (snapshot / "src").mkdir()
-    bootstrap = WorkerBootstrap(
-        "test",
-        (str(snapshot), str(snapshot / "src")),
-        {str(live): str(snapshot)},
-        str(live),
-    )
-    monkeypatch.setattr(bootstrap_module, "_active", None)
-    monkeypatch.setattr(
-        sys,
-        "path",
-        ["", str(live), str(live / "src"), str(snapshot), str(runtime), "."],
-    )
-    monkeypatch.chdir(live)
-    initialize_worker(bootstrap)
-    assert sys.path == [str(snapshot), str(snapshot / "src"), str(runtime)]
-    assert str(live) not in sys.path
-    assert str(live / "src") not in sys.path
-    assert "" not in sys.path
-    assert "." not in sys.path
-
-
 def test_repeat_invocation_keeps_worker_policy_and_isolates_results(owned_worker):
     initialize_worker(owned_worker)
     invoke = WorkerInvocation(
@@ -354,29 +322,3 @@ def test_task_pickling_preserves_nested_code_and_leaves_cloudpickle_alone():
     assert restored.__code__.co_filename == outer.__code__.co_filename
     assert restored().__code__.co_filename == outer().__code__.co_filename
     assert cloudpickle.dumps(outer) == original
-
-
-def test_worker_preserves_store_dependencies_under_live_src(tmp_path, monkeypatch):
-    live = tmp_path / "project"
-    store = live / "src" / ".store"
-    snapshot = store / "sources" / "digest" / "tree"
-    snapshot.mkdir(parents=True)
-    dep_dir = store / "builds" / "env" / "deps"
-    dep_dir.mkdir(parents=True)
-    bootstrap = WorkerBootstrap(
-        "test",
-        (str(snapshot), str(live / "src")),
-        {str(live): str(snapshot)},
-        str(live),
-    )
-    monkeypatch.setattr(bootstrap_module, "_active", None)
-    monkeypatch.setattr(
-        sys,
-        "path",
-        [str(live / "src"), str(dep_dir), str(snapshot)],
-    )
-    monkeypatch.chdir(live)
-    initialize_worker(bootstrap)
-    assert str(dep_dir) in sys.path
-    assert str(live / "src") not in sys.path
-    assert sys.path[0] == str(snapshot)

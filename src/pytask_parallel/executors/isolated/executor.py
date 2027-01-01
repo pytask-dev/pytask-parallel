@@ -34,8 +34,6 @@ from pytask_parallel.executors.isolated.worker import read_startup_failure
 from pytask_parallel.executors.isolated.worker import request_stop
 from pytask_parallel.executors.isolated.worker import write_request
 from pytask_parallel.workers.bootstrap import ProcessLaunch
-from pytask_parallel.workers.bootstrap import _is_live_entry
-from pytask_parallel.workers.bootstrap import _removal_roots
 from pytask_parallel.workers.bootstrap import plan_launch
 
 if TYPE_CHECKING:
@@ -798,9 +796,7 @@ def _normalized_worker_path(value: str | Path, base: Path) -> str:
     return os.path.normcase(str(resolved))
 
 
-def _worker_environment(  # noqa: C901
-    launch: ProcessLaunch, directory: Path
-) -> dict[str, str]:
+def _worker_environment(launch: ProcessLaunch, directory: Path) -> dict[str, str]:
     """Keep project import roots out of the interpreter's startup search path."""
     environment = _merge_environment(os.environ, launch.environment)
     bootstrap = launch.bootstrap
@@ -811,10 +807,7 @@ def _worker_environment(  # noqa: C901
         _normalized_worker_path(path, working_directory)
         for path in bootstrap.import_paths
     }
-    live_exact, live_subtrees, protected = _removal_roots(
-        bootstrap.source_map, bootstrap.import_paths, working_directory
-    )
-    if not exact_removals and not live_exact and not live_subtrees:
+    if not exact_removals:
         return environment
     for key in [name for name in environment if name.upper() == "PYTHONPATH"]:
         raw = environment.pop(key)
@@ -824,12 +817,8 @@ def _worker_environment(  # noqa: C901
         for entry in raw.split(os.pathsep):
             if not entry:
                 continue
-            if (live_exact or live_subtrees) and not Path(entry).is_absolute():
-                continue
             normalized = _normalized_worker_path(entry, directory)
             if normalized in exact_removals:
-                continue
-            if _is_live_entry(normalized, live_exact, live_subtrees, protected):
                 continue
             kept.append(entry)
         if kept:

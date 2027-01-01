@@ -19,8 +19,8 @@ from pytask import is_experimental_execution
 
 from pytask_parallel import ParallelBackend
 from pytask_parallel.backends import registry
-from pytask_parallel.config import BACKEND_KEY
-from pytask_parallel.config import N_WORKERS_KEY
+from pytask_parallel.config import BACKEND
+from pytask_parallel.config import N_WORKERS
 from pytask_parallel.config import PARALLEL_STATE
 from pytask_parallel.config import ParallelState
 from tests.conftest import skip_if_deadlock
@@ -345,10 +345,10 @@ def test_describe_parallel_plugin_options(runner):
     )
     assert result.exit_code == ExitCode.OK, result.output
     options = {option["key"]: option for option in json.loads(result.output)["options"]}
-    assert set(options) == {N_WORKERS_KEY.key, BACKEND_KEY.key}
+    assert set(options) == {N_WORKERS.key, BACKEND.key}
     for key, name, help_text in [
-        (N_WORKERS_KEY.key, "n_workers", "Worker count or auto"),
-        (BACKEND_KEY.key, "parallel_backend", "Parallel backend"),
+        (N_WORKERS.key, "n_workers", "Worker count or auto"),
+        (BACKEND.key, "parallel_backend", "Parallel backend"),
     ]:
         option = options[key]
         assert option["default"] is None
@@ -414,12 +414,12 @@ def test_parallel_state_and_config_accessors(tmp_path, pytestconfig):
 
     view = session.config.settings
     assert session.config.stash[PARALLEL_STATE] is state
-    assert view[N_WORKERS_KEY] == 2
-    assert view[BACKEND_KEY] == "threads"
-    workers_origin = view.get_origin(N_WORKERS_KEY)
+    assert view[N_WORKERS] == 2
+    assert view[BACKEND] == "threads"
+    workers_origin = view.get_origin(N_WORKERS)
     assert workers_origin is not None
     assert workers_origin.layer == "file"
-    backend_origin = view.get_origin(BACKEND_KEY)
+    backend_origin = view.get_origin(BACKEND)
     assert backend_origin is not None
     assert backend_origin.layer == "file"
     assert session.config["plugins.parallel.n_workers"] == 2
@@ -447,8 +447,8 @@ def test_configured_auto_preserved_while_state_has_effective_count(
 
     assert session.exit_code == ExitCode.OK
     view = session.config.settings
-    assert view[N_WORKERS_KEY] == "auto"
-    origin = view.get_origin(N_WORKERS_KEY)
+    assert view[N_WORKERS] == "auto"
+    origin = view.get_origin(N_WORKERS)
     assert origin is not None
     assert origin.layer == "file"
     assert session.config["plugins.parallel.n_workers"] == "auto"

@@ -55,7 +55,7 @@ def _convert_backend(value: object) -> str | None:
     raise ValueError(msg)
 
 
-N_WORKERS_KEY = Option[int | Literal["auto"] | None](
+N_WORKERS = Option[int | Literal["auto"] | None](
     "plugins.parallel.n_workers",
     default=None,
     converter=lambda value: None if value is None else _parse_worker_count(value),
@@ -64,20 +64,20 @@ N_WORKERS_KEY = Option[int | Literal["auto"] | None](
         "in addition to one synchronous worker."
     ),
     commands=("build",),
-    aliases=("n_workers",),
+    deprecated_aliases=("n_workers",),
     cli=click.Option(
         ["-n", "--n-workers"],
         metavar="[INTEGER|auto]",
         type=click.STRING,
     ),
 )
-BACKEND_KEY = Option[str | None](
+BACKEND = Option[str | None](
     "plugins.parallel.backend",
     default=None,
     converter=_convert_backend,
     help="Parallel backend. Enable experimental execution for asyncio.",
     commands=("build",),
-    aliases=("parallel_backend",),
+    deprecated_aliases=("parallel_backend",),
     cli=click.Option(
         ["--parallel-backend"],
         metavar="[" + "|".join(b.value for b in ParallelBackend) + "|NAME]",
@@ -86,9 +86,9 @@ BACKEND_KEY = Option[str | None](
 
 
 @hookimpl
-def pytask_config_schema(schema: ConfigSchema) -> None:
+def pytask_register_config_options(schema: ConfigSchema) -> None:
     """Register typed configuration options for pytask-parallel."""
-    schema.register(N_WORKERS_KEY, BACKEND_KEY)
+    schema.register(N_WORKERS, BACKEND)
 
 
 @dataclass(frozen=True)
@@ -107,9 +107,9 @@ PARALLEL_STATE = StashKey[ParallelState]()
 @hookimpl
 def pytask_validate_config(config: Config) -> None:
     """Validate parallel settings without initializing backends."""
-    workers = config[N_WORKERS_KEY]
-    backend = config[BACKEND_KEY]
-    named = config.settings.get_value("executors", {})
+    workers = config[N_WORKERS]
+    backend = config[BACKEND]
+    named = config.get_value("executors", {})
     if named and (workers is not None or backend is not None):
         msg = "Named executors cannot be combined with -n or --parallel-backend."
         raise ValueError(msg)
@@ -137,8 +137,8 @@ def pytask_parse_config(config: Config) -> None:
     __tracebackhide__ = True
 
     state = _resolve_parallel_state(
-        workers=config[N_WORKERS_KEY],
-        backend=config[BACKEND_KEY],
+        workers=config[N_WORKERS],
+        backend=config[BACKEND],
         experimental=is_experimental_execution(config),
     )
     config.stash[PARALLEL_STATE] = state

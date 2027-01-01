@@ -23,6 +23,7 @@ from rich.traceback import Trace
 from rich.traceback import Traceback as RichTraceback
 
 from pytask_parallel.environments.activation import mapped_source_path
+from pytask_parallel.environments.source_map import source_map_candidates
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -52,7 +53,14 @@ def _source_path(filename: str) -> Path:
         return path
     if not isinstance(mapping, dict):
         return path
-    return mapped_source_path(path, mapping)
+    primary = mapped_source_path(path, mapping)
+    if isinstance(primary, Path) and primary.is_file():
+        return primary
+    for candidate in source_map_candidates(filename, mapping):
+        candidate_path = Path(candidate)
+        if candidate_path.is_file():
+            return candidate_path
+    return Path(primary)
 
 
 def capture_source_excerpts(trace: Trace) -> SourceExcerpts:

@@ -429,3 +429,14 @@ def test_work_dir_with_glob_metacharacters_is_excluded(tmp_path):
     configure_environments(config)
     assert glob.escape("jobs[1]") in config["ignore"]
     assert glob.escape("jobs[1]") + "/**" in config["ignore"]
+
+
+@pytest.mark.parametrize("value", ["   ", "bad\npath", "bad\x00path"])
+def test_environment_remote_store_rejects_unsafe_values(tmp_path, value):
+    write_uv(tmp_path)
+    config = config_for(
+        tmp_path,
+        environments={"test": {"type": "uv", "remote_store": value}},
+    )
+    with pytest.raises((TypeError, ValueError), match="remote_store"):
+        configure_environments(config)

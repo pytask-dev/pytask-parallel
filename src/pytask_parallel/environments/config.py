@@ -27,10 +27,13 @@ _ENV_KEYS = {
     "pixi_environment",
     "python",
     "store",
+    "remote_store",
     "image",
 }
 _RESERVED_ENVIRONMENTS = {"auto", "existing", "none"}
 _ALLOWED_PROVIDERS = {"auto", "uv", "pixi", "image"}
+_MIN_PRINTABLE = 32
+_CONTROL_DELETE = 127
 
 
 @dataclass(frozen=True)
@@ -179,6 +182,23 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
         if provider == "image" and image_uri is None:
             msg = "Environment image provider requires an image table with uri."
             raise ValueError(msg)
+        remote_store = raw.get("remote_store")
+        if remote_store is not None:
+            if not isinstance(remote_store, str) or not remote_store.strip():
+                msg = (
+                    f"Environment {name!r} remote_store must be a nonempty path "
+                    "string or null."
+                )
+                raise TypeError(msg)
+            if any(
+                ord(character) < _MIN_PRINTABLE or ord(character) == _CONTROL_DELETE
+                for character in remote_store
+            ):
+                msg = (
+                    f"Environment {name!r} remote_store must not contain control "
+                    "characters."
+                )
+                raise ValueError(msg)
         context = ResolveContext(
             name=name,
             root=root,
@@ -188,6 +208,7 @@ def configure_environments(config: dict[str, Any]) -> None:  # noqa: C901, PLR09
             target=None,
             image_uri=image_uri,
             image_runtime=image_runtime,
+            remote_store=remote_store,
         )
         provider_selection = cast("ProviderSelection", provider)
         resolved[name] = resolve_environment(context, provider=provider_selection)

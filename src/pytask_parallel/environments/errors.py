@@ -8,7 +8,9 @@ from typing import Literal
 if TYPE_CHECKING:
     from pathlib import Path
 
-ErrorPhase = Literal["config", "detect", "store", "prepare", "verify", "activate"]
+ErrorPhase = Literal[
+    "config", "detect", "host", "store", "prepare", "verify", "sync", "activate"
+]
 
 
 class ProvisioningError(RuntimeError):
@@ -23,8 +25,23 @@ class ProvisioningError(RuntimeError):
         log_path: Path | None = None,
         remediation: str | None = None,
         details: str | None = None,
+        host: str | None = None,
+        command: str | None = None,
+        exit_code: int | None = None,
+        output_tail: str | None = None,
     ) -> None:
         lines = [f"{code} [{phase}]: {message}"]
+        if host:
+            lines.append(f"Host: {host}")
+        if command:
+            from pytask_parallel.environments.runner import redact_text  # noqa: PLC0415
+
+            command = redact_text(command)
+            lines.append(f"Command: {command}")
+        if exit_code is not None:
+            lines.append(f"Exit code: {exit_code}")
+        if output_tail:
+            lines.append(f"Output:\n{output_tail}")
         if details:
             lines.append(details)
         if remediation:
@@ -38,3 +55,7 @@ class ProvisioningError(RuntimeError):
         self.log_path = log_path
         self.remediation = remediation
         self.details = details
+        self.host = host
+        self.command = command
+        self.exit_code = exit_code
+        self.output_tail = output_tail

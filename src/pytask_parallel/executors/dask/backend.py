@@ -48,6 +48,7 @@ class DaskSubmission:
 
     client: Any
     invocation: Callable[[Any], Any]
+    validate_argument: Callable[[Any], None] | None = None
 
 
 class DaskDeployment(Protocol):
@@ -217,6 +218,8 @@ class DaskBackend(Generic[_Arg, _T]):
         if self._submission is None:
             msg = f"Dask backend is not initialized for {task.name!r}."
             raise RuntimeError(msg)
+        if self._submission.validate_argument is not None:
+            self._submission.validate_argument(argument)
         data = serialize_argument(argument)
         job = self._submission.client.submit(
             self._submission.invocation, data, key=task_key(task)

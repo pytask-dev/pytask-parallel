@@ -14,10 +14,13 @@ process use different Rich versions, pytask-parallel displays worker-rendered te
 
 Issue: {issue}`102`.
 
-Currently, it is not possible to run tasks in a remote environment that has a different
-OS than your local system. The reason is that when pytask sends data to the remote
-worker, the data contains path objects, {class}`pathlib.WindowsPath` or
-{class}`pathlib.PosixPath`, which cannot be unpickled on a different system.
+For most remote backends it is not possible to run tasks in a remote environment that
+has a different OS than your local system. The reason is that when pytask sends data to
+the remote worker, the data contains path objects, {class}`pathlib.WindowsPath` or
+{class}`pathlib.PosixPath`, which cannot be unpickled on a different system. The
+experimental Dask SSH executor with `filesystem = "nonshared"` or `"auto"` supports
+Windows/macOS coordinators with Linux workers through source-map remapping and staged
+task transport.
 
 In general, remote machines are Unix machines which means people running Unix systems
 themselves like Linux and MacOS should have no problems.

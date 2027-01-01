@@ -45,27 +45,27 @@ def resolve_store_path(value: object, root: Path) -> Path:
         raise TypeError(msg)
     expanded = Path(os.path.expandvars(Path(value).expanduser()))
     path = expanded if expanded.is_absolute() else root / expanded
+    if not path.is_absolute():
+        path = Path.cwd() / path
     resolved_root = root.resolve()
-    lexical = Path(os.path.normpath(path))
-    if not lexical.is_absolute():
-        lexical = Path(os.path.normpath(Path.cwd() / lexical))
-    try:
-        relative = lexical.relative_to(resolved_root)
-    except ValueError:
-        relative = None
-    if relative is not None:
-        current = resolved_root
-        for part in relative.parts:
-            if part == "..":
-                current = current.parent
-                continue
-            current = current / part
-            if is_link_like(current):
-                msg = (
-                    f"Environment store path {path} must not contain symlinks "
-                    "inside the project."
-                )
-                raise ValueError(msg)
+    current = Path(path.anchor) if path.anchor else Path()
+    for part in path.parts:
+        if part == path.anchor or part in {"", "."}:
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        current = current / part
+        try:
+            current.relative_to(resolved_root)
+        except ValueError:
+            continue
+        if current != resolved_root and is_link_like(current):
+            msg = (
+                f"Environment store path {path} must not contain symlinks "
+                "inside the project."
+            )
+            raise ValueError(msg)
     resolved = path.resolve()
     if resolved == resolved_root:
         msg = (

@@ -40,9 +40,9 @@ def test_process_runs_with_bootstrap_source_paths(tmp_path):
     original.mkdir()
     (original / "helper.py").write_text("VALUE = 'live'\n", encoding="utf-8")
     (original / "task_demo.py").write_text("", encoding="utf-8")
-    source = tmp_path / "snapshot"
+    source = tmp_path / "worker-root"
     source.mkdir()
-    (source / "helper.py").write_text("VALUE = 'snapshot'\n", encoding="utf-8")
+    (source / "helper.py").write_text("VALUE = 'mapped'\n", encoding="utf-8")
 
     def task_demo():
         helper = import_module("helper")
@@ -70,7 +70,7 @@ def test_process_runs_with_bootstrap_source_paths(tmp_path):
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert (original / "out.txt").read_text(encoding="utf-8") == "snapshot"
+    assert (original / "out.txt").read_text(encoding="utf-8") == "mapped"
     with (directory / "result").open("rb") as stream:
         task_result = cloudpickle.load(stream)
     assert isinstance(task_result, TaskResult)
@@ -83,7 +83,7 @@ def owned_worker(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setenv("PYTASK_SOURCE_MAP", "stale")
     monkeypatch.chdir(tmp_path)
-    source = tmp_path / "snapshot"
+    source = tmp_path / "worker-root"
     source.mkdir()
     return WorkerBootstrap(
         "test", (str(source),), {str(tmp_path): str(source)}, str(tmp_path)
@@ -98,7 +98,7 @@ def test_worker_initializes_once_and_rejects_runtime_switch(owned_worker, tmp_pa
     initialize_worker(bootstrap)
     bootstrap.write(tmp_path)
     initialize_worker(WorkerBootstrap.read(tmp_path))
-    assert sys.path[0] == str(tmp_path / "snapshot")
+    assert sys.path[0] == str(tmp_path / "worker-root")
     assert sys.path.count(sys.path[0]) == 1
     assert json.loads(os.environ["PYTASK_SOURCE_MAP"]) == bootstrap.source_map
     other = WorkerBootstrap("test", (), {}, str(tmp_path))
@@ -106,7 +106,7 @@ def test_worker_initializes_once_and_rejects_runtime_switch(owned_worker, tmp_pa
         initialize_worker(other)
     with pytest.raises(RuntimeError, match="runtime mismatch"):
         WorkerInvocation(TaskWorker(), other.runtime_id)(b"invalid")
-    assert sys.path[0] == str(tmp_path / "snapshot")
+    assert sys.path[0] == str(tmp_path / "worker-root")
 
 
 def test_repeat_invocation_keeps_worker_policy_and_isolates_results(owned_worker):
@@ -190,13 +190,13 @@ def test_unknown_version_fails_before_reading_input(tmp_path):
 def test_process_bootstraps_before_unpickling(tmp_path, monkeypatch):
     source = tmp_path / "source"
     source.mkdir()
-    (source / "snapshot_only.py").write_text(
+    (source / "worker_only.py").write_text(
         "from pathlib import Path\ndef compute():\n    Path('out').write_text('ok')\n",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(source))
     task = TaskWithoutPath(
-        name="compute", function=import_module("snapshot_only").compute
+        name="compute", function=import_module("worker_only").compute
     )
     launch = plan_launch(None, tmp_path, {})
     write_invocation(tmp_path, launch.bootstrap, TaskWorker(), task)
@@ -240,7 +240,7 @@ def test_invocation_remaps_before_serializing_failure(owned_worker, tmp_path, st
     trace = result.exc_info[2]
     assert isinstance(trace, Trace)
     filenames = [frame.filename for stack in trace.stacks for frame in stack.frames]
-    assert str(tmp_path / "snapshot" / filename.name) in filenames
+    assert str(tmp_path / "worker-root" / filename.name) in filenames
     assert str(filename) not in filenames
 
 
@@ -265,8 +265,8 @@ def test_staged_process_restores_outputs_and_capture(owned_worker, tmp_path):
     assert output.read_text(encoding="utf-8") == "product"
 
 
-def test_worker_remaps_traceback_source_to_snapshot(tmp_path):
-    source = tmp_path / ".pytask" / "store" / "snapshot"
+def test_worker_remaps_traceback_source_to_mapped_root(tmp_path):
+    source = tmp_path / "worker-root"
     source.mkdir(parents=True)
     original = tmp_path
     task_file = original / "task_demo.py"
@@ -291,7 +291,7 @@ def test_worker_remaps_traceback_source_to_snapshot(tmp_path):
 
 
 def test_traceback_source_path_uses_map(tmp_path, monkeypatch):
-    source = tmp_path / "snapshot"
+    source = tmp_path / "worker-root"
     source.mkdir()
     original = tmp_path
     monkeypatch.setenv("PYTASK_SOURCE_MAP", json.dumps({str(original): str(source)}))

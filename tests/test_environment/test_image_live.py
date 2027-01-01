@@ -48,7 +48,7 @@ def test_image_live_runs_task_from_original_project(tmp_path: Path) -> None:
     project = tmp_path / "project"
     (project / "src").mkdir(parents=True)
     (project / "src" / "helper.py").write_text(
-        "VALUE = 'from-snapshot'\n", encoding="utf-8"
+        "VALUE = 'from-project'\n", encoding="utf-8"
     )
     output = project / "output.txt"
     spec = EnvironmentSpec(
@@ -69,7 +69,7 @@ def test_image_live_runs_task_from_original_project(tmp_path: Path) -> None:
         assert second.environment.root != image
         copied_image = second.environment.root
 
-        # Workers see the original project tree without snapshotting.
+        # Workers see the original project tree directly.
         (project / "src" / "helper.py").write_text(
             "VALUE = 'live-tree'\n", encoding="utf-8"
         )

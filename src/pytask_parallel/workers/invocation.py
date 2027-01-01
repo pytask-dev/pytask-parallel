@@ -62,7 +62,7 @@ class WorkerInvocation:
 
 
 def remap_trace(trace: object, source_map: dict[str, str]) -> None:
-    """Point traceback frames at immutable snapshot files on shared storage."""
+    """Point traceback frames at mapped worker source files."""
     stacks = getattr(trace, "stacks", None)
     if not isinstance(stacks, list):
         return

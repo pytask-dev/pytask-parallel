@@ -184,6 +184,13 @@ def test_symlinked_store_path_inside_project_is_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="must not contain symlinks"):
         configure_environments(config)
+    (tmp_path / "other").mkdir()
+    config = config_for(
+        tmp_path,
+        environments={"custom": {"type": "uv", "store": "envstore/../other"}},
+    )
+    with pytest.raises(ValueError, match="must not contain symlinks"):
+        configure_environments(config)
 
 
 def test_registered_executor_auto_detects_pixi_and_skips_work_dir(tmp_path):

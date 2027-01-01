@@ -10,10 +10,16 @@ from pathlib import PureWindowsPath
 from typing import TYPE_CHECKING
 from typing import Any
 
+from pytask import EXECUTOR_REGISTRY
+from pytask import Config
+from pytask import StashKey
+
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import SharedPath
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pytask_parallel.transport import Transfer
     from pytask_parallel.transport import Transport
 
@@ -74,7 +80,7 @@ def _mounts(root: Path, specs: object) -> tuple[tuple[Path, PurePath], ...]:
     return tuple(sorted(result.items(), key=lambda pair: -len(pair[0].parts)))
 
 
-def _resolve_transports(config: dict[str, Any]) -> dict[str, Transport]:
+def _resolve_transports(config: Mapping[str, Any]) -> dict[str, Transport]:
     """Resolve named fallback references before provisioning any executors."""
     specs = config.get("transports", {})
     if not isinstance(specs, dict):
@@ -118,10 +124,13 @@ def _resolve_transports(config: dict[str, Any]) -> dict[str, Transport]:
     return resolved
 
 
-def configure_transports(config: dict[str, Any]) -> None:
+TRANSPORTS: StashKey[dict[str, Transport]] = StashKey()
+
+
+def configure_transports(config: Config) -> None:
     """Check all executor references before workers start."""
     resolved = _resolve_transports(config)
-    for spec in config["_named_executors"].values():
+    for spec in config.stash[EXECUTOR_REGISTRY].instances.values():
         if isinstance(spec, dict) and "transport" in spec:
             if spec.get("type") not in {"coiled", "dask"}:
                 msg = "Only Coiled and Dask executors support named transports."
@@ -132,4 +141,4 @@ def configure_transports(config: dict[str, Any]) -> None:
             if not isinstance(name, str) or name not in resolved:
                 msg = f"Unknown transport {name!r}."
                 raise ValueError(msg)
-    config["_transports"] = resolved
+    config.stash[TRANSPORTS] = resolved

@@ -40,7 +40,7 @@ def test_show_capture(tmp_path, runner, parallel_backend, show_capture):
             tmp_path.as_posix(),
             cmd_arg,
             "--parallel-backend",
-            parallel_backend,
+            parallel_backend.value,
             "-n",
             "2",
         ],

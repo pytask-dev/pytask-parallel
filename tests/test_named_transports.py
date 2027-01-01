@@ -3,6 +3,9 @@ from __future__ import annotations
 from pathlib import PurePosixPath
 
 import pytest
+from pytask import EXECUTOR_REGISTRY
+from pytask import Config
+from pytask import ExecutorRegistry
 from pytask import PathNode
 from pytask import Session
 from pytask import TaskWithoutPath
@@ -13,24 +16,30 @@ from pytask_parallel.adapters import pytask_unconfigure
 from pytask_parallel.remote import OrchestratedBackend
 from pytask_parallel.transport import run_remote_task
 from pytask_parallel.transport import stage_task
+from pytask_parallel.transports import TRANSPORTS
 from pytask_parallel.transports import configure_transports
 
 
 def config_for(root):
-    return {
-        "root": root,
-        "_named_executors": {
-            name: {"type": "coiled", "transport": "cluster"} for name in ("cpu", "gpu")
-        },
-        "transports": {
-            "cluster": {
-                "type": "shared",
-                "mounts": [{"local": "data", "remote": str(root / "worker")}],
-                "fallback": "files",
-            },
-            "files": {"type": "inline"},
-        },
+    registry = ExecutorRegistry()
+    registry.instances = {
+        name: {"type": "coiled", "transport": "cluster"} for name in ("cpu", "gpu")
     }
+    config = Config(
+        {
+            "root": root,
+            "transports": {
+                "cluster": {
+                    "type": "shared",
+                    "mounts": [{"local": "data", "remote": str(root / "worker")}],
+                    "fallback": "files",
+                },
+                "files": {"type": "inline"},
+            },
+        }
+    )
+    config.stash[EXECUTOR_REGISTRY] = registry
+    return config
 
 
 def test_mixed(tmp_path):
@@ -63,7 +72,9 @@ def test_mixed(tmp_path):
             ]
         },
     )
-    payload, restoration = stage_task(task, tmp_path, config["_transports"]["cluster"])
+    payload, restoration = stage_task(
+        task, tmp_path, config.stash[TRANSPORTS]["cluster"]
+    )
     assert payload.mounts == {worker}
     assert len(payload.inputs) == 1
     assert len(payload.products) == 2
@@ -85,7 +96,7 @@ def test_reuse(tmp_path):
         create_coiled_executor(
             session, worker=TaskWorker(), transport=spec["transport"]
         )
-        for spec in config["_named_executors"].values()
+        for spec in config.stash[EXECUTOR_REGISTRY].instances.values()
     ]
     assert isinstance(executors[0].backend, OrchestratedBackend)
     assert isinstance(executors[1].backend, OrchestratedBackend)
@@ -114,7 +125,7 @@ def test_mount_selection(tmp_path):
     del spec["fallback"]
     spec["mounts"].append({"local": "data/sub", "remote": "/specific"})
     configure_transports(config)
-    shared = config["_transports"]["cluster"]
+    shared = config.stash[TRANSPORTS]["cluster"]
     assert shared.resolve(tmp_path / "data/sub/file").path == PurePosixPath(
         "/specific/file"
     )
@@ -125,7 +136,10 @@ def test_mount_selection(tmp_path):
 @pytest.mark.parametrize("kind", ["coiled", "threads"])
 def test_invalid_reference(tmp_path, kind):
     config = config_for(tmp_path)
-    config["_named_executors"]["cpu"] = {"type": kind, "transport": "missing"}
+    config.stash[EXECUTOR_REGISTRY].instances["cpu"] = {
+        "type": kind,
+        "transport": "missing",
+    }
     with pytest.raises(ValueError, match=r"Unknown transport|Only Coiled"):
         configure_transports(config)
 
@@ -146,7 +160,7 @@ def test_colliding_worker_paths(tmp_path):
             ]
         },
     )
-    payload, _ = stage_task(task, tmp_path, config["_transports"]["cluster"])
+    payload, _ = stage_task(task, tmp_path, config.stash[TRANSPORTS]["cluster"])
     with pytest.raises(ValueError, match="collide"):
         run_remote_task(payload, TaskWorker())
 
@@ -173,7 +187,7 @@ def test_check_all_mounts_before_writing(tmp_path, file_instead):
             ]
         },
     )
-    payload, _ = stage_task(task, tmp_path, config["_transports"]["cluster"])
+    payload, _ = stage_task(task, tmp_path, config.stash[TRANSPORTS]["cluster"])
     with pytest.raises(NotADirectoryError, match="missing"):
         run_remote_task(payload, TaskWorker())
     assert not (root / "sub").exists()
@@ -188,7 +202,9 @@ def test_unused_mount(tmp_path):
         function=lambda produces: produces.touch(),
         produces={"produces": PathNode(path=tmp_path / "inline")},
     )
-    payload, restoration = stage_task(task, tmp_path, config["_transports"]["cluster"])
+    payload, restoration = stage_task(
+        task, tmp_path, config.stash[TRANSPORTS]["cluster"]
+    )
     assert not payload.mounts
     assert restoration.restore(run_remote_task(payload, TaskWorker())).exc_info is None
     assert (tmp_path / "inline").is_file()
@@ -196,7 +212,7 @@ def test_unused_mount(tmp_path):
 
 def test_direct_is_reserved(tmp_path):
     config = config_for(tmp_path)
-    config["_named_executors"]["cpu"]["transport"] = "direct"
+    config.stash[EXECUTOR_REGISTRY].instances["cpu"]["transport"] = "direct"
     configure_transports(config)
     config["transports"]["direct"] = {"type": "inline"}
     with pytest.raises(ValueError, match="reserved"):

@@ -3,22 +3,31 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Literal
 
+import click
+from pytask import EXECUTOR_REGISTRY
+from pytask import Config
+from pytask import ConfigSchema
+from pytask import Option
+from pytask import StashKey
 from pytask import hookimpl
 from pytask import is_experimental_execution
 
-from pytask_parallel import execute
-from pytask_parallel import logging
 from pytask_parallel.backends import ParallelBackend
 
 EXTERNAL_DASK_ERROR = "Remove n_workers when using a Dask client or address."
 
+NAMESPACE = "parallel"
+_KNOWN_BACKEND_VALUES = frozenset(backend.value for backend in ParallelBackend)
 
-def worker_count(value: int | str) -> int:
-    """Resolve auto or a positive worker count from Click, TOML or Python."""
+
+def _parse_worker_count(value: object) -> int | Literal["auto"]:
+    """Accept positive counts from Click, TOML or Python without resolving auto."""
     if value == "auto":
-        return max((os.cpu_count() or 1) - 1, 1)
+        return "auto"
     if isinstance(value, str) and value.isdecimal():
         value = int(value)
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -27,62 +36,136 @@ def worker_count(value: int | str) -> int:
     return value
 
 
-@hookimpl
-def pytask_parse_config(config: dict[str, Any]) -> None:
-    """Parse the configuration."""
-    __tracebackhide__ = True
+def _effective_workers(
+    requested: int | Literal["auto"], *, asyncio: bool = False
+) -> int:
+    """Resolve auto only when preparing runtime state."""
+    if requested != "auto":
+        return requested
+    return 100 if asyncio else max((os.cpu_count() or 1) - 1, 1)
 
-    workers = config.get("n_workers")
-    backend = config.get("parallel_backend")
-    named = config.get("_named_executors")
+
+def _convert_backend(value: object) -> str | None:
+    """Accept legacy enum inputs and leave executor lookup to the execution engine."""
+    if isinstance(value, ParallelBackend):
+        return value.value
+    if value is None or (isinstance(value, str) and value.strip()):
+        return value
+    msg = f"Expected a parallel backend name, got {value!r}."
+    raise ValueError(msg)
+
+
+N_WORKERS = Option[int | Literal["auto"] | None](
+    "plugins.parallel.n_workers",
+    default=None,
+    converter=lambda value: None if value is None else _parse_worker_count(value),
+    help=(
+        "Worker count or auto. Experimental asyncio sets coroutine concurrency "
+        "in addition to one synchronous worker."
+    ),
+    commands=("build",),
+    deprecated_aliases=("n_workers",),
+    cli=click.Option(
+        ["-n", "--n-workers"],
+        metavar="[INTEGER|auto]",
+        type=click.STRING,
+    ),
+)
+BACKEND = Option[str | None](
+    "plugins.parallel.backend",
+    default=None,
+    converter=_convert_backend,
+    help="Parallel backend. Enable experimental execution for asyncio.",
+    commands=("build",),
+    deprecated_aliases=("parallel_backend",),
+    cli=click.Option(
+        ["--parallel-backend"],
+        metavar="[" + "|".join(b.value for b in ParallelBackend) + "|NAME]",
+    ),
+)
+
+
+@hookimpl
+def pytask_register_config_options(schema: ConfigSchema) -> None:
+    """Register typed configuration options for pytask-parallel."""
+    schema.register(N_WORKERS, BACKEND)
+
+
+@dataclass(frozen=True)
+class ParallelState:
+    """Effective parallel execution settings for the current session."""
+
+    n_workers: int
+    backend: ParallelBackend | str
+    delay: float = 0.1
+    experimental: bool = False
+
+
+PARALLEL_STATE = StashKey[ParallelState]()
+
+
+@hookimpl
+def pytask_validate_config(config: Config) -> None:
+    """Validate parallel settings without initializing backends."""
+    workers = config[N_WORKERS]
+    backend = config[BACKEND]
+    named = config.get_value("executors", {})
     if named and (workers is not None or backend is not None):
         msg = "Named executors cannot be combined with -n or --parallel-backend."
         raise ValueError(msg)
-    if backend is None:
-        backend = ParallelBackend.NONE
-    config["parallel_backend"] = backend
     if is_experimental_execution(config):
-        _configure_experimental(config)
-        return
-
-    config["n_workers"] = worker_count(1 if workers is None else workers)
-    try:
-        config["parallel_backend"] = ParallelBackend(config["parallel_backend"])
-    except ValueError:
+        if (config.get("pdb") or config.get("trace")) and (
+            named or backend == "asyncio"
+        ):
+            msg = "Use standalone sequential execution for interactive debugging."
+            raise ValueError(msg)
+    elif backend is not None and backend not in _KNOWN_BACKEND_VALUES:
+        choices = ", ".join(choice.value for choice in ParallelBackend)
         msg = (
-            f"Invalid value for 'parallel_backend'. Got {config['parallel_backend']}. "
-            f"Choose one of {', '.join([e.value for e in ParallelBackend])}."
+            "Invalid value for 'plugins.parallel.backend' (parallel_backend). "
+            f"Got {backend}. Choose one of: {choices}."
         )
-        raise ValueError(msg) from None
+        raise ValueError(msg)
+    for definition in named.values():
+        if isinstance(definition, Mapping):
+            _instance_workers(definition)
 
-    # If more than one worker is used, and no backend is set, use loky.
-    if config["n_workers"] > 1 and config["parallel_backend"] == ParallelBackend.NONE:
-        config["parallel_backend"] = ParallelBackend.LOKY
 
-    config["delay"] = 0.1
+@hookimpl
+def pytask_parse_config(config: Config) -> None:
+    """Parse the configuration."""
+    __tracebackhide__ = True
+
+    state = _resolve_parallel_state(
+        workers=config[N_WORKERS],
+        backend=config[BACKEND],
+        experimental=is_experimental_execution(config),
+    )
+    config.stash[PARALLEL_STATE] = state
+    _register_runtime_config(config, state)
 
 
 @hookimpl(trylast=True)
-def pytask_post_parse(config: dict[str, Any]) -> None:
+def pytask_post_parse(config: Config) -> None:
     """Register the parallel backend if debugging is not enabled."""
-    if is_experimental_execution(config):
+    state = config.stash[PARALLEL_STATE]
+    if state.experimental:
         # A fresh worker may still be importing transport during plugin discovery.
         from pytask_parallel import adapters  # noqa: PLC0415
         from pytask_parallel.transports import configure_transports  # noqa: PLC0415
 
-        if isinstance(config["_named_executors"], dict):
-            configure_transports(config)
+        named = config.stash[EXECUTOR_REGISTRY].instances
+        configure_transports(config)
         adapters.register_executors(config)
         config["pm"].register(adapters)
         if config["pdb"] or config["trace"]:
-            if config.get("_named_executors"):
+            if named:
                 msg = "Use standalone sequential execution for interactive debugging."
                 raise ValueError(msg)
             config["executor"] = "sequential"
-        elif (
-            not (config["dry_run"] or config["explain"])
-            and config["parallel_backend"] != "none"
-        ):
+        elif not (config["dry_run"] or config["explain"]) and state.backend != "none":
+            from pytask_parallel import logging  # noqa: PLC0415
+
             config["pm"].register(logging)
         return
 
@@ -90,66 +173,81 @@ def pytask_post_parse(config: dict[str, Any]) -> None:
     if config["pdb"] or config["trace"] or config["dry_run"] or config["explain"]:
         return
 
-    if config["parallel_backend"] == ParallelBackend.NONE:
+    if state.backend == ParallelBackend.NONE:
         return
 
     # Register parallel execute and logging hook.
+    from pytask_parallel import execute  # noqa: PLC0415
+    from pytask_parallel import logging  # noqa: PLC0415
+
     config["pm"].register(execute)
     config["pm"].register(logging)
 
 
-def _normalize_instances(named: dict[str, Any]) -> dict[str, Any]:
-    """Normalize our own types without editing user or third-party settings."""
-    result = named.copy()
-    for name, spec in named.items():
-        if isinstance(spec, dict) and spec.get("type") == "asyncio":
-            value = spec.get("n_workers", "auto")
-            result[name] = {
-                **spec,
-                "n_workers": 100 if value == "auto" else worker_count(value),
-            }
-        elif (
-            isinstance(spec, dict)
-            and spec.get("type") == "dask"
-            and ("client" in spec or "address" in spec)
-        ):
-            if "n_workers" in spec:
-                raise ValueError(EXTERNAL_DASK_ERROR)
+def _instance_workers(definition: Mapping[str, object]) -> int | Literal["auto"] | None:
+    """Validate a named executor, leaving external and third-party pools alone."""
+    kind = definition.get("type")
+    if kind == "dask" and ("client" in definition or "address" in definition):
+        if "n_workers" in definition:
+            raise ValueError(EXTERNAL_DASK_ERROR)
+        return None
+    if kind == "asyncio" or kind in _KNOWN_BACKEND_VALUES:
+        return _parse_worker_count(definition.get("n_workers", "auto"))
+    return None
+
+
+def _normalize_instances(named: Mapping[str, object]) -> dict[str, object]:
+    """Resolve worker counts on a copy of the runtime registry."""
+    result = dict(named)
+    for name, definition in named.items():
+        if not isinstance(definition, Mapping):
             continue
-        elif isinstance(spec, dict) and spec.get("type") in tuple(
-            k.value for k in ParallelBackend
-        ):
-            count = worker_count(spec.get("n_workers", "auto"))
-            result[name] = {**spec, "n_workers": count}
+        requested = _instance_workers(definition)
+        if requested is not None:
+            count = _effective_workers(
+                requested, asyncio=definition.get("type") == "asyncio"
+            )
+            result[name] = {**definition, "n_workers": count}
     return result
 
 
-def _configure_experimental(config: dict[str, Any]) -> None:
-    workers = config.get("n_workers")
-    backend = config["parallel_backend"]
-    named = config["_named_executors"]
-    if isinstance(backend, ParallelBackend):
-        backend = backend.value
-    if backend == "asyncio":
-        count = 100 if workers in (None, "auto") else worker_count(workers)
-        config.update(
-            parallel_backend="asyncio",
-            n_workers=count,
-            default_executor="default",
-            default_async_executor="asyncio",
-            _named_executors={
-                "default": {"type": "threads", "n_workers": 1},
-                "asyncio": {"type": "asyncio", "n_workers": count},
-            },
-        )
-        return
+def _resolve_parallel_state(
+    *,
+    workers: int | Literal["auto"] | None,
+    backend: str | None,
+    experimental: bool,
+) -> ParallelState:
+    """Resolve the effective worker count and backend without side effects."""
+    name = backend or "none"
     if workers is None:
-        workers = 1 if backend == "none" else "auto"
-    if backend == "none" and workers not in (1, "1"):
-        backend = "loky"
-    config["parallel_backend"] = backend
-    config["n_workers"] = worker_count(workers)
-    if backend != "none":
-        config["executor"] = backend
-    if isinstance(named, dict):
-        config["_named_executors"] = _normalize_instances(named)
+        workers = "auto" if experimental and name != "none" else 1
+    count = _effective_workers(workers, asyncio=name == "asyncio")
+    # An explicit auto request selects loky in experimental mode even on one CPU.
+    if name == "none" and (count > 1 or (experimental and workers == "auto")):
+        name = "loky"
+    return ParallelState(
+        n_workers=count,
+        backend=name if experimental else ParallelBackend(name),
+        experimental=experimental,
+    )
+
+
+def _register_runtime_config(
+    config: Config,
+    state: ParallelState,
+) -> None:
+    """Apply experimental executor settings without resolving state again."""
+    if not state.experimental:
+        return
+    if state.backend == "asyncio":
+        config["default_executor"] = "default"
+        config["default_async_executor"] = "asyncio"
+        config.stash[EXECUTOR_REGISTRY].instances = {
+            "default": {"type": "threads", "n_workers": 1},
+            "asyncio": {"type": "asyncio", "n_workers": state.n_workers},
+        }
+        return
+    if state.backend != "none":
+        config["executor"] = state.backend
+    registry = config.stash[EXECUTOR_REGISTRY]
+    registry.instances = _normalize_instances(registry.instances)

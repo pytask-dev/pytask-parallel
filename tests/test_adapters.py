@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 from _pytask.logging import LiveLogHandler
 from distributed import Client
+from pytask import Config
 from pytask import ExitCode
 from pytask import TaskOutcome
 from pytask import build
@@ -19,6 +20,8 @@ from pytask_parallel import ParallelBackend
 from pytask_parallel import execute
 from pytask_parallel.adapters import _as_future
 from pytask_parallel.backends import registry
+from pytask_parallel.config import PARALLEL_STATE
+from pytask_parallel.execute import PARALLEL_EXECUTOR
 
 OPT_IN = {"execution-engine": True}
 
@@ -42,8 +45,16 @@ def test_experimental_parallel_build(tmp_path, backend):
     assert session.exit_code == ExitCode.OK
     assert (tmp_path / "result").read_text() == "first second"
     assert [r.outcome for r in session.execution_reports] == [TaskOutcome.SUCCESS] * 2
-    assert "_parallel_executor" not in session.config
-    assert isinstance(session.config["parallel_backend"], str)
+    assert PARALLEL_EXECUTOR not in session.config.stash
+    config = session.config
+    assert isinstance(config, Config)
+    state = config.stash[PARALLEL_STATE]
+    expected_backend = (
+        backend.value if isinstance(backend, ParallelBackend) else backend
+    )
+    assert state.backend == expected_backend
+    assert state.n_workers == 2
+    assert state.experimental is True
 
 
 @pytest.mark.parametrize("mode", ["dry_run", "explain"])
@@ -71,11 +82,11 @@ def test_experimental_plugin_name_on_cli(tmp_path, runner):
     hooks.write_text(
         dedent("""
         from concurrent.futures import Future
-        from pytask import Capacity, Resources, TaskResult, hookimpl
+        from pytask import EXECUTOR_REGISTRY, Capacity, Resources, TaskResult, hookimpl
 
         @hookimpl
         def pytask_post_parse(config):
-            config["executors"].register("lab", Lab)
+            config.stash[EXECUTOR_REGISTRY].register("lab", Lab)
 
         class Lab:
             def __init__(self, session, *, notify_capacity_changed):

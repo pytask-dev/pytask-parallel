@@ -19,7 +19,10 @@ from uuid import uuid4
 from uuid import uuid5
 
 import cloudpickle
+from pytask import EXECUTOR_REGISTRY
 from pytask import Capacity
+from pytask import Config
+from pytask import StashKey
 from pytask import hookimpl
 
 from pytask_parallel.backends import ParallelBackend
@@ -28,12 +31,14 @@ from pytask_parallel.backends import independent_loky_executor
 from pytask_parallel.backends import registry
 from pytask_parallel.backends import set_worker_root
 from pytask_parallel.config import EXTERNAL_DASK_ERROR
+from pytask_parallel.config import PARALLEL_STATE
 from pytask_parallel.event_loop import EventLoopRunner
 from pytask_parallel.remote import Executor
 from pytask_parallel.remote import OrchestratedBackend
 from pytask_parallel.transport import InlineTransport
 from pytask_parallel.transport import Payload
 from pytask_parallel.transport import run_remote_task
+from pytask_parallel.transports import TRANSPORTS
 from pytask_parallel.typing import is_coiled_function
 from pytask_parallel.utils import prepare_task_for_serialization
 
@@ -50,25 +55,31 @@ if TYPE_CHECKING:
     from pytask_parallel.transport import RemoteResult
 
 
-def register_executors(config: dict[str, Any]) -> None:
+REMOTE_RUNNER = StashKey[EventLoopRunner]()
+
+
+def register_executors(config: Config) -> None:
     """Register factories for experimental execution."""
     # Importing pytask discovers this plugin while the executor may still be loading.
-    from pytask_parallel.asyncio_executor import create_asyncio_executor  # noqa: PLC0415
+    from pytask_parallel import asyncio_executor  # noqa: PLC0415
 
-    config["executors"].register(
-        "asyncio", create_asyncio_executor, shared_memory=True, exclusive_process=False
+    config.stash[EXECUTOR_REGISTRY].register(
+        "asyncio",
+        asyncio_executor.create_asyncio_executor,
+        shared_memory=True,
+        exclusive_process=False,
     )
-    config["executors"].register(
+    config.stash[EXECUTOR_REGISTRY].register(
         "coiled", create_coiled_executor, shared_memory=False, exclusive_process=False
     )
-    config["executors"].register(
+    config.stash[EXECUTOR_REGISTRY].register(
         "dask", create_dask_executor, shared_memory=False, exclusive_process=False
     )
     for kind in ParallelBackend:
         if kind not in {ParallelBackend.NONE, ParallelBackend.DASK}:
             backend = registry.registry.get(kind)
             shared = backend is not None and backend.worker_type == WorkerType.THREADS
-            config["executors"].register(
+            config.stash[EXECUTOR_REGISTRY].register(
                 kind.value,
                 partial(create_pool_executor, kind),
                 shared_memory=shared,
@@ -80,8 +91,9 @@ def register_executors(config: dict[str, Any]) -> None:
 def pytask_unconfigure(session: Session) -> None:
     """Discard custom builders registered by the project."""
     registry.reset()
-    runner = session.config.pop("_remote_runner", None)
+    runner = session.config.stash.get(REMOTE_RUNNER, None)
     if runner is not None:
+        del session.config.stash[REMOTE_RUNNER]
         runner.shutdown()
 
 
@@ -144,7 +156,11 @@ def create_pool_executor(
     n_workers: int | None = None,
 ) -> Executor[PoolBackend] | Executor[OrchestratedBackend]:
     """Bind the common worker and let the coordinator measure capacity."""
-    limit = n_workers if n_workers is not None else session.config["n_workers"]
+    limit = (
+        n_workers
+        if n_workers is not None
+        else session.config.stash[PARALLEL_STATE].n_workers
+    )
     spec = registry.registry.get(kind)
     if spec is not None and spec.remote:
         worker = replace(worker, shared_memory=False, exclusive_process=False)
@@ -188,7 +204,7 @@ class _PoolBackend(Generic[_Arg, _T]):
         set_worker_root(self.session.config["root"])
         if (
             self.kind == ParallelBackend.LOKY
-            and self.session.config["_named_executors"]
+            and self.session.config.stash[EXECUTOR_REGISTRY].instances
         ):
             return independent_loky_executor(self.workers)
         return registry.get_parallel_backend(self.kind, n_workers=self.workers)
@@ -318,9 +334,9 @@ def create_coiled_executor(
 
 
 def _remote_runner(session: Session) -> EventLoopRunner:
-    if "_remote_runner" not in session.config:
-        session.config["_remote_runner"] = EventLoopRunner("pytask-remote")
-    return session.config["_remote_runner"]
+    if REMOTE_RUNNER not in session.config.stash:
+        session.config.stash[REMOTE_RUNNER] = EventLoopRunner("pytask-remote")
+    return session.config.stash[REMOTE_RUNNER]
 
 
 def _orchestrated(
@@ -334,7 +350,7 @@ def _orchestrated(
         resolved = (
             InlineTransport()
             if transport is None
-            else session.config["_transports"][transport]
+            else session.config.stash[TRANSPORTS][transport]
         )
     return Executor(
         OrchestratedBackend(
@@ -429,7 +445,7 @@ def create_dask_executor(  # noqa: PLR0913
         msg = "Expected a synchronous Dask client or 'current'."
         raise TypeError(msg)
     if local and n_workers is None:
-        n_workers = session.config["n_workers"]
+        n_workers = session.config.stash[PARALLEL_STATE].n_workers
     if local and transport is None:
         transport = "direct"
     factory = partial(DaskBackend, client=client, address=address, n_workers=n_workers)

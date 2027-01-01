@@ -97,7 +97,7 @@ def test_parallel_execution_w_cli(runner, tmp_path, parallel_backend):
             "--n-workers",
             "2",
             "--parallel-backend",
-            parallel_backend,
+            parallel_backend.value,
         ],
     )
     assert result.exit_code == ExitCode.OK
@@ -234,7 +234,13 @@ def test_rendering_of_tracebacks_with_rich(
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
 
-    args = [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+    args = [
+        tmp_path.as_posix(),
+        "-n",
+        "2",
+        "--parallel-backend",
+        parallel_backend.value,
+    ]
     if show_locals:
         args.append("--show-locals")
     result = runner.invoke(cli, args)
@@ -298,7 +304,8 @@ def test_collect_warnings_from_parallelized_tasks(runner, tmp_path, parallel_bac
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
 
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend.value],
     )
 
     assert result.exit_code == ExitCode.OK
@@ -343,7 +350,8 @@ def test_task_that_return(runner, tmp_path, parallel_backend):
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend.value],
     )
     assert result.exit_code == ExitCode.OK
     assert (
@@ -363,7 +371,8 @@ def test_task_without_path_that_return(runner, tmp_path, parallel_backend):
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend.value],
     )
     assert result.exit_code == ExitCode.OK
     assert (
@@ -382,7 +391,14 @@ def test_parallel_execution_is_deactivated(
         monkeypatch.setattr("pdb.Pdb.cmdloop", lambda self: self.onecmd("continue"))
     result = runner.invoke(
         cli,
-        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend, flag],
+        [
+            tmp_path.as_posix(),
+            "-n",
+            "2",
+            "--parallel-backend",
+            parallel_backend.value,
+            flag,
+        ],
     )
     assert result.exit_code == ExitCode.OK
     assert "Started 2 workers" not in result.output
@@ -396,7 +412,8 @@ def test_parallel_execution_is_deactivated(
 def test_raise_error_on_breakpoint(runner, tmp_path, code, parallel_backend):
     tmp_path.joinpath("task_example.py").write_text(f"def task_example(): {code}")
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend.value],
     )
     assert result.exit_code == ExitCode.FAILED
     assert "You cannot use 'breakpoint()'" in result.output
@@ -418,7 +435,8 @@ def test_task_partialed(runner, tmp_path, parallel_backend):
     """
     tmp_path.joinpath("task_example.py").write_text(textwrap.dedent(source))
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend.value],
     )
     assert result.exit_code == ExitCode.OK
     assert tmp_path.joinpath("file.txt").exists()
@@ -445,7 +463,7 @@ def test_execute_tasks_and_pass_values_by_python_node_return(
     """
     tmp_path.joinpath("task_module.py").write_text(textwrap.dedent(source))
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "--parallel-backend", parallel_backend]
+        cli, [tmp_path.as_posix(), "--parallel-backend", parallel_backend.value]
     )
     assert result.exit_code == ExitCode.OK
     assert tmp_path.joinpath("file.txt").read_text() == "This is the text."
@@ -472,7 +490,7 @@ def test_execute_tasks_and_pass_values_by_python_node_product(
     """
     tmp_path.joinpath("task_module.py").write_text(textwrap.dedent(source))
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "--parallel-backend", parallel_backend]
+        cli, [tmp_path.as_posix(), "--parallel-backend", parallel_backend.value]
     )
     assert result.exit_code == ExitCode.OK
     assert tmp_path.joinpath("file.txt").read_text() == "This is the text."
@@ -495,7 +513,8 @@ def test_parallel_execution_with_mark_import(runner, tmp_path, parallel_backend)
     """
     tmp_path.joinpath("task_mark.py").write_text(textwrap.dedent(source))
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend.value],
     )
     assert result.exit_code == ExitCode.OK
 
@@ -521,7 +540,8 @@ def test_parallel_execution_with_mark_import_in_loop(
     """
     tmp_path.joinpath("task_mark_loop.py").write_text(textwrap.dedent(source))
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend.value],
     )
     assert result.exit_code == ExitCode.OK
 
@@ -550,7 +570,8 @@ def test_parallel_execution_with_closed_file_handle(runner, tmp_path, parallel_b
     """
     tmp_path.joinpath("task_file.py").write_text(textwrap.dedent(source))
     result = runner.invoke(
-        cli, [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend]
+        cli,
+        [tmp_path.as_posix(), "-n", "2", "--parallel-backend", parallel_backend.value],
     )
     assert result.exit_code == ExitCode.OK
 
@@ -604,5 +625,5 @@ def test_explain_does_not_dispatch_workers(runner, tmp_path):
         [tmp_path.as_posix(), "-n", "2", "--parallel-backend", "threads", "--explain"],
     )
     assert result.exit_code == ExitCode.OK
-    assert "Preceding task" in result.output
+    assert "↳ task_flow.py::task_first" in result.output
     assert not tmp_path.joinpath("a").exists()

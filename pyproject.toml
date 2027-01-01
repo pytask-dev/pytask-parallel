@@ -27,7 +27,7 @@ dependencies = [
   "cloudpickle",
   "loky",
   "pluggy>=1",
-  "pytask>=0.7.1",
+  "pytask>=0.8",
   "rich",
 ]
 urls.Changelog = "https://pytask-parallel.readthedocs.io/en/latest/changelog.html"
@@ -79,7 +79,7 @@ build.targets.wheel.only-packages = true
 
 [tool.uv]
 # Development only. Set the released pytask minimum and remove this pin before publishing.
-sources.pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "8b98ef7b87a85c73c963230e264ac6a3fee828d1" }
+sources.pytask = { git = "https://github.com/pytask-dev/pytask.git", rev = "4dbfa8464c8f41e1a9486e178dec929b070e3d7a" }
 
 [tool.ruff]
 fix = true

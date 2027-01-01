@@ -7,8 +7,22 @@ releases are available on [PyPI](https://pypi.org/project/pytask-parallel) and
 
 ## Unreleased
 
+- {pull}`253` updates configuration registration and deprecated aliases.
+
 - {pull}`240` replaces attrs with standard-library dataclasses and removes the direct
   dependency on attrs.
+
+- Adopt pytask's typed configuration schema. The canonical options are
+  `plugins.parallel.n_workers` and `plugins.parallel.backend` in
+  `[tool.pytask.plugins.parallel]`. The legacy flat keys `n_workers` and
+  `parallel_backend` remain supported as deprecated aliases in pytask 0.8. The dedicated
+  CLI options `-n`/`--n-workers` and `--parallel-backend` do not emit deprecation
+  warnings. Configured values such as `n_workers = "auto"` keep their configured value
+  and provenance, while the effective worker count and backend are stored as frozen
+  state in `config.stash`. Cross-option configuration is validated consistently by
+  `pytask config validate` and build execution without initializing backends. Flat keys
+  can be moved with `pytask config migrate` to the canonical `n_workers` and `backend`
+  keys; the migration command remains available unless still needed.
 
 ## 0.6.0 - 2026-12-26
 

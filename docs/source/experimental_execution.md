@@ -4,7 +4,7 @@ These examples require the development versions of pytask and pytask-parallel. E
 the shared scheduler in `pyproject.toml`.
 
 ```toml
-[tool.pytask.ini_options.experimental]
+[tool.pytask.experimental]
 execution-engine = true
 ```
 
@@ -41,19 +41,19 @@ Alternatively, add these settings to the same file. Run `pytask` without `-n` or
 `--parallel-backend`. Those options conflict with named executors.
 
 ```toml
-[tool.pytask.ini_options]
+[tool.pytask]
 default_executor = "local"
 default_async_executor = "downloads"
 
-[tool.pytask.ini_options.executors.local]
+[tool.pytask.executors.local]
 type = "threads"
 n_workers = 1
 
-[tool.pytask.ini_options.executors.downloads]
+[tool.pytask.executors.downloads]
 type = "asyncio"
 n_workers = 8
 
-[tool.pytask.ini_options.executors.compute]
+[tool.pytask.executors.compute]
 type = "processes"
 n_workers = 2
 ```
@@ -91,15 +91,15 @@ local cluster on first use, even when a Dask client already exists. The local cl
 uses one thread per worker. For named routes, configure each destination explicitly.
 
 ```toml
-[tool.pytask.ini_options.executors.local]
+[tool.pytask.executors.local]
 type = "dask"
 n_workers = 2
 
-[tool.pytask.ini_options.executors.compute]
+[tool.pytask.executors.compute]
 type = "dask"
 address = "tcp://scheduler:8786"
 
-[tool.pytask.ini_options.executors.interactive]
+[tool.pytask.executors.interactive]
 type = "dask"
 client = "current"
 ```
@@ -135,7 +135,7 @@ Install Coiled and replace `@coiled.function` with `@task(executor="compute")` w
 using the experimental engine. The legacy engine still supports the decorator.
 
 ```toml
-[tool.pytask.ini_options.executors.compute]
+[tool.pytask.executors.compute]
 type = "coiled"
 region = "eu-central-1"
 n_workers = [0, 100]
@@ -179,14 +179,14 @@ Point multiple Dask or Coiled executors at the same transport by setting
 `transport = "cluster"` in each executor table.
 
 ```toml
-[tool.pytask.ini_options.transports.files]
+[tool.pytask.transports.files]
 type = "inline"
 
-[tool.pytask.ini_options.transports.cluster]
+[tool.pytask.transports.cluster]
 type = "shared"
 fallback = "files"
 
-[[tool.pytask.ini_options.transports.cluster.mounts]]
+[[tool.pytask.transports.cluster.mounts]]
 local = "data"
 remote = "/mnt/project/data"
 ```

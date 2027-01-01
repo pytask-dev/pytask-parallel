@@ -9,6 +9,7 @@ from threading import enumerate as threads
 from unittest.mock import Mock
 
 import pytest
+from pytask import Config
 from pytask import ExitCode
 from pytask import PythonNode
 from pytask import TaskWithoutPath
@@ -17,6 +18,7 @@ from pytask import cli
 
 from pytask_parallel.asyncio_executor import AsyncioBackend
 from pytask_parallel.asyncio_executor import create_asyncio_executor
+from pytask_parallel.config import PARALLEL_STATE
 from pytask_parallel.event_loop import EventLoopRunner
 
 OPT = {"execution-engine": True}
@@ -143,7 +145,14 @@ async def task_good(produces=Path("result")):
 """)
     session = build(paths=tmp_path, experimental=OPT, parallel_backend="asyncio")
     assert session.exit_code == ExitCode.FAILED
-    assert session.config["n_workers"] == 100
+    config = session.config
+    assert isinstance(config, Config)
+    state = config.stash[PARALLEL_STATE]
+    assert state.n_workers == 100
+    assert state.backend == "asyncio"
+    assert state.experimental is True
+    assert session.config["plugins.parallel.n_workers"] is None
+    assert session.config["plugins.parallel.backend"] == "asyncio"
     assert (tmp_path / "result").read_text() == "done"
     assert len(session.execution_reports) == 2
     assert not any(t.name == "pytask-asyncio" for t in threads())

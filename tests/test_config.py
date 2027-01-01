@@ -354,7 +354,7 @@ def test_describe_parallel_plugin_options(runner):
         assert option["default"] is None
         assert option["commands"] == ["build"]
         assert option["cli_option"] == name
-        assert option["aliases"] == [name]
+        assert option["deprecated_aliases"] == [name]
         assert help_text in option["help"]
 
 
